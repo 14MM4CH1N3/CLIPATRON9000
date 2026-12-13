@@ -529,6 +529,7 @@ pub struct BatchExportSettings {
     pub custom_height: Option<u32>,
     pub caption: CaptionConfig,
     pub overlays: Vec<ImageOverlay>,
+    pub target_size_mb: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -824,6 +825,7 @@ fn export_single_batch_item(
         subtitle_track: None,
         caption: resolved_caption,
         overlays: resolved_overlays,
+        target_size_mb: settings.target_size_mb,
     };
 
     run_anim_export_sync(&req, avail, work_dir, cancel_flag, send)
@@ -1736,6 +1738,7 @@ mod tests {
             custom_height: None,
             caption: CaptionConfig::default(),
             overlays: Vec::new(),
+            target_size_mb: None,
         };
 
         let work_dir = root.path().join("_work");
@@ -1904,6 +1907,7 @@ mod tests {
             custom_height: None,
             caption: CaptionConfig::default(),
             overlays: Vec::new(),
+            target_size_mb: None,
         };
 
         let work_dir = root.path().join("_work");
@@ -2002,6 +2006,7 @@ mod tests {
             custom_height: None,
             caption: CaptionConfig::default(),
             overlays: Vec::new(),
+            target_size_mb: None,
         };
 
         let work_dir = root.path().join("_work");

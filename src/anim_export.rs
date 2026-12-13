@@ -288,6 +288,7 @@ pub struct AnimExportRequest {
     pub subtitle_track: Option<usize>,
     pub caption: CaptionConfig,
     pub overlays: Vec<ImageOverlay>,
+    pub target_size_mb: Option<f64>,
 }
 
 pub fn start_anim_export(
@@ -381,7 +382,7 @@ pub(crate) fn run_anim_export_sync(
         .map(|b| (b.w, b.h))
         .unwrap_or((req.media.width, req.media.height));
 
-    let (out_w, out_h) = compute_target_video_size(
+    let (base_out_w, base_out_h) = compute_target_video_size(
         eff_src_w,
         eff_src_h,
         req.resolution,
@@ -391,56 +392,151 @@ pub(crate) fn run_anim_export_sync(
         req.custom_height,
     );
 
-    let layers = prepare_visual_layers(
-        &req.caption,
-        &req.overlays,
-        out_w,
-        out_h,
-        req.start_secs,
-        req.end_secs,
-        speed,
-        work_dir,
-    )?;
-
-    match req.format {
-        AnimFormat::Gif => run_gifski_export(
-            req,
-            clip_duration,
+    let encode_pass = |pass_req: &AnimExportRequest,
+                       pass_fps: f64,
+                       pass_w: u32,
+                       pass_h: u32,
+                       pass_dir: &Path|
+     -> Result<u64, ExportError> {
+        let layers = prepare_visual_layers(
+            &pass_req.caption,
+            &pass_req.overlays,
+            pass_w,
+            pass_h,
+            pass_req.start_secs,
+            pass_req.end_secs,
             speed,
-            fps,
-            total_out_duration,
-            alpha_crop,
-            &layers,
-            cancel_flag,
-            send,
-        )?,
-        AnimFormat::WebP | AnimFormat::Avif | AnimFormat::Apng => {
-            let mut cmd = build_ffmpeg_anim_command(
-                req,
-                avail,
+            pass_dir,
+        )?;
+
+        match pass_req.format {
+            AnimFormat::Gif => run_gifski_export(
+                pass_req,
                 clip_duration,
                 speed,
-                fps,
+                pass_fps,
+                total_out_duration,
                 alpha_crop,
                 &layers,
-            )?;
-            let label = format!("Encoding {}", req.format.short_name());
-            send(ExportEvent::Status(format!("{label}...")));
-            run_ffmpeg_with_progress(
-                &mut cmd,
-                total_out_duration,
-                0.0,
-                1.0,
-                &label,
                 cancel_flag,
                 send,
-            )?;
+            )?,
+            AnimFormat::WebP | AnimFormat::Avif | AnimFormat::Apng => {
+                let mut cmd = build_ffmpeg_anim_command(
+                    pass_req,
+                    avail,
+                    clip_duration,
+                    speed,
+                    pass_fps,
+                    alpha_crop,
+                    &layers,
+                )?;
+                let label = format!("Encoding {}", pass_req.format.short_name());
+                send(ExportEvent::Status(format!("{label}...")));
+                run_ffmpeg_with_progress(
+                    &mut cmd,
+                    total_out_duration,
+                    0.0,
+                    1.0,
+                    &label,
+                    cancel_flag,
+                    send,
+                )?;
+            }
+        }
+
+        fs::metadata(&pass_req.output_path)
+            .map(|m| m.len())
+            .map_err(|err| {
+                ExportError::Message(format!("Output file missing after export: {err}"))
+            })
+    };
+
+    let mut size_bytes = encode_pass(req, fps, base_out_w, base_out_h, work_dir)?;
+
+    if let Some(target_mb) = req.target_size_mb.filter(|&mb| mb.is_finite() && mb > 0.0) {
+        let target_bytes = (target_mb * 1_000_000.0).max(5_000.0) as u64;
+        if size_bytes > target_bytes {
+            let mut cur_req = req.clone();
+            let mut cur_fps = fps;
+            let mut cur_scale: f64 = 1.0;
+
+            for attempt in 1..=5usize {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return Err(ExportError::Cancelled);
+                }
+                let ratio = (target_bytes as f64) / (size_bytes.max(1) as f64);
+
+                // Step down quality first, then proportionally scale dimensions and FPS as needed.
+                match cur_req.format {
+                    AnimFormat::Gif => {
+                        cur_req.advanced.gif_extra_effort = false;
+                        let q_drop = if attempt == 1 { 20 } else { 15 };
+                        cur_req.advanced.gif_quality =
+                            cur_req.advanced.gif_quality.saturating_sub(q_drop).max(30);
+                        cur_req.advanced.gif_motion_quality = cur_req
+                            .advanced
+                            .gif_motion_quality
+                            .saturating_sub(q_drop)
+                            .max(25);
+                        cur_req.advanced.gif_lossy_quality = cur_req
+                            .advanced
+                            .gif_lossy_quality
+                            .saturating_sub(q_drop)
+                            .max(25);
+                    }
+                    AnimFormat::WebP => {
+                        cur_req.advanced.webp_lossless = false;
+                        cur_req.advanced.webp_quality =
+                            cur_req.advanced.webp_quality.saturating_sub(18).max(20);
+                    }
+                    AnimFormat::Avif => {
+                        cur_req.advanced.avif_lossless = false;
+                        cur_req.advanced.avif_crf = (cur_req.advanced.avif_crf + 7).min(56);
+                    }
+                    AnimFormat::Apng => {
+                        cur_req.advanced.apng_lossless_rgb24 = false;
+                        cur_req.advanced.apng_palette_colors = match attempt {
+                            1 => cur_req.advanced.apng_palette_colors.min(128),
+                            2 => cur_req.advanced.apng_palette_colors.min(64),
+                            _ => cur_req.advanced.apng_palette_colors.min(32),
+                        };
+                    }
+                }
+
+                if ratio < 0.72 || attempt >= 2 {
+                    let step_scale = (ratio.sqrt() * 0.93).clamp(0.45, 0.90);
+                    cur_scale = (cur_scale * step_scale).max(0.20);
+                }
+                if attempt >= 2 && cur_fps > 10.0 && ratio < 0.80 {
+                    cur_fps = (cur_fps * 0.80).max(8.0);
+                }
+
+                let even = |v: f64| -> u32 { ((v.round() as u32).max(48)) & !1 };
+                let pass_w = even((base_out_w as f64) * cur_scale).min(base_out_w);
+                let pass_h = even((base_out_h as f64) * cur_scale).min(base_out_h);
+
+                send(ExportEvent::Status(format!(
+                    "Optimizing to fit {:.2} MB (was {}, pass {}/5 @ {}×{})...",
+                    target_mb,
+                    format_file_size(size_bytes),
+                    attempt,
+                    pass_w,
+                    pass_h
+                )));
+
+                let pass_dir = work_dir.join(format!("opt_{attempt}"));
+                let new_size = encode_pass(&cur_req, cur_fps, pass_w, pass_h, &pass_dir)?;
+                let _ = fs::remove_dir_all(&pass_dir);
+                size_bytes = new_size;
+
+                if size_bytes <= target_bytes {
+                    break;
+                }
+            }
         }
     }
 
-    let size_bytes = fs::metadata(&req.output_path)
-        .map(|m| m.len())
-        .map_err(|err| ExportError::Message(format!("Output file missing after export: {err}")))?;
     send(ExportEvent::Progress(1.0));
     Ok((req.output_path.clone(), size_bytes))
 }
@@ -1448,6 +1544,7 @@ mod tests {
             subtitle_track: None,
             caption: cap_above,
             overlays: Vec::new(),
+            target_size_mb: None,
         };
         let (p_gif, sz_gif) =
             run_anim_export_sync(&req_gif, &avail, &dir.path().join("gif"), &cancel, &noop)
@@ -1482,6 +1579,7 @@ mod tests {
                 subtitle_track: None,
                 caption: cap_on,
                 overlays: Vec::new(),
+                target_size_mb: None,
             };
             let (p_webp, sz_webp) =
                 run_anim_export_sync(&req_webp, &avail, &dir.path().join("webp"), &cancel, &noop)
@@ -1515,6 +1613,7 @@ mod tests {
                 subtitle_track: None,
                 caption: CaptionConfig::default(),
                 overlays: Vec::new(),
+                target_size_mb: None,
             };
             let (p_avif, sz_avif) =
                 run_anim_export_sync(&req_avif, &avail, &dir.path().join("avif"), &cancel, &noop)
@@ -1545,6 +1644,7 @@ mod tests {
                     subtitle_track: None,
                     caption: CaptionConfig::default(),
                     overlays: Vec::new(),
+                    target_size_mb: None,
                 };
                 let (p_apng, sz_apng) = run_anim_export_sync(
                     &req_apng,

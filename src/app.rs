@@ -1,8 +1,9 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 #[cfg(not(target_os = "macos"))]
 use std::thread;
+use std::time::Instant;
 
 use eframe::egui::{
     self, Align, Align2, Color32, ColorImage, CornerRadius, Frame, Id, Key, Layout, Margin,
@@ -24,6 +25,10 @@ use crate::caption::{
     compute_dynamic_font_px, render_caption_image, BuiltinFont, CaptionConfig, CaptionMode,
     FontCatalog, FontChoice,
 };
+use crate::combine::{
+    apply_item_transforms, composite_combine_frame, compute_sync_plan, start_combine_export,
+    CombineExportRequest, CombineItem, CombineLayout, LoopSyncMode, MirrorMode,
+};
 use crate::export::{
     compute_bitrate_budget, compute_target_video_size, encoder_crf_max, encoder_supports_crf,
     encoder_supports_lossless, format_file_size, parse_aspect_ratio, preset_choices_for_encoder,
@@ -34,6 +39,7 @@ use crate::export::{
 use crate::loader::{start_load, LoadEvent, LoadHandle};
 use crate::media::{format_timestamp, parse_timestamp, probe_audio_duration};
 use crate::overlay::ImageOverlay;
+use crate::platform::{load_app_settings, save_app_settings, AppSettings};
 use crate::player::VideoPlayer;
 use crate::theme;
 
@@ -57,6 +63,7 @@ enum BannerState {
 enum AppMode {
     SingleClip,
     BatchCrawler,
+    Combine,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -298,6 +305,33 @@ pub struct ClipatronApp {
     batch_caption_preview_mode: CaptionMode,
     active_batch: Option<BatchHandle>,
     batch_progress: Option<BatchRunProgress>,
+
+    // Global output directory (persisted across sessions)
+    global_output_dir: Option<PathBuf>,
+    global_output_dir_input: String,
+    quick_save_to_output_dir: bool,
+    global_output_dir_dialog_rx: Option<mpsc::Receiver<Option<PathBuf>>>,
+    show_output_dir_window: bool,
+
+    // Combine GIFs / Images mode state
+    combine_items: Vec<CombineItem>,
+    combine_next_id: u64,
+    combine_selected_id: Option<u64>,
+    combine_layout: CombineLayout,
+    combine_sync_mode: LoopSyncMode,
+    combine_gap_px: u32,
+    combine_transparent_bg: bool,
+    combine_bg_color: [u8; 3],
+    combine_output_name: String,
+    combine_playing: bool,
+    combine_play_clock: f64,
+    combine_last_tick: Option<Instant>,
+    combine_preview_tex: Option<TextureHandle>,
+    combine_last_render_key: u64,
+    combine_dialog_rx: Option<mpsc::Receiver<Option<Vec<PathBuf>>>>,
+    combine_save_dialog_rx: Option<mpsc::Receiver<Option<PathBuf>>>,
+    combine_dragging_id: Option<u64>,
+    combine_drag_offset: (f32, f32),
 }
 
 impl ClipatronApp {
@@ -312,6 +346,22 @@ impl ClipatronApp {
         let home_dir = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from);
+        let saved_settings = load_app_settings();
+        let initial_global_out = saved_settings
+            .global_output_dir
+            .clone()
+            .filter(|p| !p.as_os_str().is_empty());
+        let initial_export_dir = initial_global_out.clone().or_else(|| home_dir.clone());
+        let initial_batch_out_mode = if initial_global_out.is_some() {
+            BatchOutputMode::SingleFolder
+        } else {
+            BatchOutputMode::NextToSource
+        };
+        let initial_batch_out_input = initial_global_out
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let initial_global_out_input = initial_batch_out_input.clone();
 
         let available_encoders = AvailableEncoders::detect();
         let default_codec = CodecPreset::ALL
@@ -343,7 +393,7 @@ impl ClipatronApp {
             audio_dialog_rx: None,
             image_dialog_rx: None,
             last_browse_dir: home_dir.clone(),
-            last_export_dir: home_dir,
+            last_export_dir: initial_export_dir,
             player: VideoPlayer::new(),
             scrubbing: false,
             scrub_value: 0.0,
@@ -425,8 +475,8 @@ impl ClipatronApp {
             batch_grid_thumbs: HashMap::new(),
             batch_grid_thumb_size: 128.0,
             batch_lightbox: None,
-            batch_output_mode: BatchOutputMode::NextToSource,
-            batch_output_dir_input: String::new(),
+            batch_output_mode: initial_batch_out_mode,
+            batch_output_dir_input: initial_batch_out_input,
             batch_mirror_subdirs: true,
             batch_overwrite: false,
             batch_name_template: String::new(),
@@ -440,6 +490,29 @@ impl ClipatronApp {
             batch_caption_preview_mode: CaptionMode::Off,
             active_batch: None,
             batch_progress: None,
+            global_output_dir: initial_global_out,
+            global_output_dir_input: initial_global_out_input,
+            quick_save_to_output_dir: saved_settings.quick_save_to_output_dir,
+            global_output_dir_dialog_rx: None,
+            show_output_dir_window: false,
+            combine_items: Vec::new(),
+            combine_next_id: 1,
+            combine_selected_id: None,
+            combine_layout: CombineLayout::SideBySide,
+            combine_sync_mode: LoopSyncMode::MatchLongest,
+            combine_gap_px: 0,
+            combine_transparent_bg: true,
+            combine_bg_color: [0, 0, 0],
+            combine_output_name: "combined".to_string(),
+            combine_playing: true,
+            combine_play_clock: 0.0,
+            combine_last_tick: None,
+            combine_preview_tex: None,
+            combine_last_render_key: 0,
+            combine_dialog_rx: None,
+            combine_save_dialog_rx: None,
+            combine_dragging_id: None,
+            combine_drag_offset: (0.0, 0.0),
         }
     }
 
@@ -1168,9 +1241,9 @@ impl ClipatronApp {
                 return;
             }
         }
-        if self.export_kind == ExportKind::Video
-            && self.export_web_optimize
-            && self.export_codec != CodecPreset::Ffv1
+        if self.export_web_optimize
+            && (self.export_kind == ExportKind::AnimatedImage
+                || self.export_codec != CodecPreset::Ffv1)
             && self.parsed_target_mb().is_none()
         {
             self.banner = BannerState::Error(
@@ -1194,9 +1267,21 @@ impl ClipatronApp {
             }
         };
         let default_name = self.build_default_export_filename(ext);
+
+        // If Global Output Directory + Auto-save is active, save straight into it!
+        if self.quick_save_to_output_dir {
+            if let Some(dir) = self.global_output_dir.clone() {
+                let _ = std::fs::create_dir_all(&dir);
+                let out_path = unique_path_in_dir(&dir, &default_name);
+                self.begin_export_to_path(out_path, ctx);
+                return;
+            }
+        }
+
         let initial_dir = self
-            .last_export_dir
+            .global_output_dir
             .clone()
+            .or_else(|| self.last_export_dir.clone())
             .or_else(|| {
                 self.player
                     .media_info()
@@ -1338,6 +1423,11 @@ impl ClipatronApp {
                     } else {
                         Vec::new()
                     },
+                    target_size_mb: if self.export_web_optimize {
+                        self.parsed_target_mb()
+                    } else {
+                        None
+                    },
                 };
                 self.active_export = Some(start_anim_export(
                     request,
@@ -1478,6 +1568,13 @@ impl ClipatronApp {
         } else {
             None
         };
+        let target_size_mb = if self.export_web_optimize {
+            Some(self.parsed_target_mb().ok_or_else(|| {
+                "Target file size must be a valid number in MB (e.g. 8.0).".to_string()
+            })?)
+        } else {
+            None
+        };
         Ok(BatchExportSettings {
             root_dir: root,
             output_mode: self.batch_output_mode.clone(),
@@ -1500,7 +1597,244 @@ impl ClipatronApp {
             } else {
                 Vec::new()
             },
+            target_size_mb,
         })
+    }
+
+    fn apply_global_output_dir(&mut self, dir: Option<PathBuf>) {
+        self.global_output_dir = dir.clone();
+        self.global_output_dir_input = dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        if let Some(d) = &dir {
+            self.last_export_dir = Some(d.clone());
+            self.batch_output_dir_input = d.display().to_string();
+            self.batch_output_mode = BatchOutputMode::SingleFolder;
+        }
+        save_app_settings(&AppSettings {
+            global_output_dir: self.global_output_dir.clone(),
+            quick_save_to_output_dir: self.quick_save_to_output_dir,
+        });
+    }
+
+    fn persist_global_settings(&self) {
+        save_app_settings(&AppSettings {
+            global_output_dir: self.global_output_dir.clone(),
+            quick_save_to_output_dir: self.quick_save_to_output_dir,
+        });
+    }
+
+    fn open_global_output_dir_picker(&mut self, ctx: &egui::Context) {
+        if self.global_output_dir_dialog_rx.is_some() {
+            return;
+        }
+        let initial_dir = self
+            .global_output_dir
+            .clone()
+            .or_else(|| self.last_export_dir.clone());
+        self.global_output_dir_dialog_rx = Some(run_file_dialog(ctx, move || {
+            let mut dialog = rfd::FileDialog::new().set_title("Choose Global Output Directory");
+            if let Some(dir) = initial_dir {
+                if dir.is_dir() {
+                    dialog = dialog.set_directory(dir);
+                }
+            }
+            dialog.pick_folder()
+        }));
+    }
+
+    fn open_combine_file_picker(&mut self, ctx: &egui::Context) {
+        if self.is_exporting() || self.combine_dialog_rx.is_some() {
+            return;
+        }
+        let initial_dir = self.last_browse_dir.clone();
+        self.combine_dialog_rx = Some(run_file_dialog(ctx, move || {
+            let mut dialog = rfd::FileDialog::new()
+                .set_title("Add Images / GIFs to Combine")
+                .add_filter(
+                    "Images, GIFs & Videos",
+                    &[
+                        "gif", "webp", "png", "jpg", "jpeg", "bmp", "apng", "avif", "mp4", "webm",
+                        "mov", "mkv",
+                    ],
+                )
+                .add_filter("All Files", &["*"]);
+            if let Some(dir) = initial_dir {
+                if dir.is_dir() {
+                    dialog = dialog.set_directory(dir);
+                }
+            }
+            dialog.pick_files()
+        }));
+    }
+
+    fn add_combine_paths(&mut self, paths: Vec<PathBuf>) {
+        let mut errors = Vec::new();
+        let mut added = 0usize;
+        for path in paths {
+            if let Some(parent) = path.parent() {
+                self.last_browse_dir = Some(parent.to_path_buf());
+            }
+            let id = self.combine_next_id;
+            self.combine_next_id += 1;
+            match CombineItem::load_from_path(id, path) {
+                Ok(mut item) => {
+                    if !self.combine_items.is_empty() && self.combine_layout == CombineLayout::OverlayOnTop {
+                        let step = (self.combine_items.len() % 5) as f32;
+                        item.pos_x = (0.5 + (step - 1.5) * 0.06).clamp(0.15, 0.85);
+                        item.pos_y = (0.5 + (step - 1.5) * 0.05).clamp(0.15, 0.85);
+                        item.scale = 0.55;
+                    }
+                    self.combine_selected_id = Some(id);
+                    self.combine_items.push(item);
+                    added += 1;
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        if added > 0 {
+            self.combine_last_render_key = 0;
+            self.combine_play_clock = 0.0;
+            self.combine_last_tick = Some(Instant::now());
+        }
+        if !errors.is_empty() {
+            self.banner = BannerState::Error(errors.join(" | "));
+        }
+    }
+
+    fn trigger_combine_export(&mut self, ctx: &egui::Context) {
+        if self.is_exporting() || self.combine_save_dialog_rx.is_some() {
+            return;
+        }
+        if !self.combine_items.iter().any(|it| it.enabled) {
+            self.banner = BannerState::Error(
+                "Add and enable at least one image or GIF to combine.".to_string(),
+            );
+            return;
+        }
+        if !self.anim_format.is_available(&self.available_encoders) {
+            self.banner = BannerState::Error(format!(
+                "{} encoder is unavailable.",
+                self.anim_format.label()
+            ));
+            return;
+        }
+        if self.parsed_speed().is_none() {
+            self.banner = BannerState::Error(
+                "Speed must be a number between 0.25 and 16.0.".to_string(),
+            );
+            return;
+        }
+        if self.export_web_optimize && self.parsed_target_mb().is_none() {
+            self.banner = BannerState::Error(
+                "Target file size must be a valid number in MB (e.g. 8.0).".to_string(),
+            );
+            return;
+        }
+
+        let ext = self.anim_format.extension();
+        let raw_stem = self.combine_output_name.trim();
+        let clean_stem = if raw_stem.is_empty() {
+            "combined".to_string()
+        } else {
+            let dot_ext = format!(".{ext}");
+            let s = if raw_stem.len() > dot_ext.len()
+                && raw_stem[raw_stem.len() - dot_ext.len()..].eq_ignore_ascii_case(&dot_ext)
+            {
+                &raw_stem[..raw_stem.len() - dot_ext.len()]
+            } else {
+                raw_stem
+            };
+            s.chars()
+                .map(|c| match c {
+                    '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+                    _ => c,
+                })
+                .collect::<String>()
+        };
+        let default_name = format!("{clean_stem}.{ext}");
+
+        if self.quick_save_to_output_dir {
+            if let Some(dir) = self.global_output_dir.clone() {
+                let _ = std::fs::create_dir_all(&dir);
+                let out_path = unique_path_in_dir(&dir, &default_name);
+                self.begin_combine_export_to_path(out_path, ctx);
+                return;
+            }
+        }
+
+        let initial_dir = self
+            .global_output_dir
+            .clone()
+            .or_else(|| self.last_export_dir.clone())
+            .or_else(|| {
+                self.combine_items
+                    .first()
+                    .and_then(|i| i.path.parent().map(PathBuf::from))
+            });
+        let title = format!("Export Combined {}", self.anim_format.label());
+        let filter_label = format!("{} Image", self.anim_format.short_name());
+
+        self.combine_save_dialog_rx = Some(run_file_dialog(ctx, move || {
+            let mut dialog = rfd::FileDialog::new()
+                .set_title(&title)
+                .set_file_name(&default_name)
+                .add_filter(&filter_label, &[ext])
+                .add_filter("All Files", &["*"]);
+            if let Some(dir) = initial_dir {
+                if dir.is_dir() {
+                    dialog = dialog.set_directory(dir);
+                }
+            }
+            dialog.save_file()
+        }));
+    }
+
+    fn begin_combine_export_to_path(&mut self, mut output_path: PathBuf, ctx: &egui::Context) {
+        let ext = self.anim_format.extension();
+        if output_path.extension().is_none() {
+            output_path.set_extension(ext);
+        }
+        if let Some(parent) = output_path.parent() {
+            self.last_export_dir = Some(parent.to_path_buf());
+        }
+        let speed = self.parsed_speed().unwrap_or(1.0);
+        let custom_width = self.export_custom_w_input.trim().parse::<u32>().ok();
+        let custom_height = self.export_custom_h_input.trim().parse::<u32>().ok();
+        let target_size_mb = if self.export_web_optimize {
+            self.parsed_target_mb()
+        } else {
+            None
+        };
+
+        let req = CombineExportRequest {
+            items: self.combine_items.clone(),
+            layout: self.combine_layout,
+            sync_mode: self.combine_sync_mode,
+            master_speed: speed,
+            gap_px: self.combine_gap_px,
+            transparent_bg: self.combine_transparent_bg,
+            bg_color: self.combine_bg_color,
+            output_path,
+            format: self.anim_format,
+            advanced: self.anim_advanced.clone(),
+            resolution: self.export_resolution,
+            custom_width,
+            custom_height,
+            target_size_mb,
+        };
+
+        self.export_status = Some(ExportStatus {
+            message: "Starting combine export...".to_string(),
+            progress: 0.0,
+        });
+        self.banner = BannerState::Hidden;
+        self.active_export = Some(start_combine_export(
+            req,
+            self.available_encoders.clone(),
+            ctx.clone(),
+        ));
     }
 
     fn batch_selected_visible_items(&self) -> Vec<BatchItem> {
@@ -1738,6 +2072,54 @@ impl ClipatronApp {
                 }
                 Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
                     self.image_dialog_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // Poll global output directory picker
+        if let Some(rx) = &self.global_output_dir_dialog_rx {
+            match rx.try_recv() {
+                Ok(Some(dir)) => {
+                    self.global_output_dir_dialog_rx = None;
+                    self.apply_global_output_dir(Some(dir.clone()));
+                    self.banner = BannerState::Success(format!(
+                        "Global output directory set to {}",
+                        dir.display()
+                    ));
+                }
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.global_output_dir_dialog_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // Poll combine mode file picker (multi-select)
+        if let Some(rx) = &self.combine_dialog_rx {
+            match rx.try_recv() {
+                Ok(Some(paths)) => {
+                    self.combine_dialog_rx = None;
+                    if !paths.is_empty() {
+                        self.add_combine_paths(paths);
+                    }
+                }
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.combine_dialog_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // Poll combine mode save dialog
+        if let Some(rx) = &self.combine_save_dialog_rx {
+            match rx.try_recv() {
+                Ok(Some(path)) => {
+                    self.combine_save_dialog_rx = None;
+                    self.begin_combine_export_to_path(path, ctx);
+                }
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.combine_save_dialog_rx = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
@@ -2172,6 +2554,13 @@ impl ClipatronApp {
                     }
                     return;
                 }
+                if self.app_mode == AppMode::Combine {
+                    let files: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
+                    if !files.is_empty() {
+                        self.add_combine_paths(files);
+                    }
+                    return;
+                }
                 let all_images = self.player.has_media()
                     && paths.iter().all(|p| {
                         p.extension()
@@ -2214,6 +2603,7 @@ impl ClipatronApp {
             match self.app_mode {
                 AppMode::SingleClip => self.open_file_picker(ctx),
                 AppMode::BatchCrawler => self.open_batch_root_picker(ctx),
+                AppMode::Combine => self.open_combine_file_picker(ctx),
             }
         }
 
@@ -2307,11 +2697,12 @@ impl ClipatronApp {
                             ui.separator();
                             ui.add_space(6.0);
 
-                            // Mode switcher: Single Clip (default) | Batch Crawler
+                            // Mode switcher: Clip Editor (default) | Batch Crawler | Combine
                             let switching_disabled = self.is_exporting();
                             ui.add_enabled_ui(!switching_disabled, |ui| {
                                 let single_active = self.app_mode == AppMode::SingleClip;
                                 let batch_active = self.app_mode == AppMode::BatchCrawler;
+                                let combine_active = self.app_mode == AppMode::Combine;
 
                                 if ui
                                     .add(
@@ -2334,7 +2725,7 @@ impl ClipatronApp {
                                         } else {
                                             Stroke::new(1.0_f32, theme::BORDER_WELL)
                                         })
-                                        .min_size(Vec2::new(100.0, 24.0)),
+                                        .min_size(Vec2::new(98.0, 24.0)),
                                     )
                                     .on_hover_text("Single video / GIF trimmer & editor (default)")
                                     .clicked()
@@ -2368,9 +2759,9 @@ impl ClipatronApp {
                                         } else {
                                             Stroke::new(1.0_f32, theme::BORDER_WELL)
                                         })
-                                        .min_size(Vec2::new(122.0, 24.0)),
+                                        .min_size(Vec2::new(118.0, 24.0)),
                                     )
-                                    .on_hover_text("Crawl subdirectories for videos and image sequences to batch-convert into GIF/WebP/AVIF/APNG")
+                                    .on_hover_text("Crawl subdirectories for videos, animated images, and image sequences to batch-convert")
                                     .clicked()
                                 {
                                     if self.player.is_playing() {
@@ -2378,9 +2769,99 @@ impl ClipatronApp {
                                     }
                                     self.app_mode = AppMode::BatchCrawler;
                                 }
+
+                                let combine_label = if !self.combine_items.is_empty() {
+                                    format!("Combine ({})", self.combine_items.len())
+                                } else {
+                                    "Combine".to_string()
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(combine_label).strong().size(12.0).color(
+                                                if combine_active {
+                                                    Color32::WHITE
+                                                } else {
+                                                    theme::TEXT_SECONDARY
+                                                },
+                                            ),
+                                        )
+                                        .fill(if combine_active {
+                                            theme::CYAN_FILL
+                                        } else {
+                                            theme::BG_BTN_IDLE
+                                        })
+                                        .stroke(if combine_active {
+                                            Stroke::new(1.2_f32, theme::CYAN)
+                                        } else {
+                                            Stroke::new(1.0_f32, theme::BORDER_WELL)
+                                        })
+                                        .min_size(Vec2::new(96.0, 24.0)),
+                                    )
+                                    .on_hover_text("Combine images & GIFs side-by-side, stacked, or on top of each other with flip/mirror & loop sync")
+                                    .clicked()
+                                {
+                                    if self.player.is_playing() {
+                                        self.player.pause();
+                                    }
+                                    self.combine_last_tick = Some(Instant::now());
+                                    self.app_mode = AppMode::Combine;
+                                }
                             });
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                // Global Output Directory selector button
+                                let has_out_dir = self.global_output_dir.is_some();
+                                let out_dir_label = match &self.global_output_dir {
+                                    Some(p) => {
+                                        let short = p
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or_else(|| p.display().to_string());
+                                        format!("Output Dir: {}", truncate_middle(&short, 18))
+                                    }
+                                    None => "Output Dir...".to_string(),
+                                };
+                                let out_btn = ui.add(
+                                    egui::Button::new(
+                                        RichText::new(out_dir_label)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(if has_out_dir {
+                                                theme::EMERALD_BRIGHT
+                                            } else {
+                                                theme::TEXT_SECONDARY
+                                            }),
+                                    )
+                                    .fill(if has_out_dir {
+                                        theme::EMERALD_FILL
+                                    } else {
+                                        theme::BG_BTN_IDLE
+                                    })
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        if has_out_dir {
+                                            theme::EMERALD
+                                        } else {
+                                            theme::BORDER_WELL
+                                        },
+                                    ))
+                                    .min_size(Vec2::new(104.0, 24.0)),
+                                );
+                                let out_hover = match &self.global_output_dir {
+                                    Some(p) => format!(
+                                        "Global Output Directory: {}\nClick to change, clear, or toggle auto-save",
+                                        p.display()
+                                    ),
+                                    None => "Set a global default output directory for all modes".to_string(),
+                                };
+                                if out_btn.on_hover_text(out_hover).clicked() {
+                                    self.show_output_dir_window = !self.show_output_dir_window;
+                                }
+
+                                ui.add_space(6.0);
+
                                 if self.is_exporting() {
                                     ui.label(
                                         RichText::new("Exporting...")
@@ -2540,6 +3021,68 @@ impl ClipatronApp {
                                     if scan_btn.clicked() {
                                         self.trigger_batch_scan();
                                     }
+                                });
+                            }
+                            AppMode::Combine => {
+                                ui.horizontal(|ui| {
+                                    let busy = self.is_exporting();
+                                    if ui
+                                        .add_enabled(
+                                            !busy && self.combine_dialog_rx.is_none(),
+                                            egui::Button::new(
+                                                RichText::new("+ Add Images / GIFs...")
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(theme::CYAN_FILL)
+                                            .stroke(Stroke::new(1.0_f32, theme::CYAN))
+                                            .min_size(Vec2::new(160.0, 28.0)),
+                                        )
+                                        .on_hover_text(
+                                            "Pick images, GIFs, WebPs, or clips to combine (Ctrl+O or drag & drop)",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.open_combine_file_picker(ctx);
+                                    }
+
+                                    ui.separator();
+                                    ui.label(
+                                        RichText::new("Layout")
+                                            .size(11.5)
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
+                                    ui.add_enabled_ui(!busy, |ui| {
+                                        for lay in CombineLayout::ALL {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut self.combine_layout,
+                                                    lay,
+                                                    lay.label(),
+                                                )
+                                                .changed()
+                                            {
+                                                self.combine_last_render_key = 0;
+                                            }
+                                        }
+                                    });
+
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if !self.combine_items.is_empty()
+                                            && ui
+                                                .add_enabled(
+                                                    !busy,
+                                                    egui::Button::new("Clear All")
+                                                        .min_size(Vec2::new(76.0, 26.0)),
+                                                )
+                                                .clicked()
+                                        {
+                                            self.combine_items.clear();
+                                            self.combine_selected_id = None;
+                                            self.combine_preview_tex = None;
+                                            self.combine_last_render_key = 0;
+                                        }
+                                    });
                                 });
                             }
                         }
@@ -3512,6 +4055,10 @@ impl ClipatronApp {
                                         });
                                 }
                                 } // end Video web_optimize block
+                                else {
+                                    ui.add_space(10.0);
+                                    self.render_anim_target_filesize_control(ui);
+                                }
                             });
 
                             ui.add_space(10.0);
@@ -8013,6 +8560,9 @@ impl ClipatronApp {
                                             );
                                         });
                                     }
+
+                                    ui.add_space(8.0);
+                                    self.render_anim_target_filesize_control(ui);
                                 });
                             }
 
@@ -8072,6 +8622,8 @@ impl ClipatronApp {
                                     && !self.is_loading()
                                     && self.parsed_speed().is_some()
                                     && self.custom_aspect_is_valid()
+                                    && (!self.export_web_optimize
+                                        || self.parsed_target_mb().is_some())
                                     && self.anim_format.is_available(&self.available_encoders)
                                     && (self.batch_output_mode == BatchOutputMode::NextToSource
                                         || !self.batch_output_dir_input.trim().is_empty());
@@ -10289,6 +10841,1166 @@ impl ClipatronApp {
             self.batch_lightbox = None;
         }
     }
+
+    fn render_anim_target_filesize_control(&mut self, ui: &mut egui::Ui) {
+        ui.checkbox(
+            &mut self.export_web_optimize,
+            RichText::new("Target filesize").strong(),
+        );
+        if self.export_web_optimize {
+            ui.add_space(4.0);
+            theme::well_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Target size");
+                    let mb_ok = self.parsed_target_mb().is_some();
+                    let mut edit = egui::TextEdit::singleline(&mut self.export_target_mb_input)
+                        .desired_width(58.0)
+                        .font(egui::TextStyle::Monospace)
+                        .hint_text("8.0");
+                    if !mb_ok {
+                        edit = edit.text_color(theme::CRIMSON);
+                    }
+                    ui.add(edit);
+                    ui.label("MB");
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    for preset in ["2", "8", "10", "25"] {
+                        if ui.small_button(format!("{preset} MB")).clicked() {
+                            self.export_target_mb_input = format!("{preset}.0");
+                        }
+                    }
+                });
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(
+                        "Automatically lowers quality, dimensions, or FPS if output exceeds limit.",
+                    )
+                    .size(10.5)
+                    .color(theme::TEXT_SECONDARY),
+                );
+            });
+        }
+    }
+
+    fn render_global_output_dir_window(&mut self, ctx: &egui::Context) {
+        if !self.show_output_dir_window {
+            return;
+        }
+
+        let mut open = true;
+        let mut apply_typed = false;
+        let mut clear_dir = false;
+        let mut quick_save_changed = false;
+
+        egui::Window::new("Global Output Directory")
+            .id(Id::new("global_output_dir_window"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(470.0)
+            .frame(theme::deck_frame().inner_margin(Margin::same(14)))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Default folder used for exports across Clip Editor, Batch Crawler, and Combine mode.",
+                    )
+                    .size(11.5)
+                    .color(theme::TEXT_SECONDARY),
+                );
+                ui.add_space(8.0);
+
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 96.0).max(200.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.global_output_dir_input)
+                            .desired_width(w)
+                            .font(egui::TextStyle::Monospace)
+                            .hint_text("Choose or paste an output directory..."),
+                    );
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        apply_typed = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            self.global_output_dir_dialog_rx.is_none(),
+                            egui::Button::new("Browse...").min_size(Vec2::new(84.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        self.open_global_output_dir_picker(ctx);
+                    }
+                });
+
+                ui.add_space(8.0);
+                if ui
+                    .checkbox(
+                        &mut self.quick_save_to_output_dir,
+                        "Auto-save directly into Global Output Directory (skip Save As dialog)",
+                    )
+                    .on_hover_text(
+                        "When checked and a Global Output Directory is set, Clip Editor and Combine exports save directly into that folder with automatic non-overwriting filenames.",
+                    )
+                    .changed()
+                {
+                    quick_save_changed = true;
+                }
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Save Directory").strong().color(Color32::WHITE),
+                            )
+                            .fill(theme::CYAN_FILL)
+                            .stroke(Stroke::new(1.0_f32, theme::CYAN)),
+                        )
+                        .clicked()
+                    {
+                        apply_typed = true;
+                    }
+                    if self.global_output_dir.is_some()
+                        && ui.button("Clear (Use Default)").clicked()
+                    {
+                        clear_dir = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            self.show_output_dir_window = false;
+                        }
+                    });
+                });
+            });
+
+        if clear_dir {
+            self.apply_global_output_dir(None);
+            self.banner = BannerState::Success("Global output directory cleared.".to_string());
+        } else if apply_typed {
+            let trimmed = self.global_output_dir_input.trim();
+            if trimmed.is_empty() {
+                self.apply_global_output_dir(None);
+            } else {
+                let p = crate::loader::normalize_local_path(trimmed);
+                let _ = std::fs::create_dir_all(&p);
+                self.apply_global_output_dir(Some(p.clone()));
+                self.banner = BannerState::Success(format!(
+                    "Global output directory set to {}",
+                    p.display()
+                ));
+            }
+        } else if quick_save_changed {
+            self.persist_global_settings();
+        }
+
+        if !open {
+            self.show_output_dir_window = false;
+        }
+    }
+
+    fn tick_combine_preview(&mut self, ctx: &egui::Context) {
+        let enabled_items: Vec<&CombineItem> =
+            self.combine_items.iter().filter(|i| i.enabled).collect();
+        if enabled_items.is_empty() {
+            self.combine_preview_tex = None;
+            return;
+        }
+
+        let speed = self.parsed_speed().unwrap_or(1.0);
+        let plan = compute_sync_plan(&self.combine_items, self.combine_sync_mode, speed);
+        let any_anim = plan.per_item.iter().any(|p| p.is_animated);
+
+        if self.combine_playing && any_anim {
+            let now = Instant::now();
+            if let Some(prev) = self.combine_last_tick {
+                let dt = now.duration_since(prev).as_secs_f64().min(0.25);
+                self.combine_play_clock =
+                    (self.combine_play_clock + dt).rem_euclid(plan.output_duration_secs.max(0.05));
+            }
+            self.combine_last_tick = Some(now);
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        } else {
+            self.combine_last_tick = None;
+        }
+
+        // Compute render key so we only re-composite when the quantized frame or any transform changes
+        let quantized_step = (self.combine_play_clock * 30.0).floor() as u64;
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(quantized_step);
+        mix(self.combine_layout as u64);
+        mix(self.combine_gap_px as u64);
+        mix(self.combine_transparent_bg as u64);
+        mix(u32::from_le_bytes([
+            self.combine_bg_color[0],
+            self.combine_bg_color[1],
+            self.combine_bg_color[2],
+            0,
+        ]) as u64);
+        mix((speed * 100.0) as u64);
+        mix(match self.combine_sync_mode {
+            LoopSyncMode::MatchLongest => 1,
+            LoopSyncMode::MatchShortest => 2,
+            LoopSyncMode::SmartMultiple => 3,
+            LoopSyncMode::MatchItem(i) => 100 + i as u64,
+            LoopSyncMode::Manual => 4,
+        });
+        for item in &self.combine_items {
+            mix(item.id);
+            mix(item.enabled as u64);
+            mix(item.flip_h as u64);
+            mix(item.flip_v as u64);
+            mix(item.mirror as u64);
+            mix((item.manual_speed * 100.0) as u64);
+            mix(item.pos_x.to_bits() as u64);
+            mix(item.pos_y.to_bits() as u64);
+            mix(item.scale.to_bits() as u64);
+            mix(item.opacity.to_bits() as u64);
+        }
+
+        if self.combine_last_render_key == h && self.combine_preview_tex.is_some() {
+            return;
+        }
+        self.combine_last_render_key = h;
+
+        let mut sampled_refs: Vec<&CombineItem> = Vec::new();
+        let mut sampled_frames: Vec<image::RgbaImage> = Vec::new();
+        for (idx, item) in self.combine_items.iter().enumerate() {
+            if !item.enabled {
+                continue;
+            }
+            let item_t = if plan.per_item[idx].is_animated {
+                self.combine_play_clock * plan.per_item[idx].effective_speed
+            } else {
+                0.0
+            };
+            if let Some(raw) = item.sample_preview_frame(item_t) {
+                let xformed = apply_item_transforms(raw, item.flip_h, item.flip_v, item.mirror);
+                sampled_refs.push(item);
+                sampled_frames.push(xformed);
+            }
+        }
+
+        let bg_rgba = if self.combine_transparent_bg {
+            [0, 0, 0, 0]
+        } else {
+            [
+                self.combine_bg_color[0],
+                self.combine_bg_color[1],
+                self.combine_bg_color[2],
+                255,
+            ]
+        };
+
+        if let Some(comp) = composite_combine_frame(
+            &sampled_refs,
+            &sampled_frames,
+            self.combine_layout,
+            self.combine_gap_px,
+            bg_rgba,
+        ) {
+            let w = comp.width() as usize;
+            let h = comp.height() as usize;
+            let color_img = ColorImage::from_rgba_unmultiplied([w, h], comp.as_raw());
+            match &mut self.combine_preview_tex {
+                Some(tex) => tex.set(color_img, TextureOptions::LINEAR),
+                None => {
+                    self.combine_preview_tex = Some(ctx.load_texture(
+                        "combine_live_preview",
+                        color_img,
+                        TextureOptions::LINEAR,
+                    ));
+                }
+            }
+        }
+    }
+
+    fn render_combine_panel(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::right("combine_export_panel")
+            .resizable(true)
+            .default_width(328.0)
+            .min_width(292.0)
+            .max_width(440.0)
+            .frame(
+                Frame::new()
+                    .fill(theme::BG_VOID)
+                    .inner_margin(Margin {
+                        left: 0,
+                        right: 14,
+                        top: 0,
+                        bottom: 12,
+                    }),
+            )
+            .show(ctx, |ui| {
+                let panel_resp = theme::deck_frame()
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                            let exporting = self.is_exporting();
+
+                            ui.label(theme::section_heading("LAYOUT & LOOP SYNC"));
+                            ui.add_space(6.0);
+
+                            ui.add_enabled_ui(!exporting, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.add_sized([74.0, 22.0], egui::Label::new("Layout"));
+                                    egui::ComboBox::from_id_salt("combine_layout_combo")
+                                        .width(ui.available_width())
+                                        .selected_text(self.combine_layout.label())
+                                        .show_ui(ui, |ui| {
+                                            for lay in CombineLayout::ALL {
+                                                ui.selectable_value(
+                                                    &mut self.combine_layout,
+                                                    lay,
+                                                    lay.label(),
+                                                );
+                                            }
+                                        });
+                                });
+
+                                if self.combine_layout != CombineLayout::OverlayOnTop {
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized([74.0, 20.0], egui::Label::new("Gap"));
+                                        ui.add(
+                                            egui::Slider::new(&mut self.combine_gap_px, 0..=40)
+                                                .suffix(" px"),
+                                        );
+                                    });
+                                }
+
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(
+                                        &mut self.combine_transparent_bg,
+                                        "Transparent background",
+                                    );
+                                    if !self.combine_transparent_bg {
+                                        ui.color_edit_button_srgb(&mut self.combine_bg_color);
+                                    }
+                                });
+
+                                ui.add_space(6.0);
+
+                                // Loop Sync selector
+                                ui.horizontal(|ui| {
+                                    ui.add_sized([74.0, 22.0], egui::Label::new("Loop Sync"));
+                                    egui::ComboBox::from_id_salt("combine_sync_combo")
+                                        .width(ui.available_width())
+                                        .selected_text(self.combine_sync_mode.label())
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut self.combine_sync_mode,
+                                                LoopSyncMode::MatchLongest,
+                                                LoopSyncMode::MatchLongest.label(),
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.combine_sync_mode,
+                                                LoopSyncMode::MatchShortest,
+                                                LoopSyncMode::MatchShortest.label(),
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.combine_sync_mode,
+                                                LoopSyncMode::SmartMultiple,
+                                                LoopSyncMode::SmartMultiple.label(),
+                                            );
+                                            for idx in 0..self.combine_items.len() {
+                                                if self.combine_items[idx].is_animated {
+                                                    let name = truncate_middle(
+                                                        &self.combine_items[idx].name,
+                                                        14,
+                                                    );
+                                                    ui.selectable_value(
+                                                        &mut self.combine_sync_mode,
+                                                        LoopSyncMode::MatchItem(idx),
+                                                        format!("Match #{}: {name}", idx + 1),
+                                                    );
+                                                }
+                                            }
+                                            ui.selectable_value(
+                                                &mut self.combine_sync_mode,
+                                                LoopSyncMode::Manual,
+                                                LoopSyncMode::Manual.label(),
+                                            );
+                                        });
+                                });
+
+                                // Live loop-sync summary badge
+                                if !self.combine_items.is_empty() {
+                                    let speed = self.parsed_speed().unwrap_or(1.0);
+                                    let plan = compute_sync_plan(
+                                        &self.combine_items,
+                                        self.combine_sync_mode,
+                                        speed,
+                                    );
+                                    ui.add_space(4.0);
+                                    theme::telemetry_badge_frame().show(ui, |ui| {
+                                        let mut parts = vec![format!(
+                                            "Loop: {:.2}s",
+                                            plan.output_duration_secs
+                                        )];
+                                        for (i, info) in plan.per_item.iter().enumerate() {
+                                            if self.combine_items[i].enabled && info.is_animated {
+                                                parts.push(format!(
+                                                    "#{}: {:.2}× ({}×)",
+                                                    i + 1,
+                                                    info.effective_speed,
+                                                    info.loop_count
+                                                ));
+                                            }
+                                        }
+                                        ui.label(
+                                            RichText::new(parts.join("  •  "))
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(theme::CYAN_BRIGHT),
+                                        );
+                                    });
+                                }
+                            });
+
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+
+                            ui.label(theme::section_heading("OUTPUT SETTINGS"));
+                            ui.add_space(6.0);
+
+                            ui.add_enabled_ui(!exporting, |ui| {
+                                // Output filename
+                                ui.horizontal(|ui| {
+                                    ui.add_sized([74.0, 22.0], egui::Label::new("Filename"));
+                                    let w = (ui.available_width() - 38.0).max(90.0);
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.combine_output_name)
+                                            .desired_width(w)
+                                            .font(egui::TextStyle::Monospace)
+                                            .hint_text("combined"),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(".{}", self.anim_format.extension()))
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(theme::TEXT_MUTED),
+                                    );
+                                });
+
+                                ui.add_space(6.0);
+
+                                // Full shared animated export controls (GIF/WebP/AVIF/APNG, Quality, FPS, Loop, Ping-Pong, Trim Transparency, Advanced)
+                                self.render_anim_export_controls(ui);
+
+                                ui.add_space(6.0);
+
+                                // Master speed
+                                ui.horizontal(|ui| {
+                                    ui.add_sized([74.0, 22.0], egui::Label::new("Speed"));
+                                    let speed_ok = self.parsed_speed().is_some();
+                                    let mut edit =
+                                        egui::TextEdit::singleline(&mut self.export_speed_input)
+                                            .desired_width(58.0)
+                                            .font(egui::TextStyle::Monospace)
+                                            .hint_text("1.0");
+                                    if !speed_ok {
+                                        edit = edit.text_color(theme::CRIMSON);
+                                    }
+                                    ui.add(edit);
+                                    ui.label("x");
+                                    for preset in ["0.5", "1.0", "1.5", "2.0"] {
+                                        if ui.small_button(format!("{preset}x")).clicked() {
+                                            self.export_speed_input = preset.to_string();
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(6.0);
+
+                                // Resolution preset
+                                ui.horizontal(|ui| {
+                                    ui.add_sized([74.0, 22.0], egui::Label::new("Resolution"));
+                                    egui::ComboBox::from_id_salt("combine_res_combo")
+                                        .width(ui.available_width())
+                                        .selected_text(self.export_resolution.label())
+                                        .show_ui(ui, |ui| {
+                                            for res in ResolutionPreset::ALL {
+                                                ui.selectable_value(
+                                                    &mut self.export_resolution,
+                                                    res,
+                                                    res.label(),
+                                                );
+                                            }
+                                        });
+                                });
+
+                                if self.export_resolution == ResolutionPreset::Custom {
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized([74.0, 22.0], egui::Label::new(""));
+                                        ui.add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.export_custom_w_input,
+                                            )
+                                            .desired_width(64.0)
+                                            .hint_text("W (auto)"),
+                                        );
+                                        ui.label("×");
+                                        ui.add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.export_custom_h_input,
+                                            )
+                                            .desired_width(64.0)
+                                            .hint_text("H (auto)"),
+                                        );
+                                    });
+                                }
+
+                                ui.add_space(8.0);
+                                self.render_anim_target_filesize_control(ui);
+                            });
+
+                            ui.add_space(12.0);
+                            ui.separator();
+                            ui.add_space(10.0);
+
+                            // Export progress / action button
+                            if let Some(status) = &self.export_status {
+                                ui.label(
+                                    RichText::new(&status.message)
+                                        .strong()
+                                        .size(12.0)
+                                        .color(theme::CYAN_BRIGHT),
+                                );
+                                ui.add_space(4.0);
+                                ui.add(
+                                    ProgressBar::new(status.progress)
+                                        .fill(theme::CYAN)
+                                        .desired_width(ui.available_width())
+                                        .desired_height(12.0),
+                                );
+                                ui.add_space(8.0);
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Cancel Export")
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(theme::CRIMSON_FILL)
+                                        .stroke(Stroke::new(1.0_f32, theme::CRIMSON))
+                                        .min_size(Vec2::new(ui.available_width(), 34.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.cancel_export();
+                                }
+                            } else {
+                                let enabled_cnt =
+                                    self.combine_items.iter().filter(|i| i.enabled).count();
+                                let can_export = enabled_cnt > 0
+                                    && self.parsed_speed().is_some()
+                                    && (!self.export_web_optimize
+                                        || self.parsed_target_mb().is_some())
+                                    && self.anim_format.is_available(&self.available_encoders)
+                                    && self.combine_save_dialog_rx.is_none();
+
+                                let btn_lbl = format!(
+                                    "Export Combined {}...",
+                                    self.anim_format.short_name()
+                                );
+                                if ui
+                                    .add_enabled(
+                                        can_export,
+                                        egui::Button::new(
+                                            RichText::new(btn_lbl)
+                                                .strong()
+                                                .size(13.5)
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(theme::CYAN_FILL)
+                                        .stroke(Stroke::new(1.2_f32, theme::CYAN))
+                                        .min_size(Vec2::new(ui.available_width(), 36.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.trigger_combine_export(ctx);
+                                }
+                            }
+                        });
+                    });
+                theme::paint_top_glow_line(
+                    ui.painter(),
+                    panel_resp.response.rect,
+                    theme::CYAN,
+                    theme::VIOLET,
+                );
+            });
+    }
+
+    fn render_combine_items_panel(&mut self, ctx: &egui::Context) {
+        if self.combine_items.is_empty() {
+            return;
+        }
+
+        let exporting = self.is_exporting();
+        let speed = self.parsed_speed().unwrap_or(1.0);
+        let plan = compute_sync_plan(&self.combine_items, self.combine_sync_mode, speed);
+        let mut move_up: Option<usize> = None;
+        let mut move_down: Option<usize> = None;
+        let mut remove_idx: Option<usize> = None;
+        let len = self.combine_items.len();
+
+        egui::TopBottomPanel::bottom("combine_items_panel")
+            .resizable(true)
+            .default_height(215.0)
+            .min_height(150.0)
+            .max_height(360.0)
+            .frame(
+                Frame::new()
+                    .fill(theme::BG_VOID)
+                    .inner_margin(Margin {
+                        left: 14,
+                        right: 10,
+                        top: 0,
+                        bottom: 12,
+                    }),
+            )
+            .show(ctx, |ui| {
+                let resp = theme::deck_frame()
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(theme::section_heading("LAYERS / ITEMS (FLIP, MIRROR & SYNC)"));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(match self.combine_layout {
+                                        CombineLayout::SideBySide => "Order: Left → Right",
+                                        CombineLayout::StackedVertical => "Order: Top → Bottom",
+                                        CombineLayout::OverlayOnTop => {
+                                            "Order: Bottom → Top (drag layers in preview)"
+                                        }
+                                    })
+                                    .size(11.0)
+                                    .color(theme::TEXT_SECONDARY),
+                                );
+                            });
+                        });
+                        ui.add_space(4.0);
+
+                        ScrollArea::vertical()
+                            .id_salt("combine_items_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for idx in 0..len {
+                                    let id = self.combine_items[idx].id;
+                                    let is_sel = self.combine_selected_id == Some(id);
+                                    let sync_info = &plan.per_item[idx];
+
+                                    Frame::new()
+                                        .fill(if is_sel {
+                                            theme::CYAN_DIM_BG
+                                        } else {
+                                            theme::BG_WELL
+                                        })
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            if is_sel {
+                                                theme::CYAN
+                                            } else {
+                                                theme::BORDER_WELL
+                                            },
+                                        ))
+                                        .corner_radius(CornerRadius::same(5))
+                                        .inner_margin(Margin::symmetric(8, 5))
+                                        .show(ui, |ui| {
+                                            ui.add_enabled_ui(!exporting, |ui| {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.checkbox(
+                                                        &mut self.combine_items[idx].enabled,
+                                                        "",
+                                                    );
+
+                                                    // Index badge
+                                                    Frame::new()
+                                                        .fill(theme::VIOLET_DIM_BG)
+                                                        .stroke(Stroke::new(1.0_f32, theme::VIOLET))
+                                                        .corner_radius(CornerRadius::same(3))
+                                                        .inner_margin(Margin::symmetric(5, 1))
+                                                        .show(ui, |ui| {
+                                                            ui.label(
+                                                                RichText::new(format!("#{}", idx + 1))
+                                                                    .monospace()
+                                                                    .strong()
+                                                                    .size(10.5)
+                                                                    .color(theme::CYAN_BRIGHT),
+                                                            );
+                                                        });
+
+                                                    if ui
+                                                        .selectable_label(
+                                                            is_sel,
+                                                            RichText::new(truncate_middle(
+                                                                &self.combine_items[idx].name,
+                                                                20,
+                                                            ))
+                                                            .strong()
+                                                            .size(12.0),
+                                                        )
+                                                        .on_hover_text(
+                                                            self.combine_items[idx]
+                                                                .path
+                                                                .display()
+                                                                .to_string(),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.combine_selected_id = Some(id);
+                                                    }
+
+                                                    // Metadata + live synced speed badge
+                                                    let meta = if self.combine_items[idx].is_animated {
+                                                        format!(
+                                                            "{}×{} • {:.2}s → {:.2}× ({} loop{})",
+                                                            self.combine_items[idx].src_width,
+                                                            self.combine_items[idx].src_height,
+                                                            self.combine_items[idx].duration_secs,
+                                                            sync_info.effective_speed,
+                                                            sync_info.loop_count,
+                                                            if sync_info.loop_count == 1 {
+                                                                ""
+                                                            } else {
+                                                                "s"
+                                                            }
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "{}×{} • Static Image",
+                                                            self.combine_items[idx].src_width,
+                                                            self.combine_items[idx].src_height,
+                                                        )
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(meta)
+                                                            .monospace()
+                                                            .size(10.5)
+                                                            .color(theme::CYAN_BRIGHT),
+                                                    );
+
+                                                    ui.separator();
+
+                                                    // Flip H / Flip V / Mirror right on the row!
+                                                    let fh = &mut self.combine_items[idx].flip_h;
+                                                    if ui
+                                                        .selectable_label(*fh, "Flip H")
+                                                        .on_hover_text("Flip horizontally (left ↔ right)")
+                                                        .clicked()
+                                                    {
+                                                        *fh = !*fh;
+                                                    }
+                                                    let fv = &mut self.combine_items[idx].flip_v;
+                                                    if ui
+                                                        .selectable_label(*fv, "Flip V")
+                                                        .on_hover_text("Flip vertically (top ↔ bottom)")
+                                                        .clicked()
+                                                    {
+                                                        *fv = !*fv;
+                                                    }
+
+                                                    egui::ComboBox::from_id_salt(("combine_mirror", id))
+                                                        .width(106.0)
+                                                        .selected_text(
+                                                            self.combine_items[idx].mirror.label(),
+                                                        )
+                                                        .show_ui(ui, |ui| {
+                                                            for m in MirrorMode::ALL {
+                                                                ui.selectable_value(
+                                                                    &mut self.combine_items[idx]
+                                                                        .mirror,
+                                                                    m,
+                                                                    m.label(),
+                                                                );
+                                                            }
+                                                        });
+
+                                                    if self.combine_sync_mode == LoopSyncMode::Manual
+                                                        && self.combine_items[idx].is_animated
+                                                    {
+                                                        ui.label("Speed");
+                                                        ui.add(
+                                                            egui::DragValue::new(
+                                                                &mut self.combine_items[idx]
+                                                                    .manual_speed,
+                                                            )
+                                                            .range(0.1..=16.0)
+                                                            .speed(0.05)
+                                                            .fixed_decimals(2)
+                                                            .suffix("×"),
+                                                        );
+                                                    }
+
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            if ui
+                                                                .small_button("×")
+                                                                .on_hover_text("Remove item")
+                                                                .clicked()
+                                                            {
+                                                                remove_idx = Some(idx);
+                                                            }
+                                                            if ui
+                                                                .add_enabled(
+                                                                    idx + 1 < len,
+                                                                    egui::Button::new("▼").small(),
+                                                                )
+                                                                .on_hover_text("Move down / right / forward")
+                                                                .clicked()
+                                                            {
+                                                                move_down = Some(idx);
+                                                            }
+                                                            if ui
+                                                                .add_enabled(
+                                                                    idx > 0,
+                                                                    egui::Button::new("▲").small(),
+                                                                )
+                                                                .on_hover_text("Move up / left / back")
+                                                                .clicked()
+                                                            {
+                                                                move_up = Some(idx);
+                                                            }
+                                                        },
+                                                    );
+                                                });
+
+                                                // Extra positioning / scale / opacity row in OverlayOnTop layout
+                                                if self.combine_layout == CombineLayout::OverlayOnTop
+                                                    && is_sel
+                                                {
+                                                    ui.add_space(4.0);
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.label("Scale");
+                                                        let mut sc =
+                                                            self.combine_items[idx].scale * 100.0;
+                                                        if ui
+                                                            .add(
+                                                                egui::DragValue::new(&mut sc)
+                                                                    .range(5.0..=300.0)
+                                                                    .speed(1.0)
+                                                                    .fixed_decimals(0)
+                                                                    .suffix("%"),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            self.combine_items[idx].scale =
+                                                                (sc / 100.0).clamp(0.05, 3.0);
+                                                        }
+
+                                                        ui.label("Opacity");
+                                                        let mut op =
+                                                            self.combine_items[idx].opacity * 100.0;
+                                                        if ui
+                                                            .add(
+                                                                egui::DragValue::new(&mut op)
+                                                                    .range(0.0..=100.0)
+                                                                    .speed(1.0)
+                                                                    .fixed_decimals(0)
+                                                                    .suffix("%"),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            self.combine_items[idx].opacity =
+                                                                (op / 100.0).clamp(0.0, 1.0);
+                                                        }
+
+                                                        ui.label("X");
+                                                        let mut px =
+                                                            self.combine_items[idx].pos_x * 100.0;
+                                                        if ui
+                                                            .add(
+                                                                egui::DragValue::new(&mut px)
+                                                                    .range(-25.0..=125.0)
+                                                                    .speed(0.5)
+                                                                    .fixed_decimals(0)
+                                                                    .suffix("%"),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            self.combine_items[idx].pos_x =
+                                                                (px / 100.0).clamp(-0.25, 1.25);
+                                                        }
+
+                                                        ui.label("Y");
+                                                        let mut py =
+                                                            self.combine_items[idx].pos_y * 100.0;
+                                                        if ui
+                                                            .add(
+                                                                egui::DragValue::new(&mut py)
+                                                                    .range(-25.0..=125.0)
+                                                                    .speed(0.5)
+                                                                    .fixed_decimals(0)
+                                                                    .suffix("%"),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            self.combine_items[idx].pos_y =
+                                                                (py / 100.0).clamp(-0.25, 1.25);
+                                                        }
+
+                                                        if ui.small_button("Center").clicked() {
+                                                            self.combine_items[idx].pos_x = 0.5;
+                                                            self.combine_items[idx].pos_y = 0.5;
+                                                        }
+                                                        if ui.small_button("Reset 100%").clicked() {
+                                                            self.combine_items[idx].scale = 1.0;
+                                                            self.combine_items[idx].opacity = 1.0;
+                                                        }
+                                                    });
+                                                }
+                                            });
+                                        });
+                                    ui.add_space(3.0);
+                                }
+                            });
+                    });
+                theme::paint_top_glow_line(
+                    ui.painter(),
+                    resp.response.rect,
+                    theme::CYAN,
+                    theme::VIOLET,
+                );
+            });
+
+        if let Some(i) = move_up {
+            if i > 0 {
+                self.combine_items.swap(i, i - 1);
+                self.combine_last_render_key = 0;
+            }
+        }
+        if let Some(i) = move_down {
+            if i + 1 < self.combine_items.len() {
+                self.combine_items.swap(i, i + 1);
+                self.combine_last_render_key = 0;
+            }
+        }
+        if let Some(i) = remove_idx {
+            let removed = self.combine_items.remove(i);
+            if self.combine_selected_id == Some(removed.id) {
+                self.combine_selected_id = self.combine_items.last().map(|it| it.id);
+            }
+            if let LoopSyncMode::MatchItem(ref_idx) = self.combine_sync_mode {
+                if ref_idx >= self.combine_items.len() {
+                    self.combine_sync_mode = LoopSyncMode::MatchLongest;
+                }
+            }
+            self.combine_last_render_key = 0;
+        }
+    }
+
+    fn render_combine_viewport(&mut self, ctx: &egui::Context) {
+        let has_items = !self.combine_items.is_empty();
+        let speed = self.parsed_speed().unwrap_or(1.0);
+        let plan = compute_sync_plan(&self.combine_items, self.combine_sync_mode, speed);
+        let loop_dur = plan.output_duration_secs.max(0.05);
+
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(theme::BG_VOID)
+                    .inner_margin(Margin {
+                        left: 14,
+                        right: 10,
+                        top: 0,
+                        bottom: if has_items { 8 } else { 12 },
+                    }),
+            )
+            .show(ctx, |ui| {
+                let outer_resp = theme::deck_frame()
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        if !has_items {
+                            let avail = ui.available_rect_before_wrap();
+                            let painter = ui.painter();
+                            theme::paint_hud_brackets(
+                                painter,
+                                avail,
+                                14.0,
+                                Color32::from_rgba_unmultiplied(0, 216, 255, 80),
+                            );
+                            painter.text(
+                                avail.center() - Vec2::new(0.0, 22.0),
+                                Align2::CENTER_CENTER,
+                                "Combine Images & GIFs",
+                                egui::FontId::monospace(20.0),
+                                theme::CYAN_BRIGHT,
+                            );
+                            painter.text(
+                                avail.center() + Vec2::new(0.0, 6.0),
+                                Align2::CENTER_CENTER,
+                                "Click '+ Add Images / GIFs...' above or drag & drop 2+ files here.",
+                                egui::FontId::proportional(13.0),
+                                theme::TEXT_PRIMARY,
+                            );
+                            painter.text(
+                                avail.center() + Vec2::new(0.0, 28.0),
+                                Align2::CENTER_CENTER,
+                                "Place Side by Side, Stacked Top/Bottom, or On Top of each other • Flip / Mirror • Auto-sync loop speeds!",
+                                egui::FontId::proportional(12.0),
+                                theme::TEXT_SECONDARY,
+                            );
+                            return;
+                        }
+
+                        // Reserve compact playback strip at the bottom of the viewport
+                        let ctrl_h = 30.0;
+                        let canvas_h = (ui.available_height() - ctrl_h - 6.0).max(120.0);
+                        let (canvas_area, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), canvas_h),
+                            Sense::hover(),
+                        );
+
+                        if let Some(tex) = &self.combine_preview_tex {
+                            let tsz = tex.size_vec2();
+                            let scale = ((canvas_area.width() - 12.0) / tsz.x.max(1.0))
+                                .min((canvas_area.height() - 12.0) / tsz.y.max(1.0))
+                                .min(3.0);
+                            let disp = tsz * scale;
+                            let img_rect = egui::Rect::from_center_size(canvas_area.center(), disp);
+                            let painter = ui.painter();
+                            paint_transparency_checkerboard(painter, img_rect, 10.0);
+                            painter.image(
+                                tex.id(),
+                                img_rect,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                Color32::WHITE,
+                            );
+                            painter.rect_stroke(
+                                img_rect,
+                                CornerRadius::same(2),
+                                Stroke::new(1.0_f32, theme::BORDER_DECK),
+                                egui::StrokeKind::Inside,
+                            );
+
+                            // Interactive drag-to-position when in OverlayOnTop layout!
+                            if self.combine_layout == CombineLayout::OverlayOnTop
+                                && !self.is_exporting()
+                            {
+                                let drag_resp = ui.interact(
+                                    img_rect,
+                                    Id::new("combine_overlay_drag_area"),
+                                    Sense::click_and_drag(),
+                                );
+                                if drag_resp.drag_started() {
+                                    self.combine_dragging_id = None;
+                                    if let Some(pos) = ctx.input(|i| {
+                                        i.pointer
+                                            .press_origin()
+                                            .or_else(|| i.pointer.interact_pos())
+                                    }) {
+                                        // Drag the selected item (or top-most enabled item)
+                                        let target_id = self
+                                            .combine_selected_id
+                                            .filter(|sid| {
+                                                self.combine_items
+                                                    .iter()
+                                                    .any(|it| it.id == *sid && it.enabled)
+                                            })
+                                            .or_else(|| {
+                                                self.combine_items
+                                                    .iter()
+                                                    .rev()
+                                                    .find(|it| it.enabled)
+                                                    .map(|it| it.id)
+                                            });
+                                        if let Some(tid) = target_id {
+                                            if let Some(it) =
+                                                self.combine_items.iter().find(|i| i.id == tid)
+                                            {
+                                                let nx = (pos.x - img_rect.left())
+                                                    / img_rect.width().max(1.0);
+                                                let ny = (pos.y - img_rect.top())
+                                                    / img_rect.height().max(1.0);
+                                                self.combine_dragging_id = Some(tid);
+                                                self.combine_selected_id = Some(tid);
+                                                self.combine_drag_offset =
+                                                    (nx - it.pos_x, ny - it.pos_y);
+                                            }
+                                        }
+                                    }
+                                }
+                                if drag_resp.dragged() {
+                                    if let (Some(tid), Some(pos)) = (
+                                        self.combine_dragging_id,
+                                        ctx.input(|i| i.pointer.interact_pos()),
+                                    ) {
+                                        let nx = (pos.x - img_rect.left())
+                                            / img_rect.width().max(1.0);
+                                        let ny = (pos.y - img_rect.top())
+                                            / img_rect.height().max(1.0);
+                                        let (ox, oy) = self.combine_drag_offset;
+                                        if let Some(it) =
+                                            self.combine_items.iter_mut().find(|i| i.id == tid)
+                                        {
+                                            it.pos_x = (nx - ox).clamp(-0.25, 1.25);
+                                            it.pos_y = (ny - oy).clamp(-0.25, 1.25);
+                                            self.combine_last_render_key = 0;
+                                        }
+                                    }
+                                }
+                                if drag_resp.drag_stopped() {
+                                    self.combine_dragging_id = None;
+                                }
+                            }
+                        }
+
+                        ui.add_space(6.0);
+
+                        // Compact loop playback bar
+                        ui.horizontal(|ui| {
+                            let play_lbl = if self.combine_playing { "Pause" } else { "Play" };
+                            if ui
+                                .add(egui::Button::new(play_lbl).min_size(Vec2::new(58.0, 24.0)))
+                                .clicked()
+                            {
+                                self.combine_playing = !self.combine_playing;
+                                if self.combine_playing {
+                                    self.combine_last_tick = Some(Instant::now());
+                                }
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "{:.2}s / {:.2}s",
+                                    self.combine_play_clock, loop_dur
+                                ))
+                                .monospace()
+                                .size(11.0)
+                                .color(theme::CYAN_BRIGHT),
+                            );
+                            let sw = (ui.available_width() - 12.0).max(80.0);
+                            ui.spacing_mut().slider_width = sw;
+                            let mut pos = self.combine_play_clock.clamp(0.0, loop_dur);
+                            if ui
+                                .add(egui::Slider::new(&mut pos, 0.0..=loop_dur).show_value(false))
+                                .changed()
+                            {
+                                self.combine_play_clock = pos;
+                                self.combine_last_render_key = 0;
+                            }
+                        });
+                    });
+                theme::paint_top_glow_line(
+                    ui.painter(),
+                    outer_resp.response.rect,
+                    theme::CYAN,
+                    theme::VIOLET,
+                );
+            });
+    }
 }
 
 impl eframe::App for ClipatronApp {
@@ -10314,7 +12026,15 @@ impl eframe::App for ClipatronApp {
                 self.render_batch_frame_manager(ctx);
                 self.render_batch_lightbox(ctx);
             }
+            AppMode::Combine => {
+                self.tick_combine_preview(ctx);
+                self.render_combine_panel(ctx);
+                self.render_combine_items_panel(ctx);
+                self.render_combine_viewport(ctx);
+            }
         }
+
+        self.render_global_output_dir_window(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -10377,6 +12097,32 @@ fn paint_trim_crop_overlay(painter: &egui::Painter, img_rect: egui::Rect, crop: 
         Stroke::new(1.5_f32, theme::EMERALD_BRIGHT),
         egui::StrokeKind::Inside,
     );
+}
+
+fn unique_path_in_dir(dir: &Path, filename: &str) -> PathBuf {
+    let base = dir.join(filename);
+    if !base.exists() {
+        return base;
+    }
+    let stem = base
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "output".to_string());
+    let ext = base
+        .extension()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    for n in 1..=9999 {
+        let candidate = if ext.is_empty() {
+            dir.join(format!("{stem}_{n}"))
+        } else {
+            dir.join(format!("{stem}_{n}.{ext}"))
+        };
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    base
 }
 
 fn nice_timeline_step(view_dur: f64, width_px: f32) -> f64 {

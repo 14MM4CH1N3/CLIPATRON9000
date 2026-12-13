@@ -254,6 +254,71 @@ pub fn tool_command(program: &str) -> Command {
     cmd
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct AppSettings {
+    pub global_output_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub quick_save_to_output_dir: bool,
+}
+
+fn config_file_path() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return PathBuf::from(appdata)
+                .join("clipatron9000")
+                .join("settings.json");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("clipatron9000")
+                .join("settings.json");
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            if !xdg.is_empty() {
+                return PathBuf::from(xdg)
+                    .join("clipatron9000")
+                    .join("settings.json");
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join(".config")
+                .join("clipatron9000")
+                .join("settings.json");
+        }
+    }
+    std::env::temp_dir()
+        .join("clipatron9000")
+        .join("settings.json")
+}
+
+pub fn load_app_settings() -> AppSettings {
+    let path = config_file_path();
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return AppSettings::default();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+pub fn save_app_settings(settings: &AppSettings) {
+    let path = config_file_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(settings) {
+        let _ = std::fs::write(&path, json);
+    }
+}
+
 #[cfg(all(test, feature = "bundled-ffmpeg"))]
 mod tests {
     use super::*;

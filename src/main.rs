@@ -4,6 +4,7 @@ mod anim_export;
 mod app;
 mod batch;
 mod caption;
+mod combine;
 mod export;
 mod loader;
 mod media;
