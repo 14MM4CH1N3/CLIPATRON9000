@@ -14,7 +14,9 @@ use crate::caption::{
     load_font_choice, render_caption_image, BuiltinFont, CaptionConfig, CaptionMode, FontChoice,
 };
 use crate::media::MediaInfo;
-use crate::overlay::{render_combined_overlay_frame, save_overlay_png, ImageOverlay};
+use crate::overlay::{
+    render_animated_overlay_apng, render_combined_overlay_frame, save_overlay_png, ImageOverlay,
+};
 use crate::player::escape_ffmpeg_filter_path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -727,13 +729,17 @@ pub struct ExportRequest {
     pub target_size_mb: Option<f64>,
 }
 
-/// One pre-rendered RGBA PNG overlay layer with an optional clip-relative output visibility window.
+/// One pre-rendered RGBA overlay layer (static PNG or animated APNG) with placement & optional visibility window.
 pub(crate) struct TimedOverlayLayer {
-    pub png_path: PathBuf,
+    pub path: PathBuf,
+    pub is_animated: bool,
+    pub x: i32,
+    pub y: i32,
     pub enable_window: Option<(f64, f64)>,
+    pub anim_fps: f64,
 }
 
-/// Pre-rendered PNG assets (optional top banner + ordered image/on-video-text overlay layers).
+/// Pre-rendered visual overlay assets (optional top banner + ordered image/on-video-text overlay layers).
 pub(crate) struct PreparedVisualLayers {
     pub out_w: u32,
     pub out_h: u32,
@@ -781,9 +787,22 @@ pub(crate) fn prepare_visual_layers(
     let clip_dur = (clip_end_secs - clip_start_secs).max(0.05);
     let out_dur = clip_dur / speed;
 
-    // Group consecutive visible image overlays that share the same output enable window
-    // so untimed overlays collapse into a single PNG while timed overlays preserve exact z-order.
-    let mut groups: Vec<(Option<(f64, f64)>, Vec<ImageOverlay>)> = Vec::new();
+    // Preserve exact z-order across static and animated overlays:
+    // - Consecutive static overlays sharing an enable window collapse into one full-canvas PNG.
+    // - Each animated overlay (GIF/WebP/APNG) becomes its own tight-bounded lossless APNG layer.
+    enum LayerSpec {
+        StaticGroup {
+            window: Option<(f64, f64)>,
+            overlays: Vec<ImageOverlay>,
+        },
+        Animated {
+            window: Option<(f64, f64)>,
+            phase_secs: f64,
+            overlay: ImageOverlay,
+        },
+    }
+
+    let mut specs: Vec<LayerSpec> = Vec::new();
     for ov in overlays {
         if !ov.enabled || ov.opacity <= 0.005 {
             continue;
@@ -805,39 +824,98 @@ pub(crate) fn prepare_visual_layers(
             None
         };
 
-        let same_as_last = groups.last().is_some_and(|(last_w, _)| match (last_w, window) {
-            (None, None) => true,
-            (Some((a0, a1)), Some((b0, b1))) => (a0 - b0).abs() < 1e-4 && (a1 - b1).abs() < 1e-4,
+        if ov.is_animated() {
+            let ov_origin = ov.start_secs.unwrap_or(clip_start_secs);
+            let phase_secs = if ov_origin < clip_start_secs {
+                (clip_start_secs - ov_origin).max(0.0)
+            } else {
+                0.0
+            };
+            specs.push(LayerSpec::Animated {
+                window,
+                phase_secs,
+                overlay: ov.clone(),
+            });
+            continue;
+        }
+
+        let same_static_group = match specs.last() {
+            Some(LayerSpec::StaticGroup {
+                window: last_w, ..
+            }) => match (last_w, window) {
+                (None, None) => true,
+                (Some((a0, a1)), Some((b0, b1))) => {
+                    (a0 - b0).abs() < 1e-4 && (a1 - b1).abs() < 1e-4
+                }
+                _ => false,
+            },
             _ => false,
-        });
-        if same_as_last {
-            if let Some((_, list)) = groups.last_mut() {
+        };
+        if same_static_group {
+            if let Some(LayerSpec::StaticGroup { overlays: list, .. }) = specs.last_mut() {
                 list.push(ov.clone());
             }
         } else {
-            groups.push((window, vec![ov.clone()]));
+            specs.push(LayerSpec::StaticGroup {
+                window,
+                overlays: vec![ov.clone()],
+            });
         }
     }
 
     let mut overlay_layers: Vec<TimedOverlayLayer> = Vec::new();
     let mut text_consumed = false;
-    let total_groups = groups.len();
-    for (idx, (window, group_ovs)) in groups.into_iter().enumerate() {
-        let attach_text = idx + 1 == total_groups && window.is_none() && on_video_text_img.is_some();
-        let text_ref = if attach_text {
-            text_consumed = true;
-            on_video_text_img.as_ref()
-        } else {
-            None
-        };
-        if let Some(combined) = render_combined_overlay_frame(&group_ovs, text_ref, out_w, out_h) {
-            let _ = fs::create_dir_all(work_dir);
-            let path = work_dir.join(format!("overlay_layer_{idx}.png"));
-            save_overlay_png(&combined, &path).map_err(ExportError::Message)?;
-            overlay_layers.push(TimedOverlayLayer {
-                png_path: path,
-                enable_window: window,
-            });
+    let total_specs = specs.len();
+    for (idx, spec) in specs.into_iter().enumerate() {
+        match spec {
+            LayerSpec::StaticGroup {
+                window,
+                overlays: group_ovs,
+            } => {
+                let attach_text =
+                    idx + 1 == total_specs && window.is_none() && on_video_text_img.is_some();
+                let text_ref = if attach_text {
+                    text_consumed = true;
+                    on_video_text_img.as_ref()
+                } else {
+                    None
+                };
+                if let Some(combined) =
+                    render_combined_overlay_frame(&group_ovs, text_ref, out_w, out_h)
+                {
+                    let _ = fs::create_dir_all(work_dir);
+                    let path = work_dir.join(format!("overlay_layer_{idx}.png"));
+                    save_overlay_png(&combined, &path).map_err(ExportError::Message)?;
+                    overlay_layers.push(TimedOverlayLayer {
+                        path,
+                        is_animated: false,
+                        x: 0,
+                        y: 0,
+                        enable_window: window,
+                        anim_fps: 0.0,
+                    });
+                }
+            }
+            LayerSpec::Animated {
+                window,
+                phase_secs,
+                overlay,
+            } => {
+                let _ = fs::create_dir_all(work_dir);
+                let path = work_dir.join(format!("overlay_anim_{idx}.apng"));
+                let (box_x, box_y) = render_animated_overlay_apng(
+                    &overlay, out_w, out_h, phase_secs, speed, &path,
+                )
+                .map_err(ExportError::Message)?;
+                overlay_layers.push(TimedOverlayLayer {
+                    path,
+                    is_animated: true,
+                    x: box_x,
+                    y: box_y,
+                    enable_window: window,
+                    anim_fps: (overlay.anim_fps() * speed).clamp(1.0, 60.0),
+                });
+            }
         }
     }
 
@@ -847,8 +925,12 @@ pub(crate) fn prepare_visual_layers(
             let path = work_dir.join("overlay_text_layer.png");
             save_overlay_png(text_img, &path).map_err(ExportError::Message)?;
             overlay_layers.push(TimedOverlayLayer {
-                png_path: path,
+                path,
+                is_animated: false,
+                x: 0,
+                y: 0,
                 enable_window: None,
+                anim_fps: 0.0,
             });
         }
     }
@@ -860,6 +942,44 @@ pub(crate) fn prepare_visual_layers(
         banner_png,
         overlay_layers,
     })
+}
+
+/// Resolve a safe constant frame rate (`1..=240` fps) so AV1 encoders (SVT-AV1 max 240 fps)
+/// and animated overlay composites never fail on VFR/high-timebase sources or speedups.
+pub(crate) fn resolve_safe_video_fps(
+    media_fps: f64,
+    speed: f64,
+    max_anim_overlay_fps: f64,
+) -> f64 {
+    let base = if media_fps.is_finite() && (1.0..=240.0).contains(&media_fps) {
+        media_fps
+    } else if media_fps.is_finite() && media_fps > 240.0 {
+        60.0
+    } else {
+        30.0
+    };
+    let effective = base * speed.clamp(0.25, 16.0);
+    let anim_floor = if max_anim_overlay_fps > 0.0 {
+        max_anim_overlay_fps.clamp(1.0, 60.0)
+    } else {
+        0.0
+    };
+    let cap = base.max(60.0).min(240.0);
+    effective.max(anim_floor).clamp(1.0, cap)
+}
+
+pub(crate) fn format_ffmpeg_fps(fps: f64) -> String {
+    if (fps - 23.976_023_976).abs() < 0.01 {
+        "24000/1001".to_string()
+    } else if (fps - 29.970_029_97).abs() < 0.01 {
+        "30000/1001".to_string()
+    } else if (fps - 59.940_059_94).abs() < 0.01 {
+        "60000/1001".to_string()
+    } else if (fps - fps.round()).abs() < 0.005 {
+        format!("{}", fps.round() as u32)
+    } else {
+        format!("{fps:.4}")
+    }
 }
 
 /// Compute the exact even output dimensions of the video frame (before any AboveContent banner).
@@ -1248,12 +1368,16 @@ fn build_ffmpeg_command(
         None
     };
 
-    let mut overlay_inputs: Vec<(usize, Option<(f64, f64)>)> = Vec::new();
+    let mut overlay_inputs: Vec<(usize, &TimedOverlayLayer)> = Vec::new();
     for layer in &layers.overlay_layers {
-        cmd.arg("-i").arg(&layer.png_path);
+        if layer.is_animated {
+            cmd.args(["-ignore_loop", "0"]).arg("-i").arg(&layer.path);
+        } else {
+            cmd.arg("-i").arg(&layer.path);
+        }
         let idx = next_input;
         next_input += 1;
-        overlay_inputs.push((idx, layer.enable_window));
+        overlay_inputs.push((idx, layer));
     }
 
     let is_pass1 = matches!(two_pass, Some((1, _)));
@@ -1307,6 +1431,20 @@ fn build_ffmpeg_command(
     let _ = next_input;
 
     let speed_changed = (speed - 1.0).abs() > 0.001;
+    let has_anim_overlays = layers.overlay_layers.iter().any(|l| l.is_animated);
+    let max_anim_fps = layers
+        .overlay_layers
+        .iter()
+        .map(|l| l.anim_fps)
+        .fold(0.0_f64, f64::max);
+    let is_av1 = matches!(video_encoder, "libsvtav1" | "libaom-av1" | "librav1e");
+    let needs_cfr_cap = is_av1
+        || has_anim_overlays
+        || req.media.fps > 240.0
+        || (speed_changed && req.media.fps * speed > 120.0);
+    let cfr_fps_str = needs_cfr_cap
+        .then(|| format_ffmpeg_fps(resolve_safe_video_fps(req.media.fps, speed, max_anim_fps)));
+
     let selected_sub = req
         .subtitle_track
         .and_then(|idx| req.media.subtitle_tracks.get(idx));
@@ -1390,17 +1528,42 @@ fn build_ffmpeg_command(
         };
         fc_parts.push(base_chain);
 
-        // 2) Optional image + on-video text overlays (supporting per-layer timing windows)
+        // 2) Optional image (static PNG or animated APNG) + on-video text overlays
         let mut current_v = "[vbase]".to_string();
-        for (layer_k, (ov_idx, window)) in overlay_inputs.iter().enumerate() {
+        for (layer_k, (ov_idx, layer)) in overlay_inputs.iter().enumerate() {
             let next_v = format!("[vov{layer_k}]");
-            if let Some((t0, t1)) = window {
+            let x = layer.x;
+            let y = layer.y;
+            if layer.is_animated {
+                let ov_label = if let Some((t0, _)) = layer.enable_window {
+                    if t0 > 0.002 {
+                        let shifted = format!("[ovsrc{layer_k}]");
+                        fc_parts.push(format!(
+                            "[{ov_idx}:v]setpts=PTS-STARTPTS+{t0:.4}/TB{shifted}"
+                        ));
+                        shifted
+                    } else {
+                        format!("[{ov_idx}:v]")
+                    }
+                } else {
+                    format!("[{ov_idx}:v]")
+                };
+                if let Some((t0, t1)) = layer.enable_window {
+                    fc_parts.push(format!(
+                        "{current_v}{ov_label}overlay=x={x}:y={y}:format=auto:shortest=1:enable='between(t,{t0:.4},{t1:.4})'{next_v}"
+                    ));
+                } else {
+                    fc_parts.push(format!(
+                        "{current_v}{ov_label}overlay=x={x}:y={y}:format=auto:shortest=1{next_v}"
+                    ));
+                }
+            } else if let Some((t0, t1)) = layer.enable_window {
                 fc_parts.push(format!(
-                    "{current_v}[{ov_idx}:v]overlay=0:0:format=auto:enable='between(t,{t0:.4},{t1:.4})'{next_v}"
+                    "{current_v}[{ov_idx}:v]overlay=x={x}:y={y}:format=auto:enable='between(t,{t0:.4},{t1:.4})'{next_v}"
                 ));
             } else {
                 fc_parts.push(format!(
-                    "{current_v}[{ov_idx}:v]overlay=0:0:format=auto{next_v}"
+                    "{current_v}[{ov_idx}:v]overlay=x={x}:y={y}:format=auto{next_v}"
                 ));
             }
             current_v = next_v;
@@ -1412,6 +1575,12 @@ fn build_ffmpeg_command(
                 "[{ban_idx}:v]format=yuv420p[cap];{current_v}format=yuv420p[vb];[cap][vb]vstack=inputs=2:shortest=1[vout]"
             ));
             current_v = "[vout]".to_string();
+        }
+
+        // 3b) Enforce clean CFR <= 240fps for AV1 / animated overlays / VFR sources
+        if let Some(fps_s) = &cfr_fps_str {
+            fc_parts.push(format!("{current_v}fps=fps={fps_s}[vcfr]"));
+            current_v = "[vcfr]".to_string();
         }
 
         // 4) Multi-track audio chain inside filter_complex
@@ -1510,6 +1679,9 @@ fn build_ffmpeg_command(
                 } else {
                     filters.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string());
                 }
+                if let Some(fps_s) = &cfr_fps_str {
+                    filters.push(format!("fps=fps={fps_s}"));
+                }
                 cmd.args(["-map", "0:v:0", "-vf", &filters.join(",")]);
             }
             None => {
@@ -1527,6 +1699,9 @@ fn build_ffmpeg_command(
                     filters.push(scale.clone());
                 } else if video_encoder != "ffv1" {
                     filters.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string());
+                }
+                if let Some(fps_s) = &cfr_fps_str {
+                    filters.push(format!("fps=fps={fps_s}"));
                 }
                 cmd.args(["-map", "0:v:0"]);
                 if !filters.is_empty() {
@@ -2087,6 +2262,8 @@ mod tests {
                 32,
                 image::Rgba([255, 180, 0, 255]),
             )),
+            anim_frames: Vec::new(),
+            anim_duration_secs: 0.0,
         };
         let req1 = ExportRequest {
             media: info.clone(),
@@ -2431,6 +2608,8 @@ mod tests {
                 64,
                 image::Rgba([255, 20, 20, 255]),
             )),
+            anim_frames: Vec::new(),
+            anim_duration_secs: 0.0,
         };
 
         let out_mp4 = dir.path().join("mini_editor.mp4");
@@ -2541,5 +2720,193 @@ mod tests {
         let mut pinned = ext.clone();
         pinned.end_at_secs = Some(4.5);
         assert_eq!(pinned.resolved_timeline_span(1.0, 11.5, 20.0), (2.0, 4.5));
+    }
+
+    #[test]
+    fn resolves_safe_video_fps_within_av1_240fps_ceiling() {
+        assert!((resolve_safe_video_fps(30.0, 1.0, 0.0) - 30.0).abs() < 1e-6);
+        assert!((resolve_safe_video_fps(60.0, 1.0, 0.0) - 60.0).abs() < 1e-6);
+        assert!((resolve_safe_video_fps(240.0, 1.0, 0.0) - 240.0).abs() < 1e-6);
+        // VFR 1000fps container timebase or high speedup never exceeds 240fps
+        assert!(resolve_safe_video_fps(1000.0, 1.0, 0.0) <= 60.0);
+        assert!(resolve_safe_video_fps(60.0, 8.0, 0.0) <= 240.0);
+        // Slow base GIF upgraded to animate fast GIF overlays smoothly
+        assert!((resolve_safe_video_fps(10.0, 1.0, 25.0) - 25.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn exports_av1_with_multiple_animated_gif_overlays_and_high_fps_source() {
+        let avail = AvailableEncoders::detect();
+        if CodecPreset::Av1.resolve_video_encoder(&avail).is_err() {
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        // High-FPS (260fps) dark base video that would fail SVT-AV1's 240fps ceiling without CFR cap
+        let src_video = dir.path().join("high_fps_base.mp4");
+        let st = crate::platform::tool_command("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x101018:s=160x120:d=1.8:r=260",
+                "-c:v",
+                "mpeg4",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&src_video)
+            .status()
+            .expect("generate high fps video");
+        assert!(st.success());
+
+        // Animated GIF #1: RED for 0.40s, LIME for 0.40s (loops every 0.80s)
+        let gif1_path = dir.path().join("gif1.gif");
+        let st1 = crate::platform::tool_command("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0xFF0000:s=48x48:d=0.40:r=5",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x00FF00:s=48x48:d=0.40:r=5",
+                "-filter_complex",
+                "[0:v][1:v]concat=n=2:v=1[v]",
+                "-map",
+                "[v]",
+                "-loop",
+                "0",
+            ])
+            .arg(&gif1_path)
+            .status()
+            .expect("generate gif1");
+        assert!(st1.success());
+
+        // Animated GIF #2: BLUE for 0.30s, YELLOW for 0.30s (loops every 0.60s)
+        let gif2_path = dir.path().join("gif2.gif");
+        let st2 = crate::platform::tool_command("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x0000FF:s=48x48:d=0.30:r=10",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0xFFFF00:s=48x48:d=0.30:r=10",
+                "-filter_complex",
+                "[0:v][1:v]concat=n=2:v=1[v]",
+                "-map",
+                "[v]",
+                "-loop",
+                "0",
+            ])
+            .arg(&gif2_path)
+            .status()
+            .expect("generate gif2");
+        assert!(st2.success());
+
+        let mut ov1 = ImageOverlay::load_from_path(1, gif1_path).expect("load gif1");
+        assert!(ov1.is_animated(), "gif1 must decode as animated");
+        ov1.pos_x = 0.25;
+        ov1.pos_y = 0.50;
+        ov1.scale = 0.35;
+        ov1.rotation_deg = 12.0;
+
+        let mut ov2 = ImageOverlay::load_from_path(2, gif2_path).expect("load gif2");
+        assert!(ov2.is_animated(), "gif2 must decode as animated");
+        ov2.pos_x = 0.75;
+        ov2.pos_y = 0.50;
+        ov2.scale = 0.35;
+        ov2.start_secs = Some(0.40);
+        ov2.end_secs = Some(1.30);
+
+        let info = probe_media(&src_video, None, None, false).expect("probe high fps");
+        let out_av1 = dir.path().join("av1_anim_overlays.mp4");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let noop = |_ev: ExportEvent| {};
+        let req = ExportRequest {
+            media: info,
+            output_path: out_av1,
+            start_secs: 0.0,
+            end_secs: 1.8,
+            speed: 1.0,
+            codec: CodecPreset::Av1,
+            advanced: AdvancedExportSettings::from_preset(
+                CodecPreset::Av1,
+                QualityPreset::Low,
+                &avail,
+            ),
+            resolution: ResolutionPreset::Original,
+            aspect_ratio: AspectRatioMode::Original,
+            custom_aspect: None,
+            aspect_fit: AspectFitMode::Crop,
+            custom_width: None,
+            custom_height: None,
+            audio_track: None,
+            external_audios: Vec::new(),
+            subtitle_track: None,
+            caption: CaptionConfig::default(),
+            overlays: vec![ov1, ov2],
+            web_optimize: false,
+            target_size_mb: None,
+        };
+
+        let (out_path, bytes) =
+            run_export_sync(&req, &avail, dir.path(), &cancel, &noop).expect("AV1 animated overlay export");
+        assert!(bytes > 0);
+        let probed = probe_media(&out_path, None, None, false).expect("probe AV1 output");
+        assert!(probed.fps <= 240.0 && probed.fps >= 1.0, "fps={}", probed.fps);
+
+        let sample_rgb = |ts: f64, px: u32, py: u32| -> [u8; 3] {
+            let out = crate::platform::tool_command("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-nostdin",
+                    "-ss",
+                    &format!("{ts:.2}"),
+                    "-i",
+                ])
+                .arg(&out_path)
+                .args(["-frames:v", "1", "-c:v", "png", "-f", "image2pipe", "pipe:1"])
+                .output()
+                .expect("extract frame");
+            assert!(out.status.success());
+            let img = image::load_from_memory(&out.stdout)
+                .expect("decode png")
+                .to_rgba8();
+            let p = img.get_pixel(px, py);
+            [p[0], p[1], p[2]]
+        };
+
+        // Left overlay (gif1): RED at 0.15s -> LIME at 0.55s -> RED again at 0.95s!
+        let l1 = sample_rgb(0.15, 40, 60);
+        let l2 = sample_rgb(0.55, 40, 60);
+        let l3 = sample_rgb(0.95, 40, 60);
+        assert!(l1[0] > 180 && l1[1] < 80, "gif1 @0.15s expected RED, got {l1:?}");
+        assert!(l2[1] > 180 && l2[0] < 80, "gif1 @0.55s expected LIME, got {l2:?}");
+        assert!(l3[0] > 180 && l3[1] < 80, "gif1 @0.95s expected RED loop, got {l3:?}");
+
+        // Right overlay (gif2): hidden @0.15s -> BLUE @0.50s -> YELLOW @0.80s -> hidden @1.50s!
+        let r0 = sample_rgb(0.15, 120, 60);
+        let r1 = sample_rgb(0.50, 120, 60);
+        let r2 = sample_rgb(0.80, 120, 60);
+        let r3 = sample_rgb(1.50, 120, 60);
+        assert!(r0[0] < 60 && r0[1] < 60 && r0[2] < 60, "gif2 @0.15s expected dark, got {r0:?}");
+        assert!(r1[2] > 180 && r1[0] < 80, "gif2 @0.50s expected BLUE, got {r1:?}");
+        assert!(r2[0] > 180 && r2[1] > 180 && r2[2] < 80, "gif2 @0.80s expected YELLOW, got {r2:?}");
+        assert!(r3[0] < 60 && r3[1] < 60 && r3[2] < 60, "gif2 @1.50s expected dark, got {r3:?}");
     }
 }

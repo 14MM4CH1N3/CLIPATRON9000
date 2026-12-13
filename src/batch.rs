@@ -1985,6 +1985,8 @@ mod tests {
             start_secs: None,
             end_secs: None,
             image: Arc::new(RgbaImage::from_pixel(40, 40, Rgba([20, 255, 40, 255]))),
+            anim_frames: Vec::new(),
+            anim_duration_secs: 0.0,
         };
         items[1].custom_overlays = Some((true, vec![green_ov]));
 

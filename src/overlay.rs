@@ -1,8 +1,18 @@
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;
-use image::{Rgba, RgbaImage};
+use image::{AnimationDecoder, ColorType, ImageEncoder, Rgba, RgbaImage};
+
+#[derive(Debug, Clone)]
+pub struct AnimatedOverlayFrame {
+    pub image: Arc<RgbaImage>,
+    pub start_secs: f64,
+    pub duration_secs: f64,
+}
 
 #[derive(Debug, Clone)]
 pub struct ImageOverlay {
@@ -12,26 +22,52 @@ pub struct ImageOverlay {
     pub enabled: bool,
     pub pos_x: f32,              // 0.0..=1.0 normalized center X on video
     pub pos_y: f32,              // 0.0..=1.0 normalized center Y on video
-    pub scale: f32,              // width as fraction of video width (0.05..=2.0)
+    pub scale: f32,              // width as fraction of video width (0.05..=2.5)
     pub rotation_deg: f32,       // clockwise rotation in degrees around center
     pub opacity: f32,            // 0.0..=1.0
     pub start_secs: Option<f64>, // None = visible from start of clip
     pub end_secs: Option<f64>,   // None = visible until end of clip selection
     pub image: Arc<RgbaImage>,
+    pub anim_frames: Vec<AnimatedOverlayFrame>,
+    pub anim_duration_secs: f64,
 }
 
 impl ImageOverlay {
     pub fn load_from_path(id: u64, path: PathBuf) -> Result<Self, String> {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Overlay".to_string());
+
+        // Attempt animated decoding for GIF, animated WebP, and APNG first.
+        if let Some((frames, total_dur)) = try_decode_animated_overlay(&path) {
+            if frames.len() > 1 && total_dur > 0.01 {
+                let first = Arc::clone(&frames[0].image);
+                return Ok(Self {
+                    id,
+                    name,
+                    path,
+                    enabled: true,
+                    pos_x: 0.5,
+                    pos_y: 0.5,
+                    scale: 0.30,
+                    rotation_deg: 0.0,
+                    opacity: 1.0,
+                    start_secs: None,
+                    end_secs: None,
+                    image: first,
+                    anim_frames: frames,
+                    anim_duration_secs: total_dur,
+                });
+            }
+        }
+
         let dyn_img = image::open(&path)
             .map_err(|err| format!("Could not open image '{}': {err}", path.display()))?;
         let rgba = dyn_img.to_rgba8();
         if rgba.width() == 0 || rgba.height() == 0 {
             return Err("Image has zero dimensions.".to_string());
         }
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Overlay".to_string());
         Ok(Self {
             id,
             name,
@@ -45,7 +81,61 @@ impl ImageOverlay {
             start_secs: None,
             end_secs: None,
             image: Arc::new(rgba),
+            anim_frames: Vec::new(),
+            anim_duration_secs: 0.0,
         })
+    }
+
+    pub fn is_animated(&self) -> bool {
+        self.anim_frames.len() > 1 && self.anim_duration_secs > 0.01
+    }
+
+    pub fn anim_fps(&self) -> f64 {
+        if !self.is_animated() {
+            return 0.0;
+        }
+        (self.anim_frames.len() as f64 / self.anim_duration_secs).clamp(1.0, 60.0)
+    }
+
+    pub fn frame_index_at(&self, t_secs: f64, clip_start_secs: f64) -> usize {
+        if !self.is_animated() {
+            return 0;
+        }
+        let origin = self.start_secs.unwrap_or(clip_start_secs);
+        let elapsed = (t_secs - origin).max(0.0);
+        let wrapped = elapsed.rem_euclid(self.anim_duration_secs);
+        self.anim_frames
+            .partition_point(|f| f.start_secs <= wrapped)
+            .saturating_sub(1)
+            .min(self.anim_frames.len() - 1)
+    }
+
+    /// Compute the tight integer bounding box `(box_x, box_y, box_w, box_h)` on a `(canvas_w, canvas_h)`
+    /// canvas that fully contains this overlay (including after rotation).
+    pub fn tight_rotated_box(&self, canvas_w: u32, canvas_h: u32) -> (i32, i32, u32, u32) {
+        let (left, top, draw_w, draw_h) = self.rect_in_canvas(canvas_w as f32, canvas_h as f32);
+        let norm_rot = self.rotation_deg.rem_euclid(360.0);
+        if norm_rot.abs() < 0.05 || (360.0 - norm_rot).abs() < 0.05 {
+            (
+                left.round() as i32,
+                top.round() as i32,
+                draw_w.round().max(1.0) as u32,
+                draw_h.round().max(1.0) as u32,
+            )
+        } else {
+            let cx = left + draw_w * 0.5;
+            let cy = top + draw_h * 0.5;
+            let rad = self.rotation_deg.to_radians();
+            let c = rad.cos().abs();
+            let s = rad.sin().abs();
+            let ext_x = (draw_w * 0.5) * c + (draw_h * 0.5) * s + 1.5;
+            let ext_y = (draw_w * 0.5) * s + (draw_h * 0.5) * c + 1.5;
+            let x0 = (cx - ext_x).floor() as i32;
+            let y0 = (cy - ext_y).floor() as i32;
+            let x1 = (cx + ext_x).ceil() as i32;
+            let y1 = (cy + ext_y).ceil() as i32;
+            (x0, y0, (x1 - x0).max(1) as u32, (y1 - y0).max(1) as u32)
+        }
     }
 
     pub fn has_custom_timing(&self) -> bool {
@@ -352,6 +442,334 @@ pub fn blend_rgba_over_rotated(
     }
 }
 
+fn try_decode_animated_overlay(path: &Path) -> Option<(Vec<AnimatedOverlayFrame>, f64)> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if ext == "gif" {
+        let file = File::open(path).ok()?;
+        let dec = image::codecs::gif::GifDecoder::new(BufReader::new(file)).ok()?;
+        return collect_overlay_frames(dec.into_frames());
+    }
+
+    if ext == "webp" {
+        let file = File::open(path).ok()?;
+        let dec = image::codecs::webp::WebPDecoder::new(BufReader::new(file)).ok()?;
+        if dec.has_animation() {
+            return collect_overlay_frames(dec.into_frames());
+        }
+        return None;
+    }
+
+    if matches!(ext.as_str(), "png" | "apng") {
+        let file = File::open(path).ok()?;
+        let dec = image::codecs::png::PngDecoder::new(BufReader::new(file)).ok()?;
+        if dec.is_apng().unwrap_or(false) {
+            let apng = dec.apng().ok()?;
+            return collect_overlay_frames(apng.into_frames());
+        }
+    }
+
+    None
+}
+
+fn collect_overlay_frames(frames_iter: image::Frames<'_>) -> Option<(Vec<AnimatedOverlayFrame>, f64)> {
+    let mut raw: Vec<(RgbaImage, f64)> = Vec::new();
+    for frame_res in frames_iter {
+        let Ok(frame) = frame_res else {
+            break;
+        };
+        let (num, den) = frame.delay().numer_denom_ms();
+        let ms = if den == 0 {
+            100.0
+        } else {
+            num as f64 / den as f64
+        };
+        let dur_secs = if ms < 10.0 { 0.10 } else { (ms / 1000.0).min(10.0) };
+        let rgba = frame.into_buffer();
+        if rgba.width() == 0 || rgba.height() == 0 {
+            continue;
+        }
+        raw.push((rgba, dur_secs));
+    }
+
+    if raw.len() <= 1 {
+        return None;
+    }
+
+    // Protect memory on extraordinarily long animations while preserving exact total duration.
+    const MAX_OVERLAY_FRAMES: usize = 600;
+    let total_dur: f64 = raw.iter().map(|(_, d)| *d).sum();
+    if total_dur <= 0.01 {
+        return None;
+    }
+
+    let mut out = Vec::new();
+    if raw.len() > MAX_OVERLAY_FRAMES {
+        let step = raw.len() as f64 / MAX_OVERLAY_FRAMES as f64;
+        let per_frame_dur = total_dur / MAX_OVERLAY_FRAMES as f64;
+        let mut t = 0.0;
+        for i in 0..MAX_OVERLAY_FRAMES {
+            let src_idx = ((i as f64 * step) as usize).min(raw.len() - 1);
+            out.push(AnimatedOverlayFrame {
+                image: Arc::new(raw[src_idx].0.clone()),
+                start_secs: t,
+                duration_secs: per_frame_dur,
+            });
+            t += per_frame_dur;
+        }
+    } else {
+        let mut t = 0.0;
+        for (img, dur) in raw {
+            out.push(AnimatedOverlayFrame {
+                image: Arc::new(img),
+                start_secs: t,
+                duration_secs: dur,
+            });
+            t += dur;
+        }
+    }
+
+    Some((out, total_dur))
+}
+
+/// Render an animated `ImageOverlay` (GIF/WebP/APNG) into a tight-bounded, lossless RGBA APNG
+/// with exact resize, rotation, opacity, speed scaling, and optional mid-loop `phase_secs`.
+/// Returns `(box_x, box_y)` placement coordinates on the `(canvas_w, canvas_h)` video canvas.
+pub fn render_animated_overlay_apng(
+    ov: &ImageOverlay,
+    canvas_w: u32,
+    canvas_h: u32,
+    phase_secs: f64,
+    speed: f64,
+    out_path: &Path,
+) -> Result<(i32, i32), String> {
+    if !ov.is_animated() {
+        return Err("Overlay is not animated.".to_string());
+    }
+
+    let (left, top, draw_w, draw_h) = ov.rect_in_canvas(canvas_w as f32, canvas_h as f32);
+    let target_w = draw_w.round().max(1.0) as u32;
+    let target_h = draw_h.round().max(1.0) as u32;
+    let (box_x, box_y, box_w, box_h) = ov.tight_rotated_box(canvas_w, canvas_h);
+
+    let norm_rot = ov.rotation_deg.rem_euclid(360.0);
+    let is_rotated = norm_rot.abs() >= 0.05 && (360.0 - norm_rot).abs() >= 0.05;
+    let rot_rad = ov.rotation_deg.to_radians();
+    let opacity = ov.opacity.clamp(0.0, 1.0);
+    let speed = speed.clamp(0.25, 16.0);
+
+    // Build ordered (frame_idx, duration_secs) list starting at `phase_secs`
+    let n = ov.anim_frames.len();
+    let mut seq: Vec<(usize, f64)> = Vec::with_capacity(n + 1);
+    let wrapped_phase = if phase_secs > 1e-4 && ov.anim_duration_secs > 0.01 {
+        phase_secs.rem_euclid(ov.anim_duration_secs)
+    } else {
+        0.0
+    };
+
+    if wrapped_phase > 1e-4 {
+        let k = ov
+            .anim_frames
+            .partition_point(|f| f.start_secs <= wrapped_phase)
+            .saturating_sub(1)
+            .min(n - 1);
+        let f = &ov.anim_frames[k];
+        let elapsed_in_k = (wrapped_phase - f.start_secs).max(0.0);
+        let rem_in_k = (f.duration_secs - elapsed_in_k).max(0.01);
+        seq.push((k, rem_in_k));
+        for i in (k + 1)..n {
+            seq.push((i, ov.anim_frames[i].duration_secs));
+        }
+        for i in 0..k {
+            seq.push((i, ov.anim_frames[i].duration_secs));
+        }
+        if elapsed_in_k >= 0.01 {
+            seq.push((k, elapsed_in_k));
+        }
+    } else {
+        for (i, f) in ov.anim_frames.iter().enumerate() {
+            seq.push((i, f.duration_secs));
+        }
+    }
+
+    let local_left = (left - box_x as f32).round() as i32;
+    let local_top = (top - box_y as f32).round() as i32;
+    let local_cx = (left + draw_w * 0.5) - box_x as f32;
+    let local_cy = (top + draw_h * 0.5) - box_y as f32;
+
+    // Cache rendered PNG chunks per unique source frame index (handles split wrap-around frame cleanly)
+    let mut rendered_cache: Vec<Option<(Vec<u8>, Vec<Vec<u8>>)>> = vec![None; n];
+    let mut apng_frames: Vec<(Vec<u8>, Vec<Vec<u8>>, u16)> = Vec::with_capacity(seq.len());
+
+    for (frame_idx, dur_secs) in seq {
+        if rendered_cache[frame_idx].is_none() {
+            let src = &ov.anim_frames[frame_idx].image;
+            let resized = if src.width() == target_w && src.height() == target_h {
+                (**src).clone()
+            } else {
+                image::imageops::resize(&**src, target_w, target_h, FilterType::Lanczos3)
+            };
+            let mut box_img = RgbaImage::from_pixel(box_w, box_h, Rgba([0, 0, 0, 0]));
+            if is_rotated {
+                blend_rgba_over_rotated(
+                    &mut box_img,
+                    &resized,
+                    local_cx,
+                    local_cy,
+                    rot_rad,
+                    opacity,
+                );
+            } else {
+                blend_rgba_over(&mut box_img, &resized, local_left, local_top, opacity);
+            }
+            let encoded = encode_rgba_png_chunks(&box_img)?;
+            rendered_cache[frame_idx] = Some(encoded);
+        }
+        let (ihdr, idats) = rendered_cache[frame_idx].as_ref().unwrap().clone();
+        let delay_ms = ((dur_secs / speed) * 1000.0).round().clamp(10.0, 60000.0) as u16;
+        apng_frames.push((ihdr, idats, delay_ms));
+    }
+
+    write_apng_from_chunks(box_w, box_h, &apng_frames, out_path)?;
+    Ok((box_x, box_y))
+}
+
+fn encode_rgba_png_chunks(img: &RgbaImage) -> Result<(Vec<u8>, Vec<Vec<u8>>), String> {
+    let mut png_bytes = Vec::with_capacity((img.width() * img.height() * 2) as usize);
+    let enc = PngEncoder::new_with_quality(
+        &mut png_bytes,
+        CompressionType::Fast,
+        PngFilterType::Adaptive,
+    );
+    enc.write_image(img.as_raw(), img.width(), img.height(), ColorType::Rgba8.into())
+        .map_err(|e| format!("Failed encoding APNG frame: {e}"))?;
+
+    // Parse PNG signature (8 bytes) + chunks (len:4, type:4, data:len, crc:4)
+    if png_bytes.len() < 8 || &png_bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+        return Err("Invalid PNG header produced by encoder.".to_string());
+    }
+    let mut pos = 8usize;
+    let mut ihdr: Option<Vec<u8>> = None;
+    let mut idats: Vec<Vec<u8>> = Vec::new();
+    while pos + 12 <= png_bytes.len() {
+        let len = u32::from_be_bytes([
+            png_bytes[pos],
+            png_bytes[pos + 1],
+            png_bytes[pos + 2],
+            png_bytes[pos + 3],
+        ]) as usize;
+        let ctype = &png_bytes[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let data_end = data_start + len;
+        if data_end + 4 > png_bytes.len() {
+            break;
+        }
+        if ctype == b"IHDR" {
+            ihdr = Some(png_bytes[data_start..data_end].to_vec());
+        } else if ctype == b"IDAT" {
+            idats.push(png_bytes[data_start..data_end].to_vec());
+        }
+        pos = data_end + 4;
+    }
+    let ihdr = ihdr.ok_or_else(|| "Missing IHDR chunk in encoded PNG.".to_string())?;
+    if idats.is_empty() {
+        return Err("Missing IDAT chunks in encoded PNG.".to_string());
+    }
+    Ok((ihdr, idats))
+}
+
+fn write_apng_from_chunks(
+    width: u32,
+    height: u32,
+    frames: &[(Vec<u8>, Vec<Vec<u8>>, u16)],
+    out_path: &Path,
+) -> Result<(), String> {
+    if frames.is_empty() {
+        return Err("Cannot write APNG with 0 frames.".to_string());
+    }
+    let file = File::create(out_path)
+        .map_err(|e| format!("Failed creating APNG '{}': {e}", out_path.display()))?;
+    let mut w = BufWriter::new(file);
+
+    w.write_all(b"\x89PNG\r\n\x1a\n")
+        .map_err(|e| format!("APNG write failed: {e}"))?;
+
+    // IHDR from frame 0
+    write_png_chunk(&mut w, b"IHDR", &frames[0].0)?;
+
+    // acTL: num_frames, num_plays = 0 (infinite loop)
+    let mut actl = [0u8; 8];
+    actl[0..4].copy_from_slice(&(frames.len() as u32).to_be_bytes());
+    actl[4..8].copy_from_slice(&0u32.to_be_bytes());
+    write_png_chunk(&mut w, b"acTL", &actl)?;
+
+    let mut seq: u32 = 0;
+    for (i, (_, idats, delay_ms)) in frames.iter().enumerate() {
+        let mut fctl = [0u8; 26];
+        fctl[0..4].copy_from_slice(&seq.to_be_bytes());
+        seq += 1;
+        fctl[4..8].copy_from_slice(&width.to_be_bytes());
+        fctl[8..12].copy_from_slice(&height.to_be_bytes());
+        // x_offset = 0, y_offset = 0 (bytes 12..20 already 0)
+        fctl[20..22].copy_from_slice(&delay_ms.to_be_bytes());
+        fctl[22..24].copy_from_slice(&1000u16.to_be_bytes());
+        fctl[24] = 1; // APNG_DISPOSE_OP_BACKGROUND
+        fctl[25] = 0; // APNG_BLEND_OP_SOURCE
+        write_png_chunk(&mut w, b"fcTL", &fctl)?;
+
+        if i == 0 {
+            for idat in idats {
+                write_png_chunk(&mut w, b"IDAT", idat)?;
+            }
+        } else {
+            for idat in idats {
+                let mut fdat = Vec::with_capacity(4 + idat.len());
+                fdat.extend_from_slice(&seq.to_be_bytes());
+                seq += 1;
+                fdat.extend_from_slice(idat);
+                write_png_chunk(&mut w, b"fdAT", &fdat)?;
+            }
+        }
+    }
+
+    write_png_chunk(&mut w, b"IEND", &[])?;
+    w.flush().map_err(|e| format!("APNG flush failed: {e}"))?;
+    Ok(())
+}
+
+fn write_png_chunk<W: Write>(w: &mut W, ctype: &[u8; 4], data: &[u8]) -> Result<(), String> {
+    let len = data.len() as u32;
+    w.write_all(&len.to_be_bytes())
+        .map_err(|e| format!("PNG chunk len write error: {e}"))?;
+    w.write_all(ctype)
+        .map_err(|e| format!("PNG chunk type write error: {e}"))?;
+    w.write_all(data)
+        .map_err(|e| format!("PNG chunk data write error: {e}"))?;
+    let crc = crc32_ieee_two(ctype, data);
+    w.write_all(&crc.to_be_bytes())
+        .map_err(|e| format!("PNG chunk crc write error: {e}"))?;
+    Ok(())
+}
+
+fn crc32_ieee_two(a: &[u8], b: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in a.iter().chain(b.iter()) {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,6 +792,8 @@ mod tests {
             start_secs: None,
             end_secs: None,
             image: Arc::new(red),
+            anim_frames: Vec::new(),
+            anim_duration_secs: 0.0,
         };
         let ov2 = ImageOverlay {
             id: 2,
@@ -388,6 +808,8 @@ mod tests {
             start_secs: Some(1.0),
             end_secs: Some(3.0),
             image: Arc::new(blue),
+            anim_frames: Vec::new(),
+            anim_duration_secs: 0.0,
         };
         assert!(ov1.is_visible_at(0.0));
         assert!(ov1.is_visible_at_in_clip(4.0, 5.0));
@@ -412,6 +834,8 @@ mod tests {
             start_secs: None,
             end_secs: None,
             image: Arc::new(bar),
+            anim_frames: Vec::new(),
+            anim_duration_secs: 0.0,
         };
         let rot_frame = render_combined_overlay_frame(&[rot_ov], None, 100, 100).expect("rot");
         assert!(rot_frame.get_pixel(50, 28)[1] > 200, "top of rotated vertical bar should be green");

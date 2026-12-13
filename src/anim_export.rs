@@ -17,7 +17,7 @@ use crate::export::{
     build_resize_filter, compute_target_video_size, extract_meaningful_ffmpeg_error,
     format_file_size, prepare_visual_layers, run_ffmpeg_with_progress, split_extra_args,
     AspectFitMode, AspectRatioMode, AvailableEncoders, ExportError, ExportEvent, ExportHandle,
-    PreparedVisualLayers, QualityPreset, ResolutionPreset,
+    PreparedVisualLayers, QualityPreset, ResolutionPreset, TimedOverlayLayer,
 };
 use crate::media::MediaInfo;
 use crate::overlay::ImageOverlay;
@@ -551,7 +551,7 @@ fn build_anim_video_graph(
     alpha_crop: Option<AlphaCropBox>,
     layers: &PreparedVisualLayers,
     banner_idx: Option<usize>,
-    overlay_inputs: &[(usize, Option<(f64, f64)>)],
+    overlay_inputs: &[(usize, &TimedOverlayLayer)],
 ) -> String {
     let speed_changed = (speed - 1.0).abs() > 0.001;
     let resize_filter = build_resize_filter(
@@ -618,14 +618,43 @@ fn build_anim_video_graph(
     let mut parts = vec![base_chain];
     let mut cur = "[vbase]".to_string();
 
-    for (k, (ov_idx, window)) in overlay_inputs.iter().enumerate() {
+    let mut has_anim_ov = false;
+    for (k, (ov_idx, layer)) in overlay_inputs.iter().enumerate() {
         let next_v = format!("[vov{k}]");
-        if let Some((t0, t1)) = window {
+        let x = layer.x;
+        let y = layer.y;
+        if layer.is_animated {
+            has_anim_ov = true;
+            let ov_label = if let Some((t0, _)) = layer.enable_window {
+                if t0 > 0.002 {
+                    let shifted = format!("[ovsrc{k}]");
+                    parts.push(format!(
+                        "[{ov_idx}:v]setpts=PTS-STARTPTS+{t0:.4}/TB{shifted}"
+                    ));
+                    shifted
+                } else {
+                    format!("[{ov_idx}:v]")
+                }
+            } else {
+                format!("[{ov_idx}:v]")
+            };
+            if let Some((t0, t1)) = layer.enable_window {
+                parts.push(format!(
+                    "{cur}{ov_label}overlay=x={x}:y={y}:format=auto:shortest=1:enable='between(t,{t0:.4},{t1:.4})'{next_v}"
+                ));
+            } else {
+                parts.push(format!(
+                    "{cur}{ov_label}overlay=x={x}:y={y}:format=auto:shortest=1{next_v}"
+                ));
+            }
+        } else if let Some((t0, t1)) = layer.enable_window {
             parts.push(format!(
-                "{cur}[{ov_idx}:v]overlay=0:0:format=auto:enable='between(t,{t0:.4},{t1:.4})'{next_v}"
+                "{cur}[{ov_idx}:v]overlay=x={x}:y={y}:format=auto:enable='between(t,{t0:.4},{t1:.4})'{next_v}"
             ));
         } else {
-            parts.push(format!("{cur}[{ov_idx}:v]overlay=0:0:format=auto{next_v}"));
+            parts.push(format!(
+                "{cur}[{ov_idx}:v]overlay=x={x}:y={y}:format=auto{next_v}"
+            ));
         }
         cur = next_v;
     }
@@ -634,6 +663,13 @@ fn build_anim_video_graph(
             "[{ban_idx}:v]format=rgba[cap];{cur}format=rgba[vb];[cap][vb]vstack=inputs=2:shortest=1[vcap]"
         ));
         cur = "[vcap]".to_string();
+    }
+
+    // Re-lock clean CFR after animated APNG overlays so AVIF (SVT-AV1) and WebP/APNG
+    // never inherit the APNG 1/1000 timebase or VFR timestamps.
+    if has_anim_ov {
+        parts.push(format!("{cur}fps={fps:.4}[vcfr]"));
+        cur = "[vcfr]".to_string();
     }
 
     if req.advanced.ping_pong {
@@ -647,10 +683,10 @@ fn build_anim_video_graph(
     parts.join(";")
 }
 
-fn attach_visual_layer_inputs(
+fn attach_visual_layer_inputs<'a>(
     cmd: &mut Command,
-    layers: &PreparedVisualLayers,
-) -> (Option<usize>, Vec<(usize, Option<(f64, f64)>)>) {
+    layers: &'a PreparedVisualLayers,
+) -> (Option<usize>, Vec<(usize, &'a TimedOverlayLayer)>) {
     let mut next_input: usize = 1;
     let banner_idx = if let Some(banner_path) = &layers.banner_png {
         cmd.args(["-loop", "1"]).arg("-i").arg(banner_path);
@@ -662,10 +698,14 @@ fn attach_visual_layer_inputs(
     };
     let mut overlay_inputs = Vec::new();
     for layer in &layers.overlay_layers {
-        cmd.arg("-i").arg(&layer.png_path);
+        if layer.is_animated {
+            cmd.args(["-ignore_loop", "0"]).arg("-i").arg(&layer.path);
+        } else {
+            cmd.arg("-i").arg(&layer.path);
+        }
         let idx = next_input;
         next_input += 1;
-        overlay_inputs.push((idx, layer.enable_window));
+        overlay_inputs.push((idx, layer));
     }
     (banner_idx, overlay_inputs)
 }

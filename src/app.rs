@@ -49,7 +49,7 @@ const VIDEO_EXTENSIONS: &[&str] = &[
 const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "wav", "flac", "ogg", "opus", "m4a", "aac", "wma", "webm", "mkv", "mp4",
 ];
-const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif"];
+const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif", "apng"];
 const DROP_IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
 
 enum BannerState {
@@ -228,6 +228,7 @@ pub struct ClipatronApp {
     images_enabled: bool,
     overlays: Vec<ImageOverlay>,
     overlay_textures: HashMap<u64, TextureHandle>,
+    overlay_texture_frame: HashMap<u64, usize>,
     next_overlay_id: u64,
     selected_overlay_id: Option<u64>,
     overlay_time_synced_id: Option<u64>,
@@ -424,6 +425,7 @@ impl ClipatronApp {
             images_enabled: true,
             overlays: Vec::new(),
             overlay_textures: HashMap::new(),
+            overlay_texture_frame: HashMap::new(),
             next_overlay_id: 1,
             selected_overlay_id: None,
             overlay_time_synced_id: None,
@@ -942,6 +944,7 @@ impl ClipatronApp {
                         if let Some(pos) = ovs.iter().position(|o| o.id == sel_id) {
                             let removed = ovs.remove(pos);
                             self.overlay_textures.remove(&removed.id);
+                            self.overlay_texture_frame.remove(&removed.id);
                             if self.batch_dragging_overlay_id == Some(removed.id) {
                                 self.batch_dragging_overlay_id = None;
                             }
@@ -962,6 +965,7 @@ impl ClipatronApp {
         if let Some(pos) = self.overlays.iter().position(|o| o.id == sel_id) {
             let removed = self.overlays.remove(pos);
             self.overlay_textures.remove(&removed.id);
+            self.overlay_texture_frame.remove(&removed.id);
             if self.dragging_overlay_id == Some(removed.id) {
                 self.dragging_overlay_id = None;
             }
@@ -2587,7 +2591,8 @@ impl ClipatronApp {
                             .map(|e| {
                                 let lower = e.to_ascii_lowercase();
                                 DROP_IMAGE_EXTENSIONS.contains(&lower.as_str())
-                                    || (self.side_tab == SideTab::Images && lower == "gif")
+                                    || (self.side_tab == SideTab::Images
+                                        && matches!(lower.as_str(), "gif" | "apng"))
                             })
                             .unwrap_or(false)
                     });
@@ -4752,6 +4757,7 @@ impl ClipatronApp {
                     if !self.overlays.is_empty() && ui.small_button("Clear All").clicked() {
                         self.overlays.clear();
                         self.overlay_textures.clear();
+                        self.overlay_texture_frame.clear();
                         self.selected_overlay_id = None;
                         self.dragging_overlay_id = None;
                     }
@@ -4816,11 +4822,29 @@ impl ClipatronApp {
                                 is_selected,
                                 RichText::new(short_name).size(12.0),
                             );
-                            if label_resp
-                                .on_hover_text(self.overlays[rev_i].path.display().to_string())
-                                .clicked()
-                            {
+                            let hover_tip = if self.overlays[rev_i].is_animated() {
+                                format!(
+                                    "{}\nAnimated ({} frames • {:.2}s loop)",
+                                    self.overlays[rev_i].path.display(),
+                                    self.overlays[rev_i].anim_frames.len(),
+                                    self.overlays[rev_i].anim_duration_secs
+                                )
+                            } else {
+                                self.overlays[rev_i].path.display().to_string()
+                            };
+                            if label_resp.on_hover_text(hover_tip).clicked() {
                                 self.selected_overlay_id = Some(ov_id);
+                            }
+                            if self.overlays[rev_i].is_animated() {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "ANIM {}f",
+                                        self.overlays[rev_i].anim_frames.len()
+                                    ))
+                                    .monospace()
+                                    .size(9.5)
+                                    .color(theme::EMERALD_BRIGHT),
+                                );
                             }
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4864,6 +4888,7 @@ impl ClipatronApp {
             if let Some(i) = remove_idx {
                 let removed = self.overlays.remove(i);
                 self.overlay_textures.remove(&removed.id);
+                self.overlay_texture_frame.remove(&removed.id);
                 if self.selected_overlay_id == Some(removed.id) {
                     self.selected_overlay_id = self.overlays.last().map(|o| o.id);
                 }
@@ -7858,6 +7883,27 @@ impl ClipatronApp {
                     };
 
                     if self.images_enabled {
+                        // Sync animated GIF/WebP/APNG overlay textures to the current playhead timestamp
+                        for ov in &self.overlays {
+                            if !ov.is_animated()
+                                || !ov.is_visible_at_in_clip(viewport_time, clip_end)
+                            {
+                                continue;
+                            }
+                            let frame_idx = ov.frame_index_at(viewport_time, self.trim_start_secs);
+                            if self.overlay_texture_frame.get(&ov.id) != Some(&frame_idx) {
+                                if let Some(ov_tex) = self.overlay_textures.get_mut(&ov.id) {
+                                    let frame_img = &ov.anim_frames[frame_idx].image;
+                                    let cimg = ColorImage::from_rgba_unmultiplied(
+                                        [frame_img.width() as usize, frame_img.height() as usize],
+                                        frame_img.as_raw(),
+                                    );
+                                    ov_tex.set(cimg, TextureOptions::LINEAR);
+                                    self.overlay_texture_frame.insert(ov.id, frame_idx);
+                                }
+                            }
+                        }
+
                         let clipped_painter = painter.with_clip_rect(vid_rect);
                         for ov in &self.overlays {
                             if !ov.is_visible_at_in_clip(viewport_time, clip_end) {
