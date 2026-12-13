@@ -1686,7 +1686,7 @@ mod tests {
 
         // Deliberately include spaces, brackets, single quotes, and comma in filename
         let sample = dir.path().join("my [test] 'clip', 1080p.mkv");
-        let status = Command::new("ffmpeg")
+        let status = crate::platform::tool_command("ffmpeg")
             .args([
                 "-y",
                 "-v",

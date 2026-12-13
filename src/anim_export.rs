@@ -909,7 +909,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let source = dir.path().join("src.mp4");
 
-        let st = Command::new("ffmpeg")
+        let st = crate::platform::tool_command("ffmpeg")
             .args([
                 "-y", "-v", "error",
                 "-f", "lavfi", "-i", "testsrc=duration=1.5:size=320x180:rate=24",

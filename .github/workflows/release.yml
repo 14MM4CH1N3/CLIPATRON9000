@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.1)"
+        description: "Release tag (e.g. v0.3.0)"
         required: true
-        default: "v0.2.1"
+        default: "v0.3.0"
 
 permissions:
   contents: write
@@ -37,6 +37,8 @@ jobs:
             libxkbcommon-dev \
             libwayland-dev \
             pkg-config \
+            fontconfig \
+            fonts-dejavu-core \
             zstd \
             xz-utils
 
@@ -68,7 +70,7 @@ jobs:
       - name: Run full test suite against bundled tools
         env:
           CLIPATRON_BUNDLED_TOOLS_ZST: ${{ github.workspace }}/bundled_ffmpeg/tools-linux-x86_64.zst
-        run: cargo test --features bundled-ffmpeg
+        run: cargo test --features bundled-ffmpeg -- --nocapture
 
       - name: Build zero-dependency Linux release binary
         env:
@@ -159,8 +161,9 @@ jobs:
             local BIN_PATH="$1"
             local DMG_NAME="$2"
             local STAGE="$3"
+            local VOL_NAME="$4"
 
-            rm -rf "$STAGE"
+            rm -rf "$STAGE" "$DMG_NAME"
             mkdir -p "$STAGE/CLIPATRON9000.app/Contents/MacOS"
             mkdir -p "$STAGE/CLIPATRON9000.app/Contents/Resources"
             cp "$BIN_PATH" "$STAGE/CLIPATRON9000.app/Contents/MacOS/clipatron9000"
@@ -197,11 +200,27 @@ jobs:
 
             codesign --force --deep --sign - "$STAGE/CLIPATRON9000.app"
             ln -s /Applications "$STAGE/Applications"
-            hdiutil create -volname "CLIPATRON9000" -srcfolder "$STAGE" -ov -format UDZO "$DMG_NAME"
+
+            # Retry hdiutil create to handle transient Spotlight/APFS "Resource busy" errors on macOS CI runners
+            local ok=0
+            for attempt in 1 2 3 4 5; do
+              rm -f "$DMG_NAME"
+              if hdiutil create -volname "$VOL_NAME" -srcfolder "$STAGE" -fs HFS+ -ov -format UDZO "$DMG_NAME"; then
+                ok=1
+                break
+              fi
+              echo "hdiutil attempt $attempt failed; retrying after pause..."
+              hdiutil detach "/Volumes/$VOL_NAME" -force 2>/dev/null || true
+              sleep $((attempt * 4))
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "Failed to create $DMG_NAME after 5 attempts" >&2
+              return 1
+            fi
           }
 
-          make_dmg target/aarch64-apple-darwin/release/clipatron9000 CLIPATRON9000-macos-apple-silicon.dmg dmg_arm64
-          make_dmg target/x86_64-apple-darwin/release/clipatron9000 CLIPATRON9000-macos-intel.dmg dmg_x86_64
+          make_dmg target/aarch64-apple-darwin/release/clipatron9000 CLIPATRON9000-macos-apple-silicon.dmg dmg_arm64 "CLIPATRON9000 Apple Silicon"
+          make_dmg target/x86_64-apple-darwin/release/clipatron9000 CLIPATRON9000-macos-intel.dmg dmg_x86_64 "CLIPATRON9000 Intel"
           ls -lh CLIPATRON9000-macos-apple-silicon.dmg CLIPATRON9000-macos-intel.dmg
 
       - name: Upload macOS DMGs

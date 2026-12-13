@@ -1925,7 +1925,7 @@ mod tests {
         .expect("write srt");
 
         let source = dir.path().join("source [clip] 'test'.mkv");
-        let gen_status = Command::new("ffmpeg")
+        let gen_status = crate::platform::tool_command("ffmpeg")
             .args([
                 "-y", "-v", "error",
                 "-f", "lavfi", "-i", "testsrc=duration=4:size=640x360:rate=30",
@@ -1949,7 +1949,7 @@ mod tests {
 
         // Generate an external WAV audio clip for testing Mix / Replace
         let ext_wav = dir.path().join("ext_tone.wav");
-        let ext_st = Command::new("ffmpeg")
+        let ext_st = crate::platform::tool_command("ffmpeg")
             .args(["-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=660:duration=4"])
             .arg(&ext_wav)
             .status()
