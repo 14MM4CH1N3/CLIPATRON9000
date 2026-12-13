@@ -382,7 +382,7 @@ pub fn compute_dynamic_font_px(video_w: u32, video_h: u32, size_scale: f32) -> f
     let w = video_w.max(64) as f32;
     let h = video_h.max(64) as f32;
     let base = (w * 0.082).min(h * 0.125).max(18.0);
-    (base * size_scale.clamp(0.3, 3.0)).clamp(12.0, 380.0)
+    (base * size_scale.clamp(0.1, 20.0)).clamp(10.0, 1200.0)
 }
 
 /// Render the caption banner (`AboveContent`) or full-frame transparent text overlay (`OnContent`).
@@ -424,7 +424,7 @@ pub fn render_caption_image(
 
             let stroke_px = if config.outline_enabled {
                 ((font_px * 0.065 * config.outline_thickness.clamp(0.3, 2.5)).round() as i32)
-                    .clamp(1, 24)
+                    .clamp(1, 36)
             } else {
                 0
             };
@@ -498,7 +498,7 @@ pub fn render_caption_image(
 
                 let stroke_px = if config.outline_enabled {
                     ((font_px * 0.075 * config.outline_thickness.clamp(0.3, 2.5)).round() as i32)
-                        .clamp(1, 28)
+                        .clamp(1, 36)
                 } else {
                     0
                 };
@@ -590,7 +590,7 @@ pub fn render_caption_image(
 
             let stroke_px = if config.outline_enabled {
                 ((effective_px * 0.075 * config.outline_thickness.clamp(0.3, 2.5)).round() as i32)
-                    .clamp(1, 28)
+                    .clamp(1, 36)
             } else {
                 0
             };

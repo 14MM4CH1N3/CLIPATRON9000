@@ -2042,12 +2042,20 @@ impl ClipatronApp {
 
             ui.horizontal(|ui| {
                 ui.add_sized([42.0, 20.0], egui::Label::new("Size"));
-                ui.spacing_mut().slider_width = (ui.available_width() - 96.0).max(80.0);
+                ui.spacing_mut().slider_width = (ui.available_width() - 108.0).max(70.0);
                 ui.add(
                     egui::Slider::new(&mut self.caption.size_scale, 0.3..=3.0)
+                        .clamping(egui::SliderClamping::Never)
                         .show_value(false),
                 );
-                ui.monospace(format!("{:.2}x", self.caption.size_scale));
+                ui.add(
+                    egui::DragValue::new(&mut self.caption.size_scale)
+                        .range(0.1..=20.0)
+                        .speed(0.05)
+                        .fixed_decimals(2)
+                        .suffix("x"),
+                )
+                .on_hover_text("Click to type any size multiplier (0.1x–20.0x)");
                 if (self.caption.size_scale - 1.0).abs() > 0.01 && ui.small_button("1x").clicked() {
                     self.caption.size_scale = 1.0;
                 }
