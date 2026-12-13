@@ -60,10 +60,9 @@ pub fn telemetry_badge_frame() -> Frame {
 }
 
 pub fn section_heading(title: &str) -> egui::RichText {
-    egui::RichText::new(format!("// {title}"))
-        .monospace()
+    egui::RichText::new(title)
         .strong()
-        .size(11.5)
+        .size(12.0)
         .color(CYAN)
 }
 
@@ -212,23 +211,23 @@ pub fn paint_standby_hud(painter: &egui::Painter, rect: Rect) {
 
     // Core wordmark
     painter.text(
-        c - Vec2::new(0.0, 32.0),
+        c - Vec2::new(0.0, 28.0),
         Align2::CENTER_CENTER,
-        "CLIPATRON // 9000",
+        "CLIPATRON9000",
         FontId::monospace(23.0),
         CYAN_BRIGHT,
     );
     painter.text(
-        c - Vec2::new(0.0, 6.0),
+        c - Vec2::new(0.0, 2.0),
         Align2::CENTER_CENTER,
-        "OPTICAL VIDEO DECK  •  STANDBY",
-        FontId::monospace(11.5),
-        VIOLET,
+        "No Video Loaded",
+        FontId::proportional(14.0),
+        TEXT_PRIMARY,
     );
     painter.text(
         c + Vec2::new(0.0, 24.0),
         Align2::CENTER_CENTER,
-        "Paste a video URL or local path above, click Browse, or drop media into the viewport.",
+        "Paste a video URL or local path above, click Browse, or drop a video file here.",
         FontId::proportional(13.0),
         TEXT_SECONDARY,
     );

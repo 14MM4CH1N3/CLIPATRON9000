@@ -1319,7 +1319,7 @@ impl ClipatronApp {
                 let card_resp = theme::deck_frame()
                     .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
-                        // Branded CLIPATRON9000 tactical deck header strip
+                        // Branded CLIPATRON9000 header strip
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("CLIPATRON")
@@ -1343,35 +1343,21 @@ impl ClipatronApp {
                                     );
                                 });
 
-                            ui.add_space(6.0);
-                            let (status_color, status_label) = if self.is_exporting() {
-                                (theme::AMBER, "● ENCODING")
-                            } else if self.is_loading() {
-                                (theme::CYAN, "● ACQUIRING SIGNAL")
-                            } else if self.player.has_media() {
-                                (theme::EMERALD, "● SIGNAL LOCKED")
-                            } else {
-                                (theme::TEXT_MUTED, "● STANDBY")
-                            };
-                            ui.label(
-                                RichText::new(status_label)
-                                    .monospace()
-                                    .size(10.5)
-                                    .color(status_color),
-                            );
-
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let mode_tag = match self.export_kind {
-                                    ExportKind::Video => self.export_codec.label(),
-                                    ExportKind::AnimatedImage => self.anim_format.short_name(),
-                                };
+                            if self.is_exporting() {
+                                ui.add_space(6.0);
                                 ui.label(
-                                    RichText::new(format!("DECK // {mode_tag}"))
-                                        .monospace()
-                                        .size(10.5)
-                                        .color(theme::TEXT_MUTED),
+                                    RichText::new("Exporting...")
+                                        .size(11.0)
+                                        .color(theme::AMBER),
                                 );
-                            });
+                            } else if self.is_loading() {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("Loading...")
+                                        .size(11.0)
+                                        .color(theme::CYAN),
+                                );
+                            }
                         });
 
                         ui.add_space(6.0);
@@ -1379,10 +1365,8 @@ impl ClipatronApp {
                         // Source input row
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("SOURCE")
-                                    .monospace()
+                                RichText::new("Source")
                                     .strong()
-                                    .size(11.5)
                                     .color(theme::CYAN),
                             );
 
@@ -1426,8 +1410,7 @@ impl ClipatronApp {
                             if self.is_loading() {
                                 let cancel_btn = ui.add(
                                     egui::Button::new(
-                                        RichText::new("ABORT")
-                                            .monospace()
+                                        RichText::new("Cancel")
                                             .strong()
                                             .color(Color32::WHITE),
                                     )
@@ -1442,8 +1425,7 @@ impl ClipatronApp {
                                 let load_btn = ui.add_enabled(
                                     !self.is_exporting(),
                                     egui::Button::new(
-                                        RichText::new("LOAD")
-                                            .monospace()
+                                        RichText::new("Load")
                                             .strong()
                                             .color(Color32::WHITE),
                                     )
@@ -1853,7 +1835,7 @@ impl ClipatronApp {
 
                             if self.side_tab == SideTab::Export {
                             // ---- EXPORT SETTINGS ----
-                            ui.label(theme::section_heading("EXPORT ENGINE"));
+                            ui.label(theme::section_heading("EXPORT SETTINGS"));
                             ui.add_space(6.0);
 
                             // Output kind switcher: Video | Animated Image (GIF / WebP / AVIF / APNG)
@@ -2352,10 +2334,10 @@ impl ClipatronApp {
 
                                 ui.add_space(10.0);
 
-                                // Optimize for web posting + target file size
+                                // Target filesize (with web faststart optimization)
                                 let web_resp = ui.checkbox(
                                     &mut self.export_web_optimize,
-                                    RichText::new("Optimize for web posting").strong(),
+                                    RichText::new("Target filesize").strong(),
                                 );
                                 if web_resp.changed()
                                     && self.export_web_optimize
@@ -2551,8 +2533,7 @@ impl ClipatronApp {
                                 ui.add_space(8.0);
                                 let cancel_btn = ui.add(
                                     egui::Button::new(
-                                        RichText::new("ABORT EXPORT")
-                                            .monospace()
+                                        RichText::new("Cancel Export")
                                             .strong()
                                             .color(Color32::WHITE),
                                     )
@@ -2583,9 +2564,9 @@ impl ClipatronApp {
                                     && format_available;
 
                                 let btn_label = match self.export_kind {
-                                    ExportKind::Video => "EXPORT VIDEO...".to_string(),
+                                    ExportKind::Video => "Export Video...".to_string(),
                                     ExportKind::AnimatedImage => {
-                                        format!("EXPORT {}...", self.anim_format.short_name())
+                                        format!("Export {}...", self.anim_format.short_name())
                                     }
                                 };
 
@@ -2593,9 +2574,8 @@ impl ClipatronApp {
                                     can_export,
                                     egui::Button::new(
                                         RichText::new(btn_label)
-                                            .monospace()
                                             .strong()
-                                            .size(13.5)
+                                            .size(14.0)
                                             .color(Color32::WHITE),
                                     )
                                     .fill(theme::CYAN_FILL)
@@ -2893,10 +2873,8 @@ impl ClipatronApp {
                 let add_btn = ui.add_enabled(
                     self.image_dialog_rx.is_none(),
                     egui::Button::new(
-                        RichText::new("+ LOAD IMAGE(S)...")
-                            .monospace()
+                        RichText::new("+ Load Image(s)...")
                             .strong()
-                            .size(11.5)
                             .color(Color32::WHITE),
                     )
                     .fill(theme::CYAN_FILL)
@@ -4084,8 +4062,8 @@ impl ClipatronApp {
                                                         p.text(
                                                             thumb_rect.center(),
                                                             Align2::CENTER_CENTER,
-                                                            "SCANNING...",
-                                                            egui::FontId::monospace(10.5),
+                                                            "Preview...",
+                                                            egui::FontId::proportional(11.0),
                                                             theme::CYAN,
                                                         );
                                                     }
@@ -4452,10 +4430,8 @@ impl ClipatronApp {
                                 });
                             } else {
                                 ui.label(
-                                    RichText::new("// READY")
-                                        .monospace()
+                                    RichText::new("Ready")
                                         .strong()
-                                        .size(11.5)
                                         .color(theme::CYAN),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4463,8 +4439,7 @@ impl ClipatronApp {
                                         RichText::new(
                                             "Space: Play/Pause  •  , / .: ±1f  •  I / O: Set Start/Finish  •  Ctrl+O: Open",
                                         )
-                                        .monospace()
-                                        .size(11.0)
+                                        .size(11.5)
                                         .color(theme::TEXT_MUTED),
                                     );
                                 });
@@ -4761,8 +4736,8 @@ impl ClipatronApp {
                     painter.text(
                         inner_rect.center(),
                         Align2::CENTER_CENTER,
-                        "DECODING FIRST FRAME...",
-                        egui::FontId::monospace(14.0),
+                        "Decoding first frame...",
+                        egui::FontId::proportional(15.0),
                         theme::CYAN,
                     );
                 } else {
@@ -4779,15 +4754,15 @@ impl ClipatronApp {
                         egui::StrokeKind::Inside,
                     );
                     let drop_msg = if self.player.has_media() {
-                        "DROP VIDEO, AUDIO, OR IMAGE OVERLAY(S)"
+                        "Drop video, audio, or image overlay(s)"
                     } else {
-                        "DROP VIDEO SIGNAL TO LOAD"
+                        "Drop video file to load"
                     };
                     painter.text(
                         inner_rect.center(),
                         Align2::CENTER_CENTER,
                         drop_msg,
-                        egui::FontId::monospace(19.0),
+                        egui::FontId::proportional(22.0),
                         theme::CYAN_BRIGHT,
                     );
                 }
