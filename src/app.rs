@@ -9,8 +9,10 @@ use eframe::egui::{
 use tempfile::TempDir;
 
 use crate::export::{
-    compute_bitrate_budget, format_file_size, start_export, AvailableEncoders, CodecPreset,
-    ExportEvent, ExportHandle, ExportRequest, QualityPreset, ResolutionPreset,
+    compute_bitrate_budget, encoder_crf_max, encoder_supports_crf, encoder_supports_lossless,
+    format_file_size, preset_choices_for_encoder, preset_short_label, start_export,
+    AdvancedExportSettings, AvailableEncoders, CodecPreset, ExportEvent, ExportHandle,
+    ExportRequest, QualityPreset, ResolutionPreset,
 };
 use crate::loader::{start_load, LoadEvent, LoadHandle};
 use crate::media::{format_timestamp, parse_timestamp};
@@ -63,6 +65,7 @@ pub struct ClipatronApp {
     available_encoders: AvailableEncoders,
     export_codec: CodecPreset,
     export_quality: QualityPreset,
+    export_advanced: AdvancedExportSettings,
     export_speed_input: String,
     export_resolution: ResolutionPreset,
     export_custom_w_input: String,
@@ -92,6 +95,12 @@ impl ClipatronApp {
             .into_iter()
             .find(|c| c.is_available(&available_encoders))
             .unwrap_or(CodecPreset::H264);
+        let default_quality = QualityPreset::High;
+        let default_advanced = AdvancedExportSettings::from_preset(
+            default_codec,
+            default_quality,
+            &available_encoders,
+        );
 
         Self {
             source_input: String::new(),
@@ -115,7 +124,8 @@ impl ClipatronApp {
             trim_end_valid: true,
             available_encoders,
             export_codec: default_codec,
-            export_quality: QualityPreset::High,
+            export_quality: default_quality,
+            export_advanced: default_advanced,
             export_speed_input: "1.0".to_string(),
             export_resolution: ResolutionPreset::Original,
             export_custom_w_input: String::new(),
@@ -413,8 +423,8 @@ impl ClipatronApp {
             start_secs: self.trim_start_secs,
             end_secs: self.trim_end_secs,
             speed,
-            quality: self.export_quality,
             codec: self.export_codec,
+            advanced: self.export_advanced.clone(),
             resolution: self.export_resolution,
             custom_width,
             custom_height,
@@ -1021,6 +1031,9 @@ impl ClipatronApp {
 
                             // Codec selector
                             ui.add_enabled_ui(!exporting, |ui| {
+                                let prev_codec = self.export_codec;
+                                let prev_quality = self.export_quality;
+
                                 ui.horizontal(|ui| {
                                     ui.add_sized([74.0, 22.0], egui::Label::new("Codec"));
                                     egui::ComboBox::from_id_salt("export_codec_combo")
@@ -1068,17 +1081,276 @@ impl ClipatronApp {
                                     });
                                 });
 
+                                if self.export_codec != prev_codec || self.export_quality != prev_quality {
+                                    self.export_advanced = AdvancedExportSettings::from_preset(
+                                        self.export_codec,
+                                        self.export_quality,
+                                        &self.available_encoders,
+                                    );
+                                }
+
+                                // Live readout of active encoder settings for this mode
+                                let live_budget = if target_controls_quality && out_len > 0.05 {
+                                    self.parsed_target_mb().map(|mb| {
+                                        compute_bitrate_budget(
+                                            mb,
+                                            out_len,
+                                            self.player.selected_audio_track().is_some(),
+                                        )
+                                    })
+                                } else {
+                                    None
+                                };
+                                let preset_defaults = AdvancedExportSettings::from_preset(
+                                    self.export_codec,
+                                    self.export_quality,
+                                    &self.available_encoders,
+                                );
+                                let is_modified = self.export_advanced != preset_defaults;
+                                let summary_text = self.export_advanced.summary(
+                                    self.export_codec,
+                                    &self.available_encoders,
+                                    self.export_web_optimize,
+                                    live_budget,
+                                );
+
+                                ui.add_space(4.0);
+                                Frame::new()
+                                    .fill(Color32::from_rgb(20, 23, 30))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 44, 56)))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .inner_margin(Margin::symmetric(8, 5))
+                                    .show(ui, |ui| {
+                                        let label = if is_modified {
+                                            format!("{summary_text}  (custom)")
+                                        } else {
+                                            summary_text
+                                        };
+                                        ui.label(
+                                            RichText::new(label)
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(Color32::from_rgb(162, 186, 224)),
+                                        );
+                                    });
+
                                 if self.export_codec == CodecPreset::H264
                                     && self.export_quality == QualityPreset::Lossless
                                     && !target_controls_quality
                                     && !self.available_encoders.has("libx264")
                                 {
                                     ui.label(
-                                        RichText::new("Note: OpenH264 uses max-bitrate mode; pick VP9 or FFV1 for bit-exact lossless.")
+                                        RichText::new("Note: OpenH264 uses high-bitrate mode; pick AV1, VP9, or FFV1 for bit-exact lossless.")
                                             .size(11.0)
                                             .color(Color32::from_rgb(176, 184, 198)),
                                     );
                                 }
+
+                                // Advanced editable quality settings dropdown
+                                ui.add_space(4.0);
+                                egui::CollapsingHeader::new(
+                                    RichText::new(if is_modified {
+                                        "Advanced Settings (modified)"
+                                    } else {
+                                        "Advanced Settings"
+                                    })
+                                    .size(12.0),
+                                )
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    let encoder = self
+                                        .export_codec
+                                        .resolve_video_encoder(&self.available_encoders)
+                                        .unwrap_or("");
+
+                                    Frame::new()
+                                        .fill(Color32::from_rgb(22, 25, 32))
+                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 48, 60)))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::same(8))
+                                        .show(ui, |ui| {
+                                            // Lossless toggle
+                                            if encoder_supports_lossless(encoder) && encoder != "ffv1" {
+                                                ui.add_enabled_ui(!target_controls_quality, |ui| {
+                                                    ui.checkbox(
+                                                        &mut self.export_advanced.lossless,
+                                                        "Lossless encoding",
+                                                    );
+                                                });
+                                            }
+
+                                            // CRF or Video Bitrate
+                                            if encoder_supports_crf(encoder) {
+                                                ui.add_enabled_ui(
+                                                    !target_controls_quality
+                                                        && !self.export_advanced.lossless,
+                                                    |ui| {
+                                                        ui.horizontal(|ui| {
+                                                            ui.add_sized([72.0, 20.0], egui::Label::new("CRF"));
+                                                            let mut crf_val = self
+                                                                .export_advanced
+                                                                .crf
+                                                                .unwrap_or(24);
+                                                            let max_crf = encoder_crf_max(encoder);
+                                                            if ui
+                                                                .add(
+                                                                    egui::DragValue::new(&mut crf_val)
+                                                                        .range(0..=max_crf),
+                                                                )
+                                                                .on_hover_text(
+                                                                    "Lower = higher quality & larger file",
+                                                                )
+                                                                .changed()
+                                                            {
+                                                                self.export_advanced.crf =
+                                                                    Some(crf_val);
+                                                            }
+                                                            ui.label(
+                                                                RichText::new(format!("(0–{max_crf})"))
+                                                                    .size(11.0)
+                                                                    .color(Color32::from_rgb(
+                                                                        130, 138, 154,
+                                                                    )),
+                                                            );
+                                                        });
+                                                    },
+                                                );
+                                            } else if encoder == "libopenh264" {
+                                                ui.add_enabled_ui(!target_controls_quality, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.add_sized(
+                                                            [72.0, 20.0],
+                                                            egui::Label::new("Bitrate"),
+                                                        );
+                                                        let mut kbps = self
+                                                            .export_advanced
+                                                            .video_bitrate_kbps
+                                                            .unwrap_or(4000);
+                                                        if ui
+                                                            .add(
+                                                                egui::DragValue::new(&mut kbps)
+                                                                    .range(200..=100_000)
+                                                                    .speed(100.0)
+                                                                    .suffix(" kbps"),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            self.export_advanced
+                                                                .video_bitrate_kbps = Some(kbps);
+                                                        }
+                                                    });
+                                                });
+                                            }
+
+                                            // Encoder preset / cpu-used / profile
+                                            let choices = preset_choices_for_encoder(encoder);
+                                            if !choices.is_empty() {
+                                                ui.horizontal(|ui| {
+                                                    let label_title = match preset_short_label(encoder) {
+                                                        "cpu-used" => "CPU Used",
+                                                        "profile" => "Profile",
+                                                        _ => "Preset",
+                                                    };
+                                                    ui.add_sized(
+                                                        [72.0, 20.0],
+                                                        egui::Label::new(label_title),
+                                                    );
+                                                    egui::ComboBox::from_id_salt("adv_preset_combo")
+                                                        .width(ui.available_width())
+                                                        .selected_text(&self.export_advanced.encoder_preset)
+                                                        .show_ui(ui, |ui| {
+                                                            for &choice in choices {
+                                                                ui.selectable_value(
+                                                                    &mut self.export_advanced.encoder_preset,
+                                                                    choice.to_string(),
+                                                                    choice,
+                                                                );
+                                                            }
+                                                        });
+                                                });
+                                            }
+
+                                            // Pixel format
+                                            if encoder != "ffv1" {
+                                                let pix_locked =
+                                                    self.export_web_optimize || encoder == "libopenh264";
+                                                ui.horizontal(|ui| {
+                                                    ui.add_sized([72.0, 20.0], egui::Label::new("Pix Fmt"));
+                                                    ui.add_enabled_ui(!pix_locked, |ui| {
+                                                        let shown = if pix_locked {
+                                                            "yuv420p"
+                                                        } else {
+                                                            self.export_advanced.pix_fmt.as_str()
+                                                        };
+                                                        egui::ComboBox::from_id_salt("adv_pixfmt_combo")
+                                                            .width(ui.available_width())
+                                                            .selected_text(shown)
+                                                            .show_ui(ui, |ui| {
+                                                                for fmt in [
+                                                                    "yuv420p",
+                                                                    "yuv420p10le",
+                                                                    "yuv444p",
+                                                                ] {
+                                                                    ui.selectable_value(
+                                                                        &mut self.export_advanced.pix_fmt,
+                                                                        fmt.to_string(),
+                                                                        fmt,
+                                                                    );
+                                                                }
+                                                            });
+                                                    });
+                                                });
+                                            }
+
+                                            // Audio bitrate
+                                            if self.export_codec != CodecPreset::Ffv1 {
+                                                ui.add_enabled_ui(!target_controls_quality, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.add_sized(
+                                                            [72.0, 20.0],
+                                                            egui::Label::new("Audio"),
+                                                        );
+                                                        ui.add(
+                                                            egui::DragValue::new(
+                                                                &mut self
+                                                                    .export_advanced
+                                                                    .audio_bitrate_kbps,
+                                                            )
+                                                            .range(32..=512)
+                                                            .speed(8.0)
+                                                            .suffix(" kbps"),
+                                                        );
+                                                    });
+                                                });
+                                            }
+
+                                            // Extra FFmpeg args
+                                            ui.add_space(3.0);
+                                            ui.label(
+                                                RichText::new("Extra FFmpeg args")
+                                                    .size(11.0)
+                                                    .color(Color32::from_rgb(154, 163, 178)),
+                                            );
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.export_advanced.extra_args,
+                                                )
+                                                .desired_width(ui.available_width())
+                                                .font(egui::TextStyle::Monospace)
+                                                .hint_text("e.g. -g 60 -svtav1-params tune=0"),
+                                            );
+
+                                            if is_modified {
+                                                ui.add_space(4.0);
+                                                if ui
+                                                    .small_button("Reset to Preset Defaults")
+                                                    .clicked()
+                                                {
+                                                    self.export_advanced = preset_defaults;
+                                                }
+                                            }
+                                        });
+                                });
 
                                 ui.add_space(6.0);
 
@@ -1157,6 +1429,11 @@ impl ClipatronApp {
                                     && self.export_codec == CodecPreset::Ffv1
                                 {
                                     self.export_codec = CodecPreset::H264;
+                                    self.export_advanced = AdvancedExportSettings::from_preset(
+                                        self.export_codec,
+                                        self.export_quality,
+                                        &self.available_encoders,
+                                    );
                                 }
 
                                 if self.export_web_optimize {

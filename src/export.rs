@@ -160,6 +160,370 @@ impl ResolutionPreset {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdvancedExportSettings {
+    pub lossless: bool,
+    pub crf: Option<u32>,
+    pub video_bitrate_kbps: Option<u32>,
+    pub encoder_preset: String,
+    pub pix_fmt: String,
+    pub audio_bitrate_kbps: u32,
+    pub extra_args: String,
+}
+
+impl AdvancedExportSettings {
+    pub fn from_preset(
+        codec: CodecPreset,
+        quality: QualityPreset,
+        avail: &AvailableEncoders,
+    ) -> Self {
+        let encoder = codec.resolve_video_encoder(avail).unwrap_or("");
+        let audio_bitrate_kbps = match quality {
+            QualityPreset::Lossless => 320,
+            QualityPreset::High => 192,
+            QualityPreset::Medium => 128,
+            QualityPreset::Low => 96,
+        };
+
+        match encoder {
+            "libx264" => match quality {
+                QualityPreset::Lossless => Self {
+                    lossless: true,
+                    crf: Some(0),
+                    video_bitrate_kbps: None,
+                    encoder_preset: "slow".to_string(),
+                    pix_fmt: "yuv420p".to_string(),
+                    audio_bitrate_kbps,
+                    extra_args: String::new(),
+                },
+                QualityPreset::High => Self {
+                    lossless: false,
+                    crf: Some(18),
+                    video_bitrate_kbps: None,
+                    encoder_preset: "slow".to_string(),
+                    pix_fmt: "yuv420p".to_string(),
+                    audio_bitrate_kbps,
+                    extra_args: String::new(),
+                },
+                QualityPreset::Medium => Self {
+                    lossless: false,
+                    crf: Some(23),
+                    video_bitrate_kbps: None,
+                    encoder_preset: "medium".to_string(),
+                    pix_fmt: "yuv420p".to_string(),
+                    audio_bitrate_kbps,
+                    extra_args: String::new(),
+                },
+                QualityPreset::Low => Self {
+                    lossless: false,
+                    crf: Some(30),
+                    video_bitrate_kbps: None,
+                    encoder_preset: "fast".to_string(),
+                    pix_fmt: "yuv420p".to_string(),
+                    audio_bitrate_kbps,
+                    extra_args: String::new(),
+                },
+            },
+            "libopenh264" => {
+                let (kbps, profile) = match quality {
+                    QualityPreset::Lossless => (25_000, "high"),
+                    QualityPreset::High => (8_000, "high"),
+                    QualityPreset::Medium => (4_000, "high"),
+                    QualityPreset::Low => (1_500, "main"),
+                };
+                Self {
+                    lossless: false,
+                    crf: None,
+                    video_bitrate_kbps: Some(kbps),
+                    encoder_preset: profile.to_string(),
+                    pix_fmt: "yuv420p".to_string(),
+                    audio_bitrate_kbps,
+                    extra_args: String::new(),
+                }
+            }
+            "libvpx-vp9" => match quality {
+                QualityPreset::Lossless => Self {
+                    lossless: true,
+                    crf: Some(0),
+                    video_bitrate_kbps: None,
+                    encoder_preset: "2".to_string(),
+                    pix_fmt: "yuv420p".to_string(),
+                    audio_bitrate_kbps,
+                    extra_args: String::new(),
+                },
+                QualityPreset::High => Self {
+                    lossless: false,
+                    crf: Some(20),
+                    video_bitrate_kbps: None,
+                    encoder_preset: "2".to_string(),
+                    pix_fmt: "yuv420p".to_string(),
+                    audio_bitrate_kbps,
+                    extra_args: String::new(),
+                },
+                QualityPreset::Medium => Self {
+                    lossless: false,
+                    crf: Some(30),
+                    video_bitrate_kbps: None,
+                    encoder_preset: "3".to_string(),
+                    pix_fmt: "yuv420p".to_string(),
+                    audio_bitrate_kbps,
+                    extra_args: String::new(),
+                },
+                QualityPreset::Low => Self {
+                    lossless: false,
+                    crf: Some(40),
+                    video_bitrate_kbps: None,
+                    encoder_preset: "4".to_string(),
+                    pix_fmt: "yuv420p".to_string(),
+                    audio_bitrate_kbps,
+                    extra_args: String::new(),
+                },
+            },
+            "libsvtav1" => match quality {
+                QualityPreset::Lossless => Self {
+                    lossless: true,
+                    crf: Some(0),
+                    video_bitrate_kbps: None,
+                    encoder_preset: "6".to_string(),
+                    pix_fmt: "yuv420p".to_string(),
+                    audio_bitrate_kbps,
+                    extra_args: String::new(),
+                },
+                QualityPreset::High => Self {
+                    lossless: false,
+                    crf: Some(24),
+                    video_bitrate_kbps: None,
+                    encoder_preset: "6".to_string(),
+                    pix_fmt: "yuv420p".to_string(),
+                    audio_bitrate_kbps,
+                    extra_args: String::new(),
+                },
+                QualityPreset::Medium => Self {
+                    lossless: false,
+                    crf: Some(32),
+                    video_bitrate_kbps: None,
+                    encoder_preset: "7".to_string(),
+                    pix_fmt: "yuv420p".to_string(),
+                    audio_bitrate_kbps,
+                    extra_args: String::new(),
+                },
+                QualityPreset::Low => Self {
+                    lossless: false,
+                    crf: Some(42),
+                    video_bitrate_kbps: None,
+                    encoder_preset: "8".to_string(),
+                    pix_fmt: "yuv420p".to_string(),
+                    audio_bitrate_kbps,
+                    extra_args: String::new(),
+                },
+            },
+            "libaom-av1" => {
+                let (lossless, crf, cpu_used) = match quality {
+                    QualityPreset::Lossless => (true, 0, "6"),
+                    QualityPreset::High => (false, 24, "6"),
+                    QualityPreset::Medium => (false, 32, "7"),
+                    QualityPreset::Low => (false, 42, "8"),
+                };
+                Self {
+                    lossless,
+                    crf: Some(crf),
+                    video_bitrate_kbps: None,
+                    encoder_preset: cpu_used.to_string(),
+                    pix_fmt: "yuv420p".to_string(),
+                    audio_bitrate_kbps,
+                    extra_args: String::new(),
+                }
+            }
+            "libx265" => {
+                let (lossless, crf, preset) = match quality {
+                    QualityPreset::Lossless => (true, 0, "slow"),
+                    QualityPreset::High => (false, 20, "slow"),
+                    QualityPreset::Medium => (false, 26, "medium"),
+                    QualityPreset::Low => (false, 33, "fast"),
+                };
+                Self {
+                    lossless,
+                    crf: Some(crf),
+                    video_bitrate_kbps: None,
+                    encoder_preset: preset.to_string(),
+                    pix_fmt: "yuv420p".to_string(),
+                    audio_bitrate_kbps,
+                    extra_args: String::new(),
+                }
+            }
+            "ffv1" => Self {
+                lossless: true,
+                crf: None,
+                video_bitrate_kbps: None,
+                encoder_preset: "level 3".to_string(),
+                pix_fmt: "yuv420p".to_string(),
+                audio_bitrate_kbps: 0,
+                extra_args: String::new(),
+            },
+            _ => Self {
+                lossless: false,
+                crf: Some(23),
+                video_bitrate_kbps: None,
+                encoder_preset: "medium".to_string(),
+                pix_fmt: "yuv420p".to_string(),
+                audio_bitrate_kbps,
+                extra_args: String::new(),
+            },
+        }
+    }
+
+    pub fn summary(
+        &self,
+        codec: CodecPreset,
+        avail: &AvailableEncoders,
+        web_optimize: bool,
+        budget: Option<BitrateBudget>,
+    ) -> String {
+        let encoder = codec.resolve_video_encoder(avail).unwrap_or("unavailable");
+        let mut parts = vec![encoder.to_string()];
+
+        if let Some(b) = budget {
+            parts.push(format!("{}k VBR", b.video_kbps));
+            if !self.encoder_preset.is_empty() && encoder != "ffv1" {
+                parts.push(format!(
+                    "{} {}",
+                    preset_short_label(encoder),
+                    self.encoder_preset
+                ));
+            }
+        } else if encoder == "ffv1" {
+            parts.push("bit-exact lossless".to_string());
+        } else if self.lossless {
+            parts.push("lossless".to_string());
+            if !self.encoder_preset.is_empty() {
+                parts.push(format!(
+                    "{} {}",
+                    preset_short_label(encoder),
+                    self.encoder_preset
+                ));
+            }
+        } else {
+            if let Some(crf) = self.crf {
+                parts.push(format!("CRF {crf}"));
+            } else if let Some(kbps) = self.video_bitrate_kbps {
+                parts.push(format!("{kbps}k"));
+            }
+            if !self.encoder_preset.is_empty() {
+                parts.push(format!(
+                    "{} {}",
+                    preset_short_label(encoder),
+                    self.encoder_preset
+                ));
+            }
+        }
+
+        let effective_pix = if web_optimize {
+            "yuv420p"
+        } else {
+            self.pix_fmt.as_str()
+        };
+        if !effective_pix.is_empty() && encoder != "ffv1" {
+            parts.push(effective_pix.to_string());
+        }
+
+        if codec == CodecPreset::Ffv1 {
+            parts.push("FLAC".to_string());
+        } else {
+            let a_codec = if codec == CodecPreset::Vp9 && avail.has("libopus") {
+                "Opus"
+            } else {
+                "AAC"
+            };
+            let a_kbps = budget
+                .map(|b| b.audio_kbps)
+                .unwrap_or(self.audio_bitrate_kbps);
+            if a_kbps > 0 {
+                parts.push(format!("{a_codec} {a_kbps}k"));
+            }
+        }
+
+        parts.join(" • ")
+    }
+}
+
+pub fn preset_short_label(encoder: &str) -> &'static str {
+    match encoder {
+        "libvpx-vp9" | "libaom-av1" => "cpu-used",
+        "libopenh264" => "profile",
+        _ => "preset",
+    }
+}
+
+pub fn preset_choices_for_encoder(encoder: &str) -> &'static [&'static str] {
+    match encoder {
+        "libx264" | "libx265" => &[
+            "ultrafast",
+            "superfast",
+            "veryfast",
+            "faster",
+            "fast",
+            "medium",
+            "slow",
+            "slower",
+            "veryslow",
+        ],
+        "libsvtav1" => &["2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"],
+        "libvpx-vp9" => &["0", "1", "2", "3", "4", "5"],
+        "libaom-av1" => &["4", "5", "6", "7", "8"],
+        "libopenh264" => &["constrained_baseline", "main", "high"],
+        _ => &[],
+    }
+}
+
+pub fn encoder_supports_crf(encoder: &str) -> bool {
+    matches!(
+        encoder,
+        "libx264" | "libx265" | "libvpx-vp9" | "libsvtav1" | "libaom-av1"
+    )
+}
+
+pub fn encoder_supports_lossless(encoder: &str) -> bool {
+    matches!(
+        encoder,
+        "libx264" | "libx265" | "libvpx-vp9" | "libsvtav1" | "libaom-av1" | "ffv1"
+    )
+}
+
+pub fn encoder_crf_max(encoder: &str) -> u32 {
+    match encoder {
+        "libvpx-vp9" | "libsvtav1" | "libaom-av1" => 63,
+        _ => 51,
+    }
+}
+
+pub fn split_extra_args(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+
+    for ch in raw.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+            }
+            Some(_) => current.push(ch),
+            None if ch == '\'' || ch == '"' => {
+                quote = Some(ch);
+            }
+            None if ch.is_whitespace() => {
+                if !current.is_empty() {
+                    args.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        args.push(current);
+    }
+    args
+}
+
 #[derive(Debug, Clone)]
 pub struct AvailableEncoders {
     names: HashSet<String>,
@@ -178,9 +542,7 @@ impl AvailableEncoders {
                 let mut cols = trimmed.split_whitespace();
                 let Some(flags) = cols.next() else { continue };
                 let Some(name) = cols.next() else { continue };
-                if flags.len() == 6
-                    && (flags.starts_with('V') || flags.starts_with('A'))
-                {
+                if flags.len() == 6 && (flags.starts_with('V') || flags.starts_with('A')) {
                     names.insert(name.to_string());
                 }
             }
@@ -200,8 +562,8 @@ pub struct ExportRequest {
     pub start_secs: f64,
     pub end_secs: f64,
     pub speed: f64,
-    pub quality: QualityPreset,
     pub codec: CodecPreset,
+    pub advanced: AdvancedExportSettings,
     pub resolution: ResolutionPreset,
     pub custom_width: Option<u32>,
     pub custom_height: Option<u32>,
@@ -223,7 +585,6 @@ pub fn compute_bitrate_budget(
     has_audio: bool,
 ) -> BitrateBudget {
     let dur = output_duration_secs.max(0.1);
-    // 8% container + VBV safety margin so exports stay safely at/under the target size limit.
     let total_kbps = (target_mb.max(0.25) * 8_000.0 * 0.92) / dur;
 
     let audio_kbps: u32 = if !has_audio {
@@ -475,7 +836,6 @@ fn build_ffmpeg_command(
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-y", "-v", "error", "-nostdin", "-nostats", "-progress", "pipe:1"]);
 
-    // Input-side trim cuts the exact source window [start, end] before speed/subtitle filters.
     cmd.args(["-ss", &format!("{:.6}", req.start_secs)]);
     cmd.args(["-t", &format!("{clip_duration:.6}")]);
     cmd.arg("-i").arg(&req.media.path);
@@ -486,7 +846,6 @@ fn build_ffmpeg_command(
         .subtitle_track
         .and_then(|idx| req.media.subtitle_tracks.get(idx));
 
-    // Build video filter graph (subtitles + speed + resolution + even-dim safety)
     let mut uses_filter_complex = false;
     match selected_sub {
         Some(track) if track.is_bitmap_subtitle() => {
@@ -505,7 +864,7 @@ fn build_ffmpeg_command(
         }
         Some(track) => {
             let escaped = escape_ffmpeg_filter_path(&req.media.path);
-            let sub_filter = format!("subtitles=filename='{escaped}':si={}", track.track_index);
+            let sub_filter = format!("subtitles=filename={escaped}:si={}", track.track_index);
             let mut filters = Vec::new();
             if req.start_secs > 0.0001 {
                 filters.push(format!("setpts=PTS+{:.6}/TB", req.start_secs));
@@ -542,7 +901,6 @@ fn build_ffmpeg_command(
 
     let is_pass1 = matches!(two_pass, Some((1, _)));
 
-    // Audio mapping & encoding (skipped on Pass 1)
     let valid_audio = req
         .audio_track
         .filter(|&i| i < req.media.audio_tracks.len());
@@ -556,25 +914,28 @@ fn build_ffmpeg_command(
         append_audio_encoder_args(&mut cmd, req, avail, target_budget);
     }
 
-    // Never mux unrendered subtitle streams into output (selected sub is already burned in)
     if !uses_filter_complex {
         cmd.arg("-sn");
     }
 
-    // Video encoder settings
     cmd.args(["-c:v", video_encoder]);
     append_video_encoder_args(&mut cmd, req, video_encoder, target_budget);
 
-    // Web-compatible pixel format
-    if req.web_optimize
-        || matches!(
-            video_encoder,
-            "libopenh264" | "libx264" | "libx265" | "libsvtav1" | "libvpx-vp9"
-        )
-    {
-        if req.quality != QualityPreset::Lossless || req.web_optimize || video_encoder == "libopenh264" {
-            cmd.args(["-pix_fmt", "yuv420p"]);
-        }
+    // Pixel format: web posting locks yuv420p for universal browser/Discord playback.
+    let pix_fmt = if req.web_optimize || video_encoder == "libopenh264" {
+        "yuv420p"
+    } else if !req.advanced.pix_fmt.trim().is_empty() {
+        req.advanced.pix_fmt.trim()
+    } else {
+        "yuv420p"
+    };
+    if video_encoder != "ffv1" {
+        cmd.args(["-pix_fmt", pix_fmt]);
+    }
+
+    // Power-user extra FFmpeg args
+    for token in split_extra_args(&req.advanced.extra_args) {
+        cmd.arg(token);
     }
 
     if let Some((pass_num, pass_prefix)) = two_pass {
@@ -584,16 +945,7 @@ fn build_ffmpeg_command(
 
     if is_pass1 {
         let null_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
-        let null_fmt = if req.codec == CodecPreset::Vp9 {
-            "webm"
-        } else {
-            "mp4"
-        };
-        if null_fmt == "mp4" {
-            cmd.args(["-f", "null", null_sink]);
-        } else {
-            cmd.args(["-f", "null", null_sink]);
-        }
+        cmd.args(["-f", "null", null_sink]);
     } else {
         if req.codec.is_mp4() && req.web_optimize {
             cmd.args(["-movflags", "+faststart"]);
@@ -610,6 +962,9 @@ fn append_video_encoder_args(
     encoder: &str,
     budget: Option<BitrateBudget>,
 ) {
+    let adv = &req.advanced;
+    let preset = adv.encoder_preset.trim();
+
     if let Some(b) = budget {
         let v = b.video_kbps;
         match encoder {
@@ -622,7 +977,7 @@ fn append_video_encoder_args(
                     "-bufsize",
                     &format!("{}k", v * 2),
                     "-preset",
-                    "medium",
+                    if preset.is_empty() { "medium" } else { preset },
                 ]);
             }
             "libopenh264" => {
@@ -635,8 +990,8 @@ fn append_video_encoder_args(
                     &format!("{}k", (v as f64 * 1.15).round() as u32),
                     "-bufsize",
                     &format!("{}k", v * 2),
-                    "-profile",
-                    "high",
+                    "-profile:v",
+                    if preset.is_empty() { "high" } else { preset },
                 ]);
             }
             "libvpx-vp9" => {
@@ -648,19 +1003,23 @@ fn append_video_encoder_args(
                     "-bufsize",
                     &format!("{}k", v * 2),
                     "-cpu-used",
-                    "2",
+                    if preset.is_empty() { "2" } else { preset },
                 ]);
             }
             "libsvtav1" => {
-                // SVT-AV1 v3+ rejects -maxrate outside CRF mode; -b:v cleanly selects VBR target bitrate.
-                cmd.args(["-b:v", &format!("{v}k"), "-preset", "6"]);
+                cmd.args([
+                    "-b:v",
+                    &format!("{v}k"),
+                    "-preset",
+                    if preset.is_empty() { "6" } else { preset },
+                ]);
             }
             "libx265" => {
                 cmd.args([
                     "-b:v",
                     &format!("{v}k"),
                     "-preset",
-                    "medium",
+                    if preset.is_empty() { "medium" } else { preset },
                     "-tag:v",
                     "hvc1",
                 ]);
@@ -673,45 +1032,81 @@ fn append_video_encoder_args(
     }
 
     match encoder {
-        "libx264" => match req.quality {
-            QualityPreset::Lossless => cmd.args(["-crf", "0", "-preset", "slow"]),
-            QualityPreset::High => cmd.args(["-crf", "18", "-preset", "slow"]),
-            QualityPreset::Medium => cmd.args(["-crf", "23", "-preset", "medium"]),
-            QualityPreset::Low => cmd.args(["-crf", "30", "-preset", "fast"]),
-        },
-        "libopenh264" => match req.quality {
-            QualityPreset::Lossless => cmd.args(["-rc_mode", "quality", "-b:v", "25000k", "-profile", "high"]),
-            QualityPreset::High => cmd.args(["-rc_mode", "quality", "-b:v", "8000k", "-profile", "high"]),
-            QualityPreset::Medium => cmd.args(["-rc_mode", "quality", "-b:v", "4000k", "-profile", "high"]),
-            QualityPreset::Low => cmd.args(["-rc_mode", "quality", "-b:v", "1500k", "-profile", "main"]),
-        },
-        "libvpx-vp9" => match req.quality {
-            QualityPreset::Lossless => cmd.args(["-lossless", "1", "-b:v", "0", "-cpu-used", "2"]),
-            QualityPreset::High => cmd.args(["-crf", "20", "-b:v", "0", "-cpu-used", "2"]),
-            QualityPreset::Medium => cmd.args(["-crf", "30", "-b:v", "0", "-cpu-used", "3"]),
-            QualityPreset::Low => cmd.args(["-crf", "40", "-b:v", "0", "-cpu-used", "4"]),
-        },
-        "libsvtav1" => match req.quality {
-            QualityPreset::Lossless => cmd.args(["-svtav1-params", "lossless=1", "-preset", "6"]),
-            QualityPreset::High => cmd.args(["-crf", "24", "-preset", "6"]),
-            QualityPreset::Medium => cmd.args(["-crf", "32", "-preset", "7"]),
-            QualityPreset::Low => cmd.args(["-crf", "42", "-preset", "8"]),
-        },
-        "libaom-av1" => match req.quality {
-            QualityPreset::Lossless => cmd.args(["-crf", "0", "-b:v", "0", "-cpu-used", "6"]),
-            QualityPreset::High => cmd.args(["-crf", "24", "-b:v", "0", "-cpu-used", "6"]),
-            QualityPreset::Medium => cmd.args(["-crf", "32", "-b:v", "0", "-cpu-used", "7"]),
-            QualityPreset::Low => cmd.args(["-crf", "42", "-b:v", "0", "-cpu-used", "8"]),
-        },
-        "libx265" => match req.quality {
-            QualityPreset::Lossless => cmd.args(["-x265-params", "lossless=1", "-tag:v", "hvc1"]),
-            QualityPreset::High => cmd.args(["-crf", "20", "-preset", "slow", "-tag:v", "hvc1"]),
-            QualityPreset::Medium => cmd.args(["-crf", "26", "-preset", "medium", "-tag:v", "hvc1"]),
-            QualityPreset::Low => cmd.args(["-crf", "33", "-preset", "fast", "-tag:v", "hvc1"]),
-        },
-        "ffv1" => cmd.args(["-level", "3", "-g", "1"]),
-        _ => cmd,
-    };
+        "libx264" => {
+            let crf = if adv.lossless { 0 } else { adv.crf.unwrap_or(23).min(51) };
+            cmd.args([
+                "-crf",
+                &crf.to_string(),
+                "-preset",
+                if preset.is_empty() { "medium" } else { preset },
+            ]);
+        }
+        "libopenh264" => {
+            let kbps = adv.video_bitrate_kbps.unwrap_or(4_000).max(100);
+            cmd.args([
+                "-rc_mode",
+                "quality",
+                "-b:v",
+                &format!("{kbps}k"),
+                "-profile:v",
+                if preset.is_empty() { "high" } else { preset },
+            ]);
+        }
+        "libvpx-vp9" => {
+            if adv.lossless {
+                cmd.args(["-lossless", "1", "-b:v", "0"]);
+            } else {
+                let crf = adv.crf.unwrap_or(30).min(63);
+                cmd.args(["-crf", &crf.to_string(), "-b:v", "0"]);
+            }
+            cmd.args([
+                "-cpu-used",
+                if preset.is_empty() { "2" } else { preset },
+            ]);
+        }
+        "libsvtav1" => {
+            if adv.lossless {
+                cmd.args(["-svtav1-params", "lossless=1"]);
+            } else {
+                let crf = adv.crf.unwrap_or(28).min(63);
+                cmd.args(["-crf", &crf.to_string()]);
+            }
+            cmd.args([
+                "-preset",
+                if preset.is_empty() { "6" } else { preset },
+            ]);
+        }
+        "libaom-av1" => {
+            let crf = if adv.lossless { 0 } else { adv.crf.unwrap_or(30).min(63) };
+            cmd.args([
+                "-crf",
+                &crf.to_string(),
+                "-b:v",
+                "0",
+                "-cpu-used",
+                if preset.is_empty() { "6" } else { preset },
+            ]);
+        }
+        "libx265" => {
+            if adv.lossless {
+                cmd.args(["-x265-params", "lossless=1", "-tag:v", "hvc1"]);
+            } else {
+                let crf = adv.crf.unwrap_or(26).min(51);
+                cmd.args([
+                    "-crf",
+                    &crf.to_string(),
+                    "-preset",
+                    if preset.is_empty() { "medium" } else { preset },
+                    "-tag:v",
+                    "hvc1",
+                ]);
+            }
+        }
+        "ffv1" => {
+            cmd.args(["-level", "3", "-g", "1"]);
+        }
+        _ => {}
+    }
 }
 
 fn append_audio_encoder_args(
@@ -720,24 +1115,60 @@ fn append_audio_encoder_args(
     avail: &AvailableEncoders,
     budget: Option<BitrateBudget>,
 ) {
-    if req.codec == CodecPreset::Ffv1 || (req.quality == QualityPreset::Lossless && !req.web_optimize && req.codec == CodecPreset::Vp9) {
-        if req.codec == CodecPreset::Ffv1 && avail.has("flac") {
-            cmd.args(["-c:a", "flac"]);
-            return;
-        }
+    if req.codec == CodecPreset::Ffv1 && avail.has("flac") {
+        cmd.args(["-c:a", "flac"]);
+        return;
     }
 
-    let bitrate_kbps = budget.map(|b| b.audio_kbps).unwrap_or(match req.quality {
-        QualityPreset::Lossless => 320,
-        QualityPreset::High => 192,
-        QualityPreset::Medium => 128,
-        QualityPreset::Low => 96,
-    });
+    let bitrate_kbps = budget
+        .map(|b| b.audio_kbps)
+        .unwrap_or(req.advanced.audio_bitrate_kbps)
+        .clamp(32, 512);
 
     if req.codec == CodecPreset::Vp9 && avail.has("libopus") {
         cmd.args(["-c:a", "libopus", "-b:a", &format!("{bitrate_kbps}k")]);
     } else {
         cmd.args(["-c:a", "aac", "-b:a", &format!("{bitrate_kbps}k")]);
+    }
+}
+
+fn extract_meaningful_ffmpeg_error(stderr: &str) -> String {
+    let useful: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && !line.starts_with("Svt[info]:")
+                && !line.starts_with("Svt[warn]:")
+                && !line.chars().all(|c| c == '-')
+        })
+        .collect();
+
+    if useful.is_empty() {
+        return "FFmpeg export failed.".to_string();
+    }
+
+    // Prefer explicit root-cause error lines over generic trailing muxer symptoms
+    let root_lines: Vec<&str> = useful
+        .iter()
+        .copied()
+        .filter(|line| {
+            !line.contains("Nothing was written into output file")
+                && !line.contains("Error sending frames to consumers")
+                && !line.contains("Terminating thread with return code")
+                && !line.contains("Task finished with error code")
+        })
+        .take(3)
+        .collect();
+
+    if !root_lines.is_empty() {
+        root_lines.join(" | ")
+    } else {
+        useful
+            .last()
+            .copied()
+            .unwrap_or("FFmpeg export failed.")
+            .to_string()
     }
 }
 
@@ -846,14 +1277,11 @@ fn run_ffmpeg_with_progress(
     if !status.success() {
         let stderr_text = captured_stderr
             .lock()
-            .map(|s| s.trim().to_string())
+            .map(|s| s.clone())
             .unwrap_or_default();
-        let last_line = stderr_text
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("FFmpeg export failed.");
-        return Err(ExportError::Message(last_line.to_string()));
+        return Err(ExportError::Message(extract_meaningful_ffmpeg_error(
+            &stderr_text,
+        )));
     }
 
     Ok(())
@@ -899,6 +1327,22 @@ mod tests {
     }
 
     #[test]
+    fn splits_extra_args_with_quotes() {
+        assert_eq!(
+            split_extra_args("-svtav1-params \"tune=0:film-grain=8\" -g 60"),
+            vec!["-svtav1-params", "tune=0:film-grain=8", "-g", "60"]
+        );
+    }
+
+    #[test]
+    fn extracts_root_cause_ffmpeg_errors() {
+        let sample = "Svt[info]: SVT [version]: 3.1.2\nSvt[error]: Instance 1: Max Bitrate only supported with CRF mode\n[out#0/mp4] Nothing was written into output file, because at least one of its streams received no packets.\n";
+        let msg = extract_meaningful_ffmpeg_error(sample);
+        assert!(msg.contains("Max Bitrate only supported with CRF mode"));
+        assert!(!msg.contains("Nothing was written"));
+    }
+
+    #[test]
     fn builds_even_scale_filters() {
         assert_eq!(build_scale_filter(ResolutionPreset::Original, None, None), None);
         assert_eq!(
@@ -930,7 +1374,7 @@ mod tests {
         )
         .expect("write srt");
 
-        let source = dir.path().join("source.mkv");
+        let source = dir.path().join("source [clip] 'test'.mkv");
         let gen_status = Command::new("ffmpeg")
             .args([
                 "-y", "-v", "error",
@@ -953,16 +1397,20 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let noop = |_ev: ExportEvent| {};
 
-        // 1) H.264 trimmed [1.0s .. 3.0s] @ 2.0x speed, 480p, audio track #1, subtitle track #0
+        // 1) H.264 trimmed [1.0s .. 3.0s] @ 2.0x speed, 480p, audio #1, subtitle #0
         let out_h264 = dir.path().join("out_h264.mp4");
         let req1 = ExportRequest {
             media: info.clone(),
-            output_path: out_h264.clone(),
+            output_path: out_h264,
             start_secs: 1.0,
             end_secs: 3.0,
             speed: 2.0,
-            quality: QualityPreset::Medium,
             codec: CodecPreset::H264,
+            advanced: AdvancedExportSettings::from_preset(
+                CodecPreset::H264,
+                QualityPreset::Medium,
+                &avail,
+            ),
             resolution: ResolutionPreset::P480,
             custom_width: None,
             custom_height: None,
@@ -977,22 +1425,22 @@ mod tests {
         let probed1 = probe_media(&path1, None, None, false).expect("probe h264 out");
         assert_eq!(probed1.height, 480);
         assert_eq!(probed1.audio_tracks.len(), 1);
-        assert!(
-            (probed1.duration_secs - 1.0).abs() < 0.25,
-            "expected ~1.0s after 2s clip @ 2x speed, got {}",
-            probed1.duration_secs
-        );
+        assert!((probed1.duration_secs - 1.0).abs() < 0.25);
 
         // 2) VP9 2-pass Web-optimized with 0.5 MB target file size
         let out_vp9 = dir.path().join("out_web.webm");
         let req2 = ExportRequest {
-            media: info,
-            output_path: out_vp9.clone(),
+            media: info.clone(),
+            output_path: out_vp9,
             start_secs: 0.5,
             end_secs: 3.5,
             speed: 1.0,
-            quality: QualityPreset::High,
             codec: CodecPreset::Vp9,
+            advanced: AdvancedExportSettings::from_preset(
+                CodecPreset::Vp9,
+                QualityPreset::High,
+                &avail,
+            ),
             resolution: ResolutionPreset::P360,
             custom_width: None,
             custom_height: None,
@@ -1003,30 +1451,31 @@ mod tests {
         };
         let (path2, bytes2) =
             run_export_sync(&req2, &avail, dir.path(), &cancel, &noop).expect("vp9 web export");
-        assert!(bytes2 > 0);
-        assert!(
-            bytes2 < 650_000,
-            "expected web-optimized export near/under 0.5 MB, got {bytes2} bytes"
-        );
+        assert!(bytes2 > 0 && bytes2 < 650_000);
         let probed2 = probe_media(&path2, None, None, false).expect("probe vp9 out");
         assert_eq!(probed2.height, 360);
 
-        // 3) AV1 (libsvtav1) Web-optimized target file size + Lossless check
+        // 3) AV1 (libsvtav1) with custom advanced CRF + preset, Web VBR, and Lossless
         if CodecPreset::Av1.is_available(&avail) {
+            let mut custom_av1 =
+                AdvancedExportSettings::from_preset(CodecPreset::Av1, QualityPreset::High, &avail);
+            custom_av1.crf = Some(28);
+            custom_av1.encoder_preset = "8".to_string();
+
             let out_av1 = dir.path().join("out_av1_web.mp4");
             let req3 = ExportRequest {
-                media: probe_media(&source, None, None, false).expect("probe source"),
+                media: info.clone(),
                 output_path: out_av1,
                 start_secs: 0.5,
                 end_secs: 2.5,
                 speed: 1.0,
-                quality: QualityPreset::High,
                 codec: CodecPreset::Av1,
+                advanced: custom_av1,
                 resolution: ResolutionPreset::P360,
                 custom_width: None,
                 custom_height: None,
                 audio_track: Some(0),
-                subtitle_track: None,
+                subtitle_track: Some(0),
                 web_optimize: true,
                 target_size_mb: Some(0.5),
             };
@@ -1038,13 +1487,17 @@ mod tests {
 
             let out_av1_ll = dir.path().join("out_av1_lossless.mp4");
             let req4 = ExportRequest {
-                media: probe_media(&source, None, None, false).expect("probe source"),
+                media: info,
                 output_path: out_av1_ll,
                 start_secs: 0.0,
                 end_secs: 1.0,
                 speed: 1.0,
-                quality: QualityPreset::Lossless,
                 codec: CodecPreset::Av1,
+                advanced: AdvancedExportSettings::from_preset(
+                    CodecPreset::Av1,
+                    QualityPreset::Lossless,
+                    &avail,
+                ),
                 resolution: ResolutionPreset::P360,
                 custom_width: None,
                 custom_height: None,

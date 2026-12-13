@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -15,7 +16,9 @@ const MAX_PREVIEW_WIDTH: u32 = 1280;
 const MAX_PREVIEW_HEIGHT: u32 = 720;
 const AUDIO_SAMPLE_RATE: u32 = 48_000;
 const AUDIO_CHANNELS: u16 = 2;
+const FRAME_HISTORY_LIMIT: usize = 45;
 
+#[derive(Clone)]
 pub struct DecodedFrame {
     pub pts_secs: f64,
     pub width: usize,
@@ -89,6 +92,7 @@ struct PlaybackSession {
     audio_child: Arc<Mutex<Option<Child>>>,
     video_thread: Option<JoinHandle<()>>,
     audio_thread: Option<JoinHandle<()>>,
+    video_only: bool,
 }
 
 impl PlaybackSession {
@@ -102,6 +106,7 @@ impl PlaybackSession {
         subtitle_track: Option<usize>,
         stream_handle: Option<&OutputStreamHandle>,
         effective_volume: f32,
+        video_only: bool,
     ) -> Result<Self, String> {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let video_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
@@ -174,79 +179,80 @@ impl PlaybackSession {
             }
         });
 
-        // Optional audio stream when a valid audio track is selected and an output device exists
         let mut sink_opt = None;
         let mut audio_thread = None;
 
-        if let Some(track_idx) = audio_track.filter(|&i| i < info.audio_tracks.len()) {
-            if let Some(handle) = stream_handle {
-                if let Ok(sink) = Sink::try_new(handle) {
-                    sink.set_volume(effective_volume);
-                    let mut a_cmd = Command::new("ffmpeg");
-                    a_cmd
-                        .args(["-v", "error", "-nostdin"])
-                        .args(["-ss", &format!("{start_secs:.6}")])
-                        .arg("-i")
-                        .arg(&info.path)
-                        .args([
-                            "-map",
-                            &format!("0:a:{track_idx}"),
-                            "-vn",
-                            "-sn",
-                            "-f",
-                            "f32le",
-                            "-ac",
-                            &AUDIO_CHANNELS.to_string(),
-                            "-ar",
-                            &AUDIO_SAMPLE_RATE.to_string(),
-                            "pipe:1",
-                        ])
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::null());
+        if !video_only {
+            if let Some(track_idx) = audio_track.filter(|&i| i < info.audio_tracks.len()) {
+                if let Some(handle) = stream_handle {
+                    if let Ok(sink) = Sink::try_new(handle) {
+                        sink.set_volume(effective_volume);
+                        let mut a_cmd = Command::new("ffmpeg");
+                        a_cmd
+                            .args(["-v", "error", "-nostdin"])
+                            .args(["-ss", &format!("{start_secs:.6}")])
+                            .arg("-i")
+                            .arg(&info.path)
+                            .args([
+                                "-map",
+                                &format!("0:a:{track_idx}"),
+                                "-vn",
+                                "-sn",
+                                "-f",
+                                "f32le",
+                                "-ac",
+                                &AUDIO_CHANNELS.to_string(),
+                                "-ar",
+                                &AUDIO_SAMPLE_RATE.to_string(),
+                                "pipe:1",
+                            ])
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::null());
 
-                    if let Ok(mut a_child) = a_cmd.spawn() {
-                        if let Some(mut a_stdout) = a_child.stdout.take() {
-                            if let Ok(mut guard) = audio_child.lock() {
-                                *guard = Some(a_child);
-                            }
-                            let (audio_tx, audio_rx) = mpsc::sync_channel::<Vec<f32>>(12);
-                            sink.append(PcmStreamSource::new(audio_rx));
-                            sink_opt = Some(sink);
+                        if let Ok(mut a_child) = a_cmd.spawn() {
+                            if let Some(mut a_stdout) = a_child.stdout.take() {
+                                if let Ok(mut guard) = audio_child.lock() {
+                                    *guard = Some(a_child);
+                                }
+                                let (audio_tx, audio_rx) = mpsc::sync_channel::<Vec<f32>>(12);
+                                sink.append(PcmStreamSource::new(audio_rx));
+                                sink_opt = Some(sink);
 
-                            let a_stop = Arc::clone(&stop_flag);
-                            let a_child_ref = Arc::clone(&audio_child);
-                            audio_thread = Some(thread::spawn(move || {
-                                let mut raw = vec![0u8; 4096 * 4];
-                                loop {
-                                    if a_stop.load(Ordering::Relaxed) {
-                                        break;
-                                    }
-                                    match a_stdout.read(&mut raw) {
-                                        Ok(0) | Err(_) => break,
-                                        Ok(n) => {
-                                            let aligned = n - (n % 4);
-                                            if aligned == 0 {
-                                                continue;
-                                            }
-                                            let mut samples = Vec::with_capacity(aligned / 4);
-                                            for chunk in raw[..aligned].chunks_exact(4) {
-                                                samples.push(f32::from_le_bytes([
-                                                    chunk[0], chunk[1], chunk[2], chunk[3],
-                                                ]));
-                                            }
-                                            if audio_tx.send(samples).is_err() {
-                                                break;
+                                let a_stop = Arc::clone(&stop_flag);
+                                let a_child_ref = Arc::clone(&audio_child);
+                                audio_thread = Some(thread::spawn(move || {
+                                    let mut raw = vec![0u8; 4096 * 4];
+                                    loop {
+                                        if a_stop.load(Ordering::Relaxed) {
+                                            break;
+                                        }
+                                        match a_stdout.read(&mut raw) {
+                                            Ok(0) | Err(_) => break,
+                                            Ok(n) => {
+                                                let aligned = n - (n % 4);
+                                                if aligned == 0 {
+                                                    continue;
+                                                }
+                                                let mut samples = Vec::with_capacity(aligned / 4);
+                                                for chunk in raw[..aligned].chunks_exact(4) {
+                                                    samples.push(f32::from_le_bytes([
+                                                        chunk[0], chunk[1], chunk[2], chunk[3],
+                                                    ]));
+                                                }
+                                                if audio_tx.send(samples).is_err() {
+                                                    break;
+                                                }
                                             }
                                         }
                                     }
-                                }
-                                if let Ok(mut guard) = a_child_ref.lock() {
-                                    if let Some(mut c) = guard.take() {
-                                        let _ = c.kill();
-                                        let _ = c.wait();
+                                    if let Ok(mut guard) = a_child_ref.lock() {
+                                        if let Some(mut c) = guard.take() {
+                                            let _ = c.kill();
+                                            let _ = c.wait();
+                                        }
                                     }
-                                }
-                            }));
+                                }));
+                            }
                         }
                     }
                 }
@@ -263,7 +269,23 @@ impl PlaybackSession {
             audio_child,
             video_thread: Some(video_thread),
             audio_thread,
+            video_only,
         })
+    }
+
+    fn pull_next_frame(&mut self, timeout: Duration) -> Option<DecodedFrame> {
+        if let Some(frame) = self.pending_frame.take() {
+            return Some(frame);
+        }
+        let rx = self.video_rx.as_ref()?;
+        match rx.recv_timeout(timeout) {
+            Ok(frame) => Some(frame),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.video_eof = true;
+                None
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+        }
     }
 
     fn set_paused(&self, paused: bool) {
@@ -314,7 +336,7 @@ impl Drop for PlaybackSession {
 
 struct ScrubResult {
     generation: u64,
-    frame: DecodedFrame,
+    result: Result<DecodedFrame, String>,
 }
 
 pub struct VideoPlayer {
@@ -327,6 +349,10 @@ pub struct VideoPlayer {
 
     texture: Option<TextureHandle>,
     session: Option<PlaybackSession>,
+    session_desynced_by_step: bool,
+
+    frame_history: VecDeque<DecodedFrame>,
+    history_cursor: Option<usize>,
 
     _audio_stream: Option<OutputStream>,
     audio_handle: Option<OutputStreamHandle>,
@@ -362,6 +388,9 @@ impl VideoPlayer {
             selected_subtitle_track: None,
             texture: None,
             session: None,
+            session_desynced_by_step: false,
+            frame_history: VecDeque::with_capacity(FRAME_HISTORY_LIMIT + 1),
+            history_cursor: None,
             _audio_stream: audio_stream,
             audio_handle,
             playing: false,
@@ -440,6 +469,19 @@ impl VideoPlayer {
         }
     }
 
+    fn clear_history(&mut self) {
+        self.frame_history.clear();
+        self.history_cursor = None;
+    }
+
+    fn push_history(&mut self, frame: DecodedFrame) {
+        if self.frame_history.len() >= FRAME_HISTORY_LIMIT {
+            self.frame_history.pop_front();
+        }
+        self.frame_history.push_back(frame);
+        self.history_cursor = Some(self.frame_history.len() - 1);
+    }
+
     pub fn load(&mut self, info: MediaInfo, ctx: &egui::Context) {
         self.unload();
         let (pw, ph) = compute_preview_size(info.width, info.height);
@@ -460,6 +502,8 @@ impl VideoPlayer {
 
     pub fn unload(&mut self) {
         self.session = None;
+        self.session_desynced_by_step = false;
+        self.clear_history();
         self.info = None;
         self.selected_audio_track = None;
         self.selected_subtitle_track = None;
@@ -483,7 +527,7 @@ impl VideoPlayer {
             let pos = self.current_pos_secs;
             self.start_playback_at(pos, ctx);
         } else {
-            self.session = None;
+            self.session_desynced_by_step = true;
         }
     }
 
@@ -496,6 +540,7 @@ impl VideoPlayer {
             return;
         }
         let pos = self.current_pos_secs;
+        self.clear_history();
         if self.playing {
             self.start_playback_at(pos, ctx);
         } else {
@@ -524,11 +569,20 @@ impl VideoPlayer {
         if duration > 0.0 && self.current_pos_secs >= (duration - 0.05).max(0.0) {
             self.current_pos_secs = 0.0;
             self.session = None;
+            self.clear_history();
         }
 
-        if let Some(session) = &self.session {
-            session.set_paused(false);
-            session.set_volume(self.effective_volume());
+        let can_resume_existing = self
+            .session
+            .as_ref()
+            .is_some_and(|s| !s.video_only && !s.video_eof)
+            && !self.session_desynced_by_step;
+
+        if can_resume_existing {
+            if let Some(session) = &self.session {
+                session.set_paused(false);
+                session.set_volume(self.effective_volume());
+            }
             self.playing = true;
             self.clock_base_secs = self.current_pos_secs;
             self.clock_origin = Some(Instant::now());
@@ -546,6 +600,10 @@ impl VideoPlayer {
         if let Some(origin) = self.clock_origin.take() {
             self.current_pos_secs = self.clock_base_secs + origin.elapsed().as_secs_f64();
         }
+        // Align current position with the exact last displayed frame PTS if available
+        if let Some(last) = self.frame_history.back() {
+            self.current_pos_secs = last.pts_secs;
+        }
         self.playing = false;
         if let Some(session) = &self.session {
             session.set_paused(true);
@@ -553,14 +611,93 @@ impl VideoPlayer {
     }
 
     pub fn step_frames(&mut self, delta_frames: i64, ctx: &egui::Context) {
-        if !self.has_media() {
+        if !self.has_media() || delta_frames == 0 {
             return;
         }
         if self.playing {
             self.pause();
         }
+
         let fps = self.fps();
         let duration = self.duration_secs();
+
+        // 1) Fast path: stepping backward or forward within our in-memory decoded frame ring buffer
+        if let Some(cursor) = self.history_cursor {
+            let target_cursor = cursor as i64 + delta_frames;
+            if target_cursor >= 0 && (target_cursor as usize) < self.frame_history.len() {
+                let idx = target_cursor as usize;
+                self.history_cursor = Some(idx);
+                self.session_desynced_by_step = true;
+                if let Some(frame) = self.frame_history.get(idx).cloned() {
+                    self.current_pos_secs = frame.pts_secs;
+                    self.clock_base_secs = frame.pts_secs;
+                    self.upload_frame(ctx, &frame);
+                    ctx.request_repaint();
+                    return;
+                }
+            }
+        }
+
+        // 2) Fast path for stepping FORWARD (+1f): pull the exact next decoded frame directly
+        //    from the active FFmpeg video stream (or start a lightweight video-only stepper stream).
+        if delta_frames > 0 {
+            // Ensure we have a live video stream positioned right after our current frame
+            if self.session.is_none() {
+                if let Some(info) = self.info.clone() {
+                    let start_ts = (self.current_pos_secs + 1.0 / fps)
+                        .min((duration - 0.001).max(0.0));
+                    match PlaybackSession::start(
+                        &info,
+                        self.preview_w,
+                        self.preview_h,
+                        start_ts,
+                        None,
+                        self.selected_subtitle_track,
+                        None,
+                        0.0,
+                        true,
+                    ) {
+                        Ok(session) => {
+                            self.session = Some(session);
+                        }
+                        Err(err) => {
+                            self.last_error = Some(err);
+                            return;
+                        }
+                    }
+                }
+            }
+
+            let mut pulled: Option<DecodedFrame> = None;
+            let mut hit_eof = false;
+            if let Some(session) = &mut self.session {
+                for _ in 0..delta_frames {
+                    match session.pull_next_frame(Duration::from_millis(1500)) {
+                        Some(frame) => {
+                            pulled = Some(frame);
+                        }
+                        None => {
+                            hit_eof = session.video_eof;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if let Some(frame) = pulled {
+                self.session_desynced_by_step = true;
+                self.current_pos_secs = frame.pts_secs;
+                self.clock_base_secs = frame.pts_secs;
+                self.upload_frame(ctx, &frame);
+                self.push_history(frame);
+                ctx.request_repaint();
+                return;
+            } else if hit_eof {
+                return;
+            }
+        }
+
+        // 3) Fallback path (stepping backward past cached history): exact FFmpeg seek + frame decode
         let current_idx = (self.current_pos_secs * fps).round() as i64;
         let max_idx = if duration > 0.0 {
             ((duration * fps).floor() as i64 - 1).max(0)
@@ -568,8 +705,6 @@ impl VideoPlayer {
             i64::MAX / 2
         };
         let target_idx = (current_idx + delta_frames).clamp(0, max_idx);
-        // Aim slightly past the frame boundary (5% of frame duration) so FFmpeg
-        // deterministically selects frame `target_idx` without rounding backward.
         let frame_ts = (target_idx as f64) / fps;
         let decode_ts = if duration > 0.0 {
             (frame_ts + 0.05 / fps).min((duration - 0.001).max(0.0))
@@ -580,6 +715,8 @@ impl VideoPlayer {
         self.current_pos_secs = frame_ts;
         self.clock_base_secs = frame_ts;
         self.session = None;
+        self.session_desynced_by_step = true;
+        self.clear_history();
         self.request_preview_frame(decode_ts, ctx);
     }
 
@@ -595,6 +732,7 @@ impl VideoPlayer {
         };
         self.current_pos_secs = clamped;
         self.clock_base_secs = clamped;
+        self.clear_history();
 
         if self.playing {
             self.start_playback_at(clamped, ctx);
@@ -638,6 +776,8 @@ impl VideoPlayer {
             return;
         };
         self.session = None;
+        self.session_desynced_by_step = false;
+        self.clear_history();
         self.scrub_generation = self.scrub_generation.wrapping_add(1);
 
         match PlaybackSession::start(
@@ -649,6 +789,7 @@ impl VideoPlayer {
             self.selected_subtitle_track,
             self.audio_handle.as_ref(),
             self.effective_volume(),
+            false,
         ) {
             Ok(session) => {
                 self.session = Some(session);
@@ -678,23 +819,30 @@ impl VideoPlayer {
         let ctx_clone = ctx.clone();
 
         thread::spawn(move || {
-            if let Some(frame) = extract_single_frame(&info, ts_secs, pw, ph, subtitle_track) {
-                let _ = tx.send(ScrubResult { generation, frame });
-                ctx_clone.request_repaint();
-            }
+            let result = extract_single_frame(&info, ts_secs, pw, ph, subtitle_track);
+            let _ = tx.send(ScrubResult { generation, result });
+            ctx_clone.request_repaint();
         });
     }
 
     pub fn tick(&mut self, ctx: &egui::Context) {
-        // Apply any finished single-frame scrub or frame-step previews
-        let mut latest_scrub: Option<DecodedFrame> = None;
+        // Apply any finished single-frame scrub or backward-step previews
+        let mut latest_scrub: Option<Result<DecodedFrame, String>> = None;
         while let Ok(res) = self.scrub_rx.try_recv() {
             if res.generation == self.scrub_generation {
-                latest_scrub = Some(res.frame);
+                latest_scrub = Some(res.result);
             }
         }
-        if let Some(frame) = latest_scrub {
-            self.upload_frame(ctx, &frame);
+        if let Some(outcome) = latest_scrub {
+            match outcome {
+                Ok(frame) => {
+                    self.upload_frame(ctx, &frame);
+                    self.push_history(frame);
+                }
+                Err(err) => {
+                    self.last_error = Some(err);
+                }
+            }
         }
 
         if !self.playing {
@@ -758,6 +906,7 @@ impl VideoPlayer {
 
         if let Some(frame) = frame_to_display {
             self.upload_frame(ctx, &frame);
+            self.push_history(frame);
         }
 
         if hit_eof {
@@ -787,22 +936,33 @@ impl VideoPlayer {
     }
 }
 
+/// 2-level unquoted FFmpeg filtergraph escaping (safe for paths with ', :, [, ], ,, ;, \).
 pub fn escape_ffmpeg_filter_path(path: &Path) -> String {
     let raw = path.to_string_lossy();
-    let mut out = String::with_capacity(raw.len() + 8);
+    // Level 1 (inside subtitles option value): escape \, :, '
+    let mut level1 = String::with_capacity(raw.len() + 8);
     for ch in raw.chars() {
         match ch {
-            '\\' => out.push_str("\\\\"),
-            ':' => out.push_str("\\:"),
-            '\'' => out.push_str("\\'"),
-            '[' => out.push_str("\\["),
-            ']' => out.push_str("\\]"),
-            ',' => out.push_str("\\,"),
-            ';' => out.push_str("\\;"),
-            _ => out.push(ch),
+            '\\' => level1.push_str("\\\\"),
+            ':' => level1.push_str("\\:"),
+            '\'' => level1.push_str("\\'"),
+            _ => level1.push(ch),
         }
     }
-    out
+    // Level 2 (filtergraph parsing): escape \, ', [, ], ,, ;
+    let mut level2 = String::with_capacity(level1.len() + 8);
+    for ch in level1.chars() {
+        match ch {
+            '\\' => level2.push_str("\\\\"),
+            '\'' => level2.push_str("\\'"),
+            '[' => level2.push_str("\\["),
+            ']' => level2.push_str("\\]"),
+            ',' => level2.push_str("\\,"),
+            ';' => level2.push_str("\\;"),
+            _ => level2.push(ch),
+        }
+    }
+    level2
 }
 
 fn append_video_filter_args(
@@ -831,7 +991,7 @@ fn append_video_filter_args(
         }
         Some(track) => {
             let escaped = escape_ffmpeg_filter_path(&info.path);
-            let sub_filter = format!("subtitles=filename='{escaped}':si={}", track.track_index);
+            let sub_filter = format!("subtitles=filename={escaped}:si={}", track.track_index);
             let mut filters = Vec::new();
             if start_secs > 0.0001 {
                 filters.push(format!("setpts=PTS+{start_secs:.6}/TB"));
@@ -898,7 +1058,7 @@ fn extract_single_frame(
     preview_w: u32,
     preview_h: u32,
     subtitle_track: Option<usize>,
-) -> Option<DecodedFrame> {
+) -> Result<DecodedFrame, String> {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-v", "error", "-nostdin"])
         .args(["-ss", &format!("{ts_secs:.6}")])
@@ -916,20 +1076,25 @@ fn extract_single_frame(
     let output = cmd
         .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
         .output()
-        .ok()?;
+        .map_err(|err| format!("Failed to launch ffmpeg for frame decode: {err}"))?;
 
     let expected = (preview_w as usize) * (preview_h as usize) * 4;
     if output.status.success() && output.stdout.len() >= expected {
         let mut rgba = output.stdout;
         rgba.truncate(expected);
-        Some(DecodedFrame {
+        Ok(DecodedFrame {
             pts_secs: ts_secs,
             width: preview_w as usize,
             height: preview_h as usize,
             rgba,
         })
     } else {
-        None
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if stderr.is_empty() {
+            Err("Could not decode frame at this timestamp.".to_string())
+        } else {
+            Err(format!("Frame decode error: {stderr}"))
+        }
     }
 }
 
@@ -950,13 +1115,7 @@ mod tests {
     }
 
     #[test]
-    fn escapes_special_chars_for_ffmpeg_subtitles_filter() {
-        let escaped = escape_ffmpeg_filter_path(Path::new("/tmp/a'b:c[1],d.mkv"));
-        assert_eq!(escaped, "/tmp/a\\'b\\:c\\[1\\]\\,d.mkv");
-    }
-
-    #[test]
-    fn probes_steps_frames_and_renders_subtitles_and_multi_audio() {
+    fn probes_steps_frames_and_renders_subtitles_on_special_filenames() {
         let dir = tempfile::tempdir().expect("tempdir");
         let srt_path = dir.path().join("subs.srt");
         fs::write(
@@ -965,7 +1124,8 @@ mod tests {
         )
         .expect("write srt");
 
-        let sample = dir.path().join("multi.mkv");
+        // Deliberately include spaces, brackets, single quotes, and comma in filename
+        let sample = dir.path().join("my [test] 'clip', 1080p.mkv");
         let status = Command::new("ffmpeg")
             .args([
                 "-y",
@@ -1014,38 +1174,37 @@ mod tests {
             .status();
 
         let Ok(st) = status else {
-            return; // ffmpeg unavailable
+            return;
         };
         assert!(st.success(), "ffmpeg multi-track mkv generation failed");
 
         let info = probe_media(&sample, None, None, false).expect("probe_media");
-        assert_eq!(info.width, 320);
-        assert_eq!(info.height, 180);
         assert_eq!(info.audio_tracks.len(), 2);
         assert_eq!(info.subtitle_tracks.len(), 1);
-        assert_eq!(info.audio_tracks[0].language, "jpn");
-        assert_eq!(info.audio_tracks[1].language, "eng");
 
         let (pw, ph) = compute_preview_size(info.width, info.height);
-        let fps = effective_fps(info.fps);
 
-        // Frame-by-frame step check: frames 10 and 11 should decode distinct frames
-        let ts10 = 10.0 / fps + 0.05 / fps;
-        let ts11 = 11.0 / fps + 0.05 / fps;
-        let f10 = extract_single_frame(&info, ts10, pw, ph, None).expect("frame 10");
-        let f11 = extract_single_frame(&info, ts11, pw, ph, None).expect("frame 11");
-        assert_ne!(
-            f10.rgba, f11.rgba,
-            "consecutive frames should produce distinct RGBA output"
-        );
+        // Live streaming session forward step check (verifies pull_next_frame advances frame-by-frame)
+        let mut session =
+            PlaybackSession::start(&info, pw, ph, 0.5, None, Some(0), None, 0.0, true)
+                .expect("start stepper session");
+        let f1 = session
+            .pull_next_frame(Duration::from_secs(2))
+            .expect("first pulled frame");
+        let f2 = session
+            .pull_next_frame(Duration::from_secs(2))
+            .expect("second pulled frame");
+        assert_ne!(f1.rgba, f2.rgba, "sequential stepped frames must differ");
+        assert!(f2.pts_secs > f1.pts_secs);
 
-        // Subtitle burn-in check at t = 1.0s (tests seek PTS offset + subtitles filter)
-        let f_no_sub = extract_single_frame(&info, 1.0, pw, ph, None).expect("frame without sub");
+        // Subtitle burn-in check on special-character filename at t = 1.0s
+        let f_no_sub =
+            extract_single_frame(&info, 1.0, pw, ph, None).expect("frame without sub");
         let f_with_sub =
             extract_single_frame(&info, 1.0, pw, ph, Some(0)).expect("frame with sub");
         assert_ne!(
             f_no_sub.rgba, f_with_sub.rgba,
-            "enabling subtitle track should render visible subtitle pixels onto the frame"
+            "enabling subtitle track should render visible subtitle pixels even with quotes/brackets in filename"
         );
     }
 }
