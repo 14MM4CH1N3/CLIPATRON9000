@@ -331,7 +331,11 @@ fn download_with_yt_dlp(
     send(LoadEvent::Progress(None));
 
     let out_template = job_dir.join("clip_%(id)s.%(ext)s");
-    let mut child = crate::platform::tool_command("yt-dlp")
+    let mut cmd = crate::platform::tool_command("yt-dlp");
+    if let Some(ff_dir) = crate::platform::ffmpeg_dir() {
+        cmd.arg("--ffmpeg-location").arg(ff_dir);
+    }
+    let mut child = cmd
         .args([
             "--no-playlist",
             "--no-simulate",

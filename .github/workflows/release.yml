@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.0)"
+        description: "Release tag (e.g. v0.2.1)"
         required: true
-        default: "v0.2.0"
+        default: "v0.2.1"
 
 permissions:
   contents: write
@@ -19,7 +19,7 @@ env:
 
 jobs:
   build-linux:
-    name: Build Linux (x86_64, self-contained)
+    name: Build Linux (x86_64, zero-dependency)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository (SHA-256 compatible)
@@ -28,7 +28,7 @@ jobs:
           git clone --depth 1 --branch "${{ github.ref_name }}" \
             "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" .
 
-      - name: Install Linux GUI, audio, and zstd dependencies
+      - name: Install Linux build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -40,7 +40,7 @@ jobs:
             zstd \
             xz-utils
 
-      - name: Download & pack static full-codec FFmpeg (Linux x86_64)
+      - name: Download & pack static FFmpeg, FFprobe, and yt-dlp (Linux x86_64)
         run: |
           mkdir -p bundled_ffmpeg
           curl -fSL -o bundled_ffmpeg/ffmpeg.tar.xz \
@@ -48,7 +48,16 @@ jobs:
           tar -xf bundled_ffmpeg/ffmpeg.tar.xz -C bundled_ffmpeg
           FFMPEG_BIN=$(find bundled_ffmpeg -type f -path '*/bin/ffmpeg' | head -n 1)
           FFPROBE_BIN=$(find bundled_ffmpeg -type f -path '*/bin/ffprobe' | head -n 1)
-          python3 scripts/pack_ffmpeg.py "$FFMPEG_BIN" "$FFPROBE_BIN" bundled_ffmpeg/tools-linux-x86_64.zst
+
+          curl -fSL -o bundled_ffmpeg/yt-dlp \
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux"
+          chmod +x bundled_ffmpeg/yt-dlp
+
+          python3 scripts/pack_ffmpeg.py \
+            bundled_ffmpeg/tools-linux-x86_64.zst \
+            "ffmpeg=$FFMPEG_BIN" \
+            "ffprobe=$FFPROBE_BIN" \
+            "yt-dlp=bundled_ffmpeg/yt-dlp"
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -56,12 +65,12 @@ jobs:
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
 
-      - name: Run full test suite against bundled FFmpeg
+      - name: Run full test suite against bundled tools
         env:
           CLIPATRON_BUNDLED_TOOLS_ZST: ${{ github.workspace }}/bundled_ffmpeg/tools-linux-x86_64.zst
         run: cargo test --features bundled-ffmpeg
 
-      - name: Build self-contained Linux release binary
+      - name: Build zero-dependency Linux release binary
         env:
           CLIPATRON_BUNDLED_TOOLS_ZST: ${{ github.workspace }}/bundled_ffmpeg/tools-linux-x86_64.zst
         run: cargo build --release --features bundled-ffmpeg
@@ -79,7 +88,7 @@ jobs:
           path: CLIPATRON9000-linux-x86_64
 
   build-macos:
-    name: Build macOS (Apple Silicon & Intel, self-contained)
+    name: Build macOS (Apple Silicon & Intel, zero-dependency)
     runs-on: macos-15
     steps:
       - name: Checkout repository (SHA-256 compatible)
@@ -91,9 +100,13 @@ jobs:
       - name: Install zstd
         run: brew install zstd
 
-      - name: Download & pack static full-codec FFmpeg (macOS arm64 & x86_64)
+      - name: Download & pack static FFmpeg, FFprobe, and yt-dlp (macOS arm64 & x86_64)
         run: |
           mkdir -p bundled_ffmpeg/arm64 bundled_ffmpeg/x86_64
+
+          curl -fSL -o bundled_ffmpeg/yt-dlp \
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"
+          chmod +x bundled_ffmpeg/yt-dlp
 
           curl -fSL -o bundled_ffmpeg/arm64/ffmpeg.zip \
             "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip"
@@ -102,9 +115,10 @@ jobs:
           unzip -o -q bundled_ffmpeg/arm64/ffmpeg.zip -d bundled_ffmpeg/arm64
           unzip -o -q bundled_ffmpeg/arm64/ffprobe.zip -d bundled_ffmpeg/arm64
           python3 scripts/pack_ffmpeg.py \
-            bundled_ffmpeg/arm64/ffmpeg \
-            bundled_ffmpeg/arm64/ffprobe \
-            bundled_ffmpeg/tools-macos-arm64.zst
+            bundled_ffmpeg/tools-macos-arm64.zst \
+            "ffmpeg=bundled_ffmpeg/arm64/ffmpeg" \
+            "ffprobe=bundled_ffmpeg/arm64/ffprobe" \
+            "yt-dlp=bundled_ffmpeg/yt-dlp"
 
           curl -fSL -o bundled_ffmpeg/x86_64/ffmpeg.zip \
             "https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffmpeg.zip"
@@ -113,9 +127,10 @@ jobs:
           unzip -o -q bundled_ffmpeg/x86_64/ffmpeg.zip -d bundled_ffmpeg/x86_64
           unzip -o -q bundled_ffmpeg/x86_64/ffprobe.zip -d bundled_ffmpeg/x86_64
           python3 scripts/pack_ffmpeg.py \
-            bundled_ffmpeg/x86_64/ffmpeg \
-            bundled_ffmpeg/x86_64/ffprobe \
-            bundled_ffmpeg/tools-macos-x86_64.zst
+            bundled_ffmpeg/tools-macos-x86_64.zst \
+            "ffmpeg=bundled_ffmpeg/x86_64/ffmpeg" \
+            "ffprobe=bundled_ffmpeg/x86_64/ffprobe" \
+            "yt-dlp=bundled_ffmpeg/yt-dlp"
 
       - name: Install Rust stable with Apple Silicon & Intel targets
         uses: dtolnay/rust-toolchain@stable
@@ -125,12 +140,12 @@ jobs:
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
 
-      - name: Build self-contained macOS Apple Silicon (arm64)
+      - name: Build zero-dependency macOS Apple Silicon (arm64)
         env:
           CLIPATRON_BUNDLED_TOOLS_ZST: ${{ github.workspace }}/bundled_ffmpeg/tools-macos-arm64.zst
         run: cargo build --release --features bundled-ffmpeg --target aarch64-apple-darwin
 
-      - name: Build self-contained macOS Intel (x86_64)
+      - name: Build zero-dependency macOS Intel (x86_64)
         env:
           CLIPATRON_BUNDLED_TOOLS_ZST: ${{ github.workspace }}/bundled_ffmpeg/tools-macos-x86_64.zst
         run: cargo build --release --features bundled-ffmpeg --target x86_64-apple-darwin
@@ -198,7 +213,7 @@ jobs:
             CLIPATRON9000-macos-intel.dmg
 
   build-windows:
-    name: Build Windows (x86_64, self-contained)
+    name: Build Windows (x86_64, zero-dependency)
     runs-on: windows-latest
     steps:
       - name: Checkout repository (SHA-256 compatible)
@@ -207,7 +222,7 @@ jobs:
           git clone --depth 1 --branch "${{ github.ref_name }}" \
             "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" .
 
-      - name: Download & pack static full-codec FFmpeg (Windows x86_64)
+      - name: Download & pack static FFmpeg, FFprobe, and yt-dlp (Windows x86_64)
         shell: pwsh
         run: |
           if (-not (Get-Command zstd -ErrorAction SilentlyContinue)) {
@@ -219,7 +234,15 @@ jobs:
           Expand-Archive -Path bundled_ffmpeg/ffmpeg.zip -DestinationPath bundled_ffmpeg -Force
           $ffmpeg = (Get-ChildItem -Path bundled_ffmpeg -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1).FullName
           $ffprobe = (Get-ChildItem -Path bundled_ffmpeg -Recurse -Filter "ffprobe.exe" | Select-Object -First 1).FullName
-          python scripts/pack_ffmpeg.py "$ffmpeg" "$ffprobe" bundled_ffmpeg/tools-win-x86_64.zst
+
+          curl.exe -fSL -o bundled_ffmpeg/yt-dlp.exe `
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+
+          python scripts/pack_ffmpeg.py `
+            bundled_ffmpeg/tools-win-x86_64.zst `
+            "ffmpeg.exe=$ffmpeg" `
+            "ffprobe.exe=$ffprobe" `
+            "yt-dlp.exe=bundled_ffmpeg/yt-dlp.exe"
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -229,7 +252,7 @@ jobs:
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
 
-      - name: Build self-contained Windows release executable
+      - name: Build zero-dependency Windows release executable
         env:
           CLIPATRON_BUNDLED_TOOLS_ZST: ${{ github.workspace }}\bundled_ffmpeg\tools-win-x86_64.zst
         run: cargo build --release --features bundled-ffmpeg --target x86_64-pc-windows-msvc
@@ -268,15 +291,13 @@ jobs:
           name: "CLIPATRON9000 ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
           generate_release_notes: true
           body: |
-            ## Direct Self-Contained Downloads (Zero Setup — Full FFmpeg Built In!)
-            Every download includes full-codec **FFmpeg + FFprobe** (`H.264/x264`, `H.265/x265`, `AV1/SVT-AV1`, `VP9`, `FFV1`, `GIF/gifski`, `WebP`, `AVIF`, `APNG`, `libass` subtitles) packed directly inside the binary — **no FFmpeg install or PATH setup required**.
+            ## Zero-Dependency Direct Downloads
+            Everything is built directly into the single binary — **FFmpeg**, **FFprobe** (`H.264/x264`, `H.265/x265`, `AV1/SVT-AV1`, `VP9`, `FFV1`, `GIF/gifski`, `WebP`, `AVIF`, `APNG`, `libass` subtitles), **yt-dlp** (YouTube & social media URL downloading), and **embedded fonts**. No external installs or PATH setup needed.
 
             - **Windows (`x86_64`)**: `CLIPATRON9000-windows-x86_64.exe` — download and double-click to run
             - **macOS (Apple Silicon — M1/M2/M3/M4)**: `CLIPATRON9000-macos-apple-silicon.dmg` — open and drag `CLIPATRON9000.app` to Applications *(right-click → Open on first launch if Gatekeeper prompts)*
             - **macOS (Intel)**: `CLIPATRON9000-macos-intel.dmg` — open and drag `CLIPATRON9000.app` to Applications
             - **Linux (`x86_64`)**: `CLIPATRON9000-linux-x86_64` — download, `chmod +x CLIPATRON9000-linux-x86_64`, and run
-
-            *(Optional: install `yt-dlp` if you also want to paste YouTube/social media links; direct video/GIF URLs and local files work completely out of the box.)*
           files: |
             release-artifacts/CLIPATRON9000-windows-x86_64.exe
             release-artifacts/CLIPATRON9000-macos-apple-silicon.dmg

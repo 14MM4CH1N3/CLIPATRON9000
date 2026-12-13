@@ -9,13 +9,26 @@ static BUNDLED_TOOLS_ZST: &[u8] = include_bytes!(env!("CLIPATRON_TOOLS_ZST_PATH"
 #[cfg(feature = "bundled-ffmpeg")]
 static BUNDLED_BIN_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
 
-/// Extract bundled static `ffmpeg` + `ffprobe` into a per-build cache directory on first launch.
-/// Thread-safe and idempotent; subsequent launches hit the warm cache in ~0ms.
+/// Extract bundled static tools (`ffmpeg`, `ffprobe`, `yt-dlp`) into a per-build cache directory
+/// on first launch. Thread-safe and idempotent; subsequent launches hit the warm cache in ~0ms.
 pub fn init_bundled_tools() {
     #[cfg(feature = "bundled-ffmpeg")]
     {
         let _ = bundled_bin_dir();
     }
+}
+
+/// Return the directory containing bundled/resolved FFmpeg binaries (used for `yt-dlp --ffmpeg-location`).
+pub fn ffmpeg_dir() -> Option<PathBuf> {
+    #[cfg(feature = "bundled-ffmpeg")]
+    if let Some(dir) = bundled_bin_dir() {
+        return Some(dir.clone());
+    }
+    let resolved = resolve_tool("ffmpeg");
+    if resolved.is_file() {
+        return resolved.parent().map(PathBuf::from);
+    }
+    None
 }
 
 #[cfg(feature = "bundled-ffmpeg")]
@@ -24,7 +37,7 @@ fn bundled_bin_dir() -> Option<&'static PathBuf> {
         .get_or_init(|| match ensure_bundled_tools_extracted(BUNDLED_TOOLS_ZST) {
             Ok(dir) => Some(dir),
             Err(err) => {
-                eprintln!("Warning: could not unpack bundled FFmpeg tools: {err}");
+                eprintln!("Warning: could not unpack bundled tools: {err}");
                 None
             }
         })
@@ -73,22 +86,30 @@ fn cache_root_dir() -> PathBuf {
 }
 
 #[cfg(feature = "bundled-ffmpeg")]
-fn tool_filename(base: &str) -> String {
-    if cfg!(windows) {
-        format!("{base}.exe")
-    } else {
-        base.to_string()
-    }
-}
-
-#[cfg(feature = "bundled-ffmpeg")]
 fn extract_one_binary(
     reader: &mut impl std::io::Read,
     dest_dir: &std::path::Path,
-    name: &str,
 ) -> Result<(), String> {
     use std::fs::{self, File};
     use std::io::{self, Read, Write};
+
+    let mut name_len_buf = [0u8; 2];
+    reader
+        .read_exact(&mut name_len_buf)
+        .map_err(|e| format!("Failed reading bundled entry name length: {e}"))?;
+    let name_len = u16::from_le_bytes(name_len_buf) as usize;
+    if name_len == 0 || name_len > 256 {
+        return Err(format!("Invalid bundled entry name length: {name_len}"));
+    }
+    let mut name_bytes = vec![0u8; name_len];
+    reader
+        .read_exact(&mut name_bytes)
+        .map_err(|e| format!("Failed reading bundled entry name: {e}"))?;
+    let name = String::from_utf8(name_bytes)
+        .map_err(|e| format!("Invalid UTF-8 in bundled entry name: {e}"))?;
+    if name.contains('/') || name.contains('\\') || name.contains("..") {
+        return Err(format!("Unsafe bundled entry filename: {name}"));
+    }
 
     let mut len_buf = [0u8; 8];
     reader
@@ -99,7 +120,7 @@ fn extract_one_binary(
         return Err(format!("Bundled binary {name} has zero length"));
     }
 
-    let final_path = dest_dir.join(name);
+    let final_path = dest_dir.join(&name);
     let tmp_path = dest_dir.join(format!("{name}.{}.tmp", std::process::id()));
 
     {
@@ -126,7 +147,6 @@ fn extract_one_binary(
             .map_err(|e| format!("Failed setting +x on {name}: {e}"))?;
     }
 
-    // Atomic rename (on Windows, remove any stale file first if needed)
     if let Err(err) = fs::rename(&tmp_path, &final_path) {
         if final_path.is_file() {
             let _ = fs::remove_file(&tmp_path);
@@ -142,21 +162,13 @@ fn extract_one_binary(
 #[cfg(feature = "bundled-ffmpeg")]
 fn ensure_bundled_tools_extracted(compressed: &[u8]) -> Result<PathBuf, String> {
     use std::fs;
-    use std::io::Cursor;
+    use std::io::{Cursor, Read};
 
     let hash = fnv1a_64(compressed);
     let bin_dir = cache_root_dir().join(format!("tools-{hash:016x}"));
-    let ffmpeg_name = tool_filename("ffmpeg");
-    let ffprobe_name = tool_filename("ffprobe");
+    let ready_marker = bin_dir.join(".ready");
 
-    let ffmpeg_ok = fs::metadata(bin_dir.join(&ffmpeg_name))
-        .map(|m| m.is_file() && m.len() > 0)
-        .unwrap_or(false);
-    let ffprobe_ok = fs::metadata(bin_dir.join(&ffprobe_name))
-        .map(|m| m.is_file() && m.len() > 0)
-        .unwrap_or(false);
-
-    if ffmpeg_ok && ffprobe_ok {
+    if ready_marker.is_file() {
         return Ok(bin_dir);
     }
 
@@ -168,9 +180,20 @@ fn ensure_bundled_tools_extracted(compressed: &[u8]) -> Result<PathBuf, String> 
     // Allow long-distance matching up to 512 MB window (deduplicates shared libs across ffmpeg+ffprobe)
     let _ = decoder.window_log_max(29);
 
-    extract_one_binary(&mut decoder, &bin_dir, &ffmpeg_name)?;
-    extract_one_binary(&mut decoder, &bin_dir, &ffprobe_name)?;
+    let mut count_buf = [0u8; 4];
+    decoder
+        .read_exact(&mut count_buf)
+        .map_err(|e| format!("Failed reading bundled entry count: {e}"))?;
+    let entry_count = u32::from_le_bytes(count_buf);
+    if entry_count == 0 || entry_count > 16 {
+        return Err(format!("Invalid bundled entry count: {entry_count}"));
+    }
 
+    for _ in 0..entry_count {
+        extract_one_binary(&mut decoder, &bin_dir)?;
+    }
+
+    let _ = fs::write(&ready_marker, b"ok");
     Ok(bin_dir)
 }
 
@@ -236,7 +259,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bundled_ffmpeg_unpacks_and_runs_with_full_codecs() {
+    fn bundled_tools_unpack_and_run() {
         init_bundled_tools();
         let ffmpeg = resolve_tool("ffmpeg");
         let ffprobe = resolve_tool("ffprobe");

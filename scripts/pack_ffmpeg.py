@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Pack ffmpeg + ffprobe into one zstd-compressed stream with long-distance deduplication.
+"""Pack bundled tool binaries (ffmpeg, ffprobe, and optionally yt-dlp) into one zstd stream
+with long-distance deduplication (--long=28).
 
 Wire format (uncompressed):
-    [u64 LE: ffmpeg_len][ffmpeg bytes][u64 LE: ffprobe_len][ffprobe bytes]
+    [u32 LE: entry_count]
+    Repeated entry_count times:
+      [u16 LE: name_len][utf-8 filename bytes][u64 LE: data_len][raw binary bytes]
 """
 import os
 import shutil
@@ -12,15 +15,27 @@ import sys
 
 
 def main() -> int:
-    if len(sys.argv) != 4:
-        print(f"Usage: {sys.argv[0]} <ffmpeg_bin> <ffprobe_bin> <out_tools.zst>", file=sys.stderr)
+    if len(sys.argv) < 3:
+        print(
+            f"Usage: {sys.argv[0]} <out_tools.zst> <name=path> [<name=path> ...]",
+            file=sys.stderr,
+        )
         return 2
 
-    ffmpeg_path, ffprobe_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
-    for p in (ffmpeg_path, ffprobe_path):
-        if not os.path.isfile(p):
-            print(f"Missing binary: {p}", file=sys.stderr)
+    out_path = sys.argv[1]
+    entries: list[tuple[str, str, int]] = []
+    for spec in sys.argv[2:]:
+        if "=" not in spec:
+            print(f"Expected name=path argument, got: {spec}", file=sys.stderr)
+            return 2
+        name, path = spec.split("=", 1)
+        if not name or "/" in name or "\\" in name:
+            print(f"Invalid entry filename: {name}", file=sys.stderr)
+            return 2
+        if not os.path.isfile(path):
+            print(f"Missing binary: {path}", file=sys.stderr)
             return 1
+        entries.append((name, path, os.path.getsize(path)))
 
     zstd_bin = shutil.which("zstd")
     if not zstd_bin and os.name == "nt":
@@ -36,13 +51,9 @@ def main() -> int:
         print("zstd CLI not found on PATH", file=sys.stderr)
         return 1
 
-    ffmpeg_size = os.path.getsize(ffmpeg_path)
-    ffprobe_size = os.path.getsize(ffprobe_path)
-    raw_total = ffmpeg_size + ffprobe_size + 16
-    print(
-        f"Packing ffmpeg ({ffmpeg_size / 1e6:.1f} MB) + ffprobe ({ffprobe_size / 1e6:.1f} MB) "
-        f"-> {out_path} with zstd -15 --long=28..."
-    )
+    raw_total = sum(sz for _, _, sz in entries)
+    summary = " + ".join(f"{n} ({sz / 1e6:.1f} MB)" for n, _, sz in entries)
+    print(f"Packing {summary} -> {out_path} with zstd -15 --long=28...")
 
     proc = subprocess.Popen(
         [zstd_bin, "-15", "--long=28", "-T0", "-f", "-o", out_path],
@@ -50,12 +61,14 @@ def main() -> int:
     )
     assert proc.stdin is not None
     try:
-        proc.stdin.write(struct.pack("<Q", ffmpeg_size))
-        with open(ffmpeg_path, "rb") as f:
-            shutil.copyfileobj(f, proc.stdin, length=1024 * 1024)
-        proc.stdin.write(struct.pack("<Q", ffprobe_size))
-        with open(ffprobe_path, "rb") as f:
-            shutil.copyfileobj(f, proc.stdin, length=1024 * 1024)
+        proc.stdin.write(struct.pack("<I", len(entries)))
+        for name, path, size in entries:
+            name_bytes = name.encode("utf-8")
+            proc.stdin.write(struct.pack("<H", len(name_bytes)))
+            proc.stdin.write(name_bytes)
+            proc.stdin.write(struct.pack("<Q", size))
+            with open(path, "rb") as f:
+                shutil.copyfileobj(f, proc.stdin, length=1024 * 1024)
     finally:
         proc.stdin.close()
 
@@ -66,7 +79,9 @@ def main() -> int:
 
     out_size = os.path.getsize(out_path)
     ratio = (out_size / raw_total) * 100.0 if raw_total else 0.0
-    print(f"Packed {out_path}: {out_size / 1e6:.1f} MB ({ratio:.1f}% of {raw_total / 1e6:.1f} MB raw)")
+    print(
+        f"Packed {out_path}: {out_size / 1e6:.1f} MB ({ratio:.1f}% of {raw_total / 1e6:.1f} MB raw)"
+    )
     return 0
 
 
