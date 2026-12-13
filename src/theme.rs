@@ -80,7 +80,7 @@ pub fn apply_futuristic_theme(ctx: &egui::Context) {
     visuals.window_corner_radius = CornerRadius::same(6);
     visuals.menu_corner_radius = CornerRadius::same(5);
 
-    visuals.override_text_color = Some(TEXT_PRIMARY);
+    visuals.override_text_color = None;
     visuals.hyperlink_color = CYAN;
     visuals.warn_fg_color = AMBER;
     visuals.error_fg_color = CRIMSON;
@@ -88,11 +88,11 @@ pub fn apply_futuristic_theme(ctx: &egui::Context) {
     visuals.selection.bg_fill = Color32::from_rgb(10, 96, 138);
     visuals.selection.stroke = Stroke::new(1.0_f32, CYAN);
 
-    // Non-interactive surfaces (separators, labels, disabled frames)
+    // Non-interactive surfaces (labels, separators, and base for muted hint/placeholder text)
     visuals.widgets.noninteractive.bg_fill = BG_PANEL;
     visuals.widgets.noninteractive.weak_bg_fill = BG_WELL;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_WELL);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_SECONDARY);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(174, 196, 222));
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(4);
 
     // Inactive buttons / inputs / sliders
