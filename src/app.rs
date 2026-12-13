@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc;
+#[cfg(not(target_os = "macos"))]
 use std::thread;
 
 use eframe::egui::{
@@ -410,11 +411,8 @@ impl ClipatronApp {
         if self.is_exporting() || self.audio_dialog_rx.is_some() {
             return;
         }
-        let (tx, rx) = mpsc::channel();
         let initial_dir = self.last_browse_dir.clone();
-        let ctx_clone = ctx.clone();
-
-        thread::spawn(move || {
+        self.audio_dialog_rx = Some(run_file_dialog(ctx, move || {
             let mut dialog = rfd::FileDialog::new()
                 .set_title("Load External Audio File")
                 .add_filter("Audio Files", AUDIO_EXTENSIONS)
@@ -424,23 +422,16 @@ impl ClipatronApp {
                     dialog = dialog.set_directory(dir);
                 }
             }
-            let picked = dialog.pick_file();
-            let _ = tx.send(picked);
-            ctx_clone.request_repaint();
-        });
-
-        self.audio_dialog_rx = Some(rx);
+            dialog.pick_file()
+        }));
     }
 
     fn open_image_overlay_picker(&mut self, ctx: &egui::Context) {
         if self.is_exporting() || self.image_dialog_rx.is_some() {
             return;
         }
-        let (tx, rx) = mpsc::channel();
         let initial_dir = self.last_browse_dir.clone();
-        let ctx_clone = ctx.clone();
-
-        thread::spawn(move || {
+        self.image_dialog_rx = Some(run_file_dialog(ctx, move || {
             let mut dialog = rfd::FileDialog::new()
                 .set_title("Load Image Overlay(s)")
                 .add_filter("Image Files", IMAGE_EXTENSIONS)
@@ -450,12 +441,8 @@ impl ClipatronApp {
                     dialog = dialog.set_directory(dir);
                 }
             }
-            let picked = dialog.pick_files();
-            let _ = tx.send(picked);
-            ctx_clone.request_repaint();
-        });
-
-        self.image_dialog_rx = Some(rx);
+            dialog.pick_files()
+        }));
     }
 
     fn add_image_overlay_paths(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
@@ -608,11 +595,8 @@ impl ClipatronApp {
             return;
         }
 
-        let (tx, rx) = mpsc::channel();
         let initial_dir = self.last_browse_dir.clone();
-        let ctx_clone = ctx.clone();
-
-        thread::spawn(move || {
+        self.file_dialog_rx = Some(run_file_dialog(ctx, move || {
             let mut dialog = rfd::FileDialog::new()
                 .set_title("Select Video File")
                 .add_filter("Video Files", VIDEO_EXTENSIONS)
@@ -622,12 +606,8 @@ impl ClipatronApp {
                     dialog = dialog.set_directory(dir);
                 }
             }
-            let picked = dialog.pick_file();
-            let _ = tx.send(picked);
-            ctx_clone.request_repaint();
-        });
-
-        self.file_dialog_rx = Some(rx);
+            dialog.pick_file()
+        }));
     }
 
     fn open_export_save_dialog(&mut self, ctx: &egui::Context) {
@@ -707,10 +687,7 @@ impl ClipatronApp {
                     .flatten()
             });
 
-        let (tx, rx) = mpsc::channel();
-        let ctx_clone = ctx.clone();
-
-        thread::spawn(move || {
+        self.save_dialog_rx = Some(run_file_dialog(ctx, move || {
             let mut dialog = rfd::FileDialog::new()
                 .set_title(&title)
                 .set_file_name(&default_name)
@@ -721,12 +698,8 @@ impl ClipatronApp {
                     dialog = dialog.set_directory(dir);
                 }
             }
-            let picked = dialog.save_file();
-            let _ = tx.send(picked);
-            ctx_clone.request_repaint();
-        });
-
-        self.save_dialog_rx = Some(rx);
+            dialog.save_file()
+        }));
     }
 
     fn build_default_export_filename(&self, ext: &str) -> String {
@@ -872,17 +845,12 @@ impl ClipatronApp {
         if self.font_dialog_rx.is_some() {
             return;
         }
-        let (tx, rx) = mpsc::channel();
-        let ctx_clone = ctx.clone();
-        thread::spawn(move || {
-            let picked = rfd::FileDialog::new()
+        self.font_dialog_rx = Some(run_file_dialog(ctx, || {
+            rfd::FileDialog::new()
                 .set_title("Choose Font File")
                 .add_filter("Font Files", &["ttf", "otf"])
-                .pick_file();
-            let _ = tx.send(picked);
-            ctx_clone.request_repaint();
-        });
-        self.font_dialog_rx = Some(rx);
+                .pick_file()
+        }));
     }
 
     fn refresh_caption_preview(&mut self, ctx: &egui::Context) {
@@ -4793,4 +4761,29 @@ impl eframe::App for ClipatronApp {
         self.player.unload();
         self.temp_dir.take();
     }
+}
+
+fn run_file_dialog<T, F>(ctx: &egui::Context, f: F) -> mpsc::Receiver<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    #[cfg(target_os = "macos")]
+    {
+        // AppKit file panels must run on the main thread on macOS.
+        let result = f();
+        let _ = tx.send(result);
+        ctx.request_repaint();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let result = f();
+            let _ = tx.send(result);
+            ctx_clone.request_repaint();
+        });
+    }
+    rx
 }

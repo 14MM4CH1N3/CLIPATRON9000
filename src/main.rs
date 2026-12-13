@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod anim_export;
 mod app;
 mod caption;
@@ -5,6 +7,7 @@ mod export;
 mod loader;
 mod media;
 mod overlay;
+mod platform;
 mod player;
 mod theme;
 

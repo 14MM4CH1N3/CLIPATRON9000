@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::Deserialize;
 
@@ -234,7 +233,7 @@ pub fn probe_media(
         return Err(format!("File not found: {}", path.display()));
     }
 
-    let output = Command::new("ffprobe")
+    let output = crate::platform::tool_command("ffprobe")
         .args([
             "-v",
             "error",

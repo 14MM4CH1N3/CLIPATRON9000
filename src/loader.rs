@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -145,7 +145,7 @@ enum DownloadError {
 }
 
 fn has_yt_dlp() -> bool {
-    Command::new("yt-dlp")
+    crate::platform::tool_command("yt-dlp")
         .arg("--version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -290,7 +290,7 @@ fn download_with_yt_dlp(
     send(LoadEvent::Progress(None));
 
     let out_template = job_dir.join("clip_%(id)s.%(ext)s");
-    let mut child = Command::new("yt-dlp")
+    let mut child = crate::platform::tool_command("yt-dlp")
         .args([
             "--no-playlist",
             "--no-simulate",

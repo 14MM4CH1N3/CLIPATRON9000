@@ -567,7 +567,7 @@ fn run_gifski_export(
     }
 
     // Spawn FFmpeg frame decoder piping raw RGBA directly into memory (zero temp PNGs!)
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = crate::platform::tool_command("ffmpeg");
     cmd.args(["-v", "error", "-nostdin"])
         .args(["-ss", &format!("{:.6}", req.start_secs)])
         .args(["-t", &format!("{clip_duration:.6}")])
@@ -746,7 +746,7 @@ fn build_ffmpeg_anim_command(
     fps: f64,
     layers: &PreparedVisualLayers,
 ) -> Result<Command, ExportError> {
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = crate::platform::tool_command("ffmpeg");
     cmd.args(["-y", "-v", "error", "-nostdin", "-nostats", "-progress", "pipe:1"])
         .args(["-ss", &format!("{:.6}", req.start_secs)])
         .args(["-t", &format!("{clip_duration:.6}")])

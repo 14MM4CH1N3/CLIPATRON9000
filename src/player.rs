@@ -120,7 +120,7 @@ impl PlaybackSession {
         let fps = effective_fps(info.fps);
         let (video_tx, video_rx) = mpsc::sync_channel::<DecodedFrame>(4);
 
-        let mut v_cmd = Command::new("ffmpeg");
+        let mut v_cmd = crate::platform::tool_command("ffmpeg");
         v_cmd
             .args(["-v", "error", "-nostdin"])
             .args(["-ss", &format!("{start_secs:.6}")])
@@ -194,7 +194,7 @@ impl PlaybackSession {
             if let Some(handle) = stream_handle {
                 if let Ok(sink) = Sink::try_new(handle) {
                     sink.set_volume(effective_volume);
-                    let mut a_cmd = Command::new("ffmpeg");
+                    let mut a_cmd = crate::platform::tool_command("ffmpeg");
                     a_cmd.args(["-v", "error", "-nostdin"]);
 
                     match (external_audio, valid_video_audio) {
@@ -1543,7 +1543,7 @@ fn extract_fast_thumb(
     thumb_h: u32,
 ) -> Result<DecodedFrame, String> {
     let scale = format!("scale={thumb_w}:{thumb_h}:flags=fast_bilinear");
-    let output = Command::new("ffmpeg")
+    let output = crate::platform::tool_command("ffmpeg")
         .args(["-v", "error", "-nostdin"])
         .args(["-ss", &format!("{ts_secs:.4}")])
         .arg("-i")
@@ -1597,7 +1597,7 @@ fn extract_single_frame(
     preview_h: u32,
     subtitle_track: Option<usize>,
 ) -> Result<DecodedFrame, String> {
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = crate::platform::tool_command("ffmpeg");
     cmd.args(["-v", "error", "-nostdin"])
         .args(["-ss", &format!("{ts_secs:.6}")])
         .arg("-i")

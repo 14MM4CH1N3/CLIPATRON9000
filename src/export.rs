@@ -662,7 +662,7 @@ pub struct AvailableEncoders {
 impl AvailableEncoders {
     pub fn detect() -> Self {
         let mut names = HashSet::new();
-        if let Ok(output) = Command::new("ffmpeg")
+        if let Ok(output) = crate::platform::tool_command("ffmpeg")
             .args(["-hide_banner", "-encoders"])
             .output()
         {
@@ -1124,7 +1124,7 @@ fn build_ffmpeg_command(
     two_pass: Option<(u8, &Path)>,
     layers: &PreparedVisualLayers,
 ) -> Command {
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = crate::platform::tool_command("ffmpeg");
     cmd.args(["-y", "-v", "error", "-nostdin", "-nostats", "-progress", "pipe:1"]);
 
     // Input 0: source video trimmed to [start, start + clip_duration]
