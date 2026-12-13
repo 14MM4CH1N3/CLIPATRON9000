@@ -2,6 +2,7 @@
 
 mod anim_export;
 mod app;
+mod batch;
 mod caption;
 mod export;
 mod loader;

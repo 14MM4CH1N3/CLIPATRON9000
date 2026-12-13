@@ -303,15 +303,16 @@ pub fn start_anim_export(
     }
 }
 
-fn run_anim_export_sync(
+pub(crate) fn run_anim_export_sync(
     req: &AnimExportRequest,
     avail: &AvailableEncoders,
     work_dir: &Path,
     cancel_flag: &Arc<AtomicBool>,
     send: &(impl Fn(ExportEvent) + Sync),
 ) -> Result<(PathBuf, u64), ExportError> {
+    let is_image_seq = req.media.video_codec == "image_sequence";
     let clip_duration = req.end_secs - req.start_secs;
-    if !clip_duration.is_finite() || clip_duration <= 0.05 {
+    if !clip_duration.is_finite() || clip_duration <= 0.01 {
         return Err(ExportError::Message(
             "Finish timestamp must be greater than Start timestamp.".to_string(),
         ));
@@ -325,8 +326,16 @@ fn run_anim_export_sync(
     }
 
     let speed = req.speed.clamp(0.25, 16.0);
-    let fps = req.advanced.fps.clamp(1.0, req.format.max_fps());
-    let base_out_duration = clip_duration / speed;
+    let fps = if is_image_seq {
+        (req.advanced.fps * speed).clamp(1.0, req.format.max_fps())
+    } else {
+        req.advanced.fps.clamp(1.0, req.format.max_fps())
+    };
+    let base_out_duration = if is_image_seq {
+        clip_duration
+    } else {
+        clip_duration / speed
+    };
     let total_out_duration = if req.advanced.ping_pong {
         base_out_duration * 2.0
     } else {
@@ -436,14 +445,15 @@ fn build_anim_video_graph(
         }
         None => {
             let mut f = Vec::new();
-            if crate::media::is_animated_image_codec(&req.media.video_codec) {
+            let is_image_seq = req.media.video_codec == "image_sequence";
+            if !is_image_seq && crate::media::is_animated_image_codec(&req.media.video_codec) {
                 let clip_duration = (req.end_secs - req.start_secs).max(0.05);
                 f.push(format!(
                     "trim=start={:.6}:duration={clip_duration:.6},setpts=PTS-STARTPTS",
                     req.start_secs
                 ));
             }
-            if speed_changed {
+            if !is_image_seq && speed_changed {
                 f.push(format!("setpts=(PTS-STARTPTS)/{speed:.6}"));
             }
             f.push(format!("fps={fps:.4}"));
@@ -576,7 +586,9 @@ fn run_gifski_export(
     // Spawn FFmpeg frame decoder piping raw RGBA directly into memory (zero temp PNGs!)
     let mut cmd = crate::platform::tool_command("ffmpeg");
     cmd.args(["-v", "error", "-nostdin"]);
-    if !crate::media::is_animated_image_codec(&req.media.video_codec) {
+    if req.media.video_codec == "image_sequence" {
+        cmd.args(["-f", "concat", "-safe", "0"]);
+    } else if !crate::media::is_animated_image_codec(&req.media.video_codec) {
         cmd.args(["-ss", &format!("{:.6}", req.start_secs)])
             .args(["-t", &format!("{clip_duration:.6}")]);
     }
@@ -756,7 +768,9 @@ fn build_ffmpeg_anim_command(
 ) -> Result<Command, ExportError> {
     let mut cmd = crate::platform::tool_command("ffmpeg");
     cmd.args(["-y", "-v", "error", "-nostdin", "-nostats", "-progress", "pipe:1"]);
-    if !crate::media::is_animated_image_codec(&req.media.video_codec) {
+    if req.media.video_codec == "image_sequence" {
+        cmd.args(["-f", "concat", "-safe", "0"]);
+    } else if !crate::media::is_animated_image_codec(&req.media.video_codec) {
         cmd.args(["-ss", &format!("{:.6}", req.start_secs)])
             .args(["-t", &format!("{clip_duration:.6}")]);
     }
