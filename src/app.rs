@@ -287,6 +287,15 @@ pub struct ClipatronApp {
     batch_output_dir_input: String,
     batch_mirror_subdirs: bool,
     batch_overwrite: bool,
+    batch_name_template: String,
+    batch_edit_per_item: bool,
+    batch_selected_overlay_id: Option<u64>,
+    batch_dragging_overlay_id: Option<u64>,
+    batch_dragging_free_text: bool,
+    batch_drag_grab_offset: (f32, f32),
+    batch_caption_preview_key: Option<u64>,
+    batch_caption_preview_texture: Option<TextureHandle>,
+    batch_caption_preview_mode: CaptionMode,
     active_batch: Option<BatchHandle>,
     batch_progress: Option<BatchRunProgress>,
 }
@@ -420,6 +429,15 @@ impl ClipatronApp {
             batch_output_dir_input: String::new(),
             batch_mirror_subdirs: true,
             batch_overwrite: false,
+            batch_name_template: String::new(),
+            batch_edit_per_item: false,
+            batch_selected_overlay_id: None,
+            batch_dragging_overlay_id: None,
+            batch_dragging_free_text: false,
+            batch_drag_grab_offset: (0.0, 0.0),
+            batch_caption_preview_key: None,
+            batch_caption_preview_texture: None,
+            batch_caption_preview_mode: CaptionMode::Off,
             active_batch: None,
             batch_progress: None,
         }
@@ -829,6 +847,29 @@ impl ClipatronApp {
     }
 
     fn remove_selected_overlay(&mut self) {
+        if self.app_mode == AppMode::BatchCrawler && self.batch_edit_per_item {
+            if let (Some(item_id), Some(sel_id)) =
+                (self.batch_inspected_id, self.batch_selected_overlay_id)
+            {
+                if let Some(item) = self.batch_items.iter_mut().find(|i| i.id == item_id) {
+                    if let Some((_, ovs)) = &mut item.custom_overlays {
+                        if let Some(pos) = ovs.iter().position(|o| o.id == sel_id) {
+                            let removed = ovs.remove(pos);
+                            self.overlay_textures.remove(&removed.id);
+                            if self.batch_dragging_overlay_id == Some(removed.id) {
+                                self.batch_dragging_overlay_id = None;
+                            }
+                            self.batch_selected_overlay_id = if ovs.is_empty() {
+                                None
+                            } else {
+                                Some(ovs[pos.min(ovs.len() - 1)].id)
+                            };
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let Some(sel_id) = self.selected_overlay_id else {
             return;
         };
@@ -893,7 +934,27 @@ impl ClipatronApp {
         let mut errors = Vec::new();
         let mut added_count = 0usize;
 
-        for path in paths {
+        let target_batch_item_idx = if self.app_mode == AppMode::BatchCrawler
+            && self.batch_edit_per_item
+        {
+            self.batch_inspected_id
+                .and_then(|id| self.batch_items.iter().position(|i| i.id == id))
+        } else {
+            None
+        };
+
+        let existing_len = if let Some(b_idx) = target_batch_item_idx {
+            self.batch_items[b_idx]
+                .custom_overlays
+                .as_ref()
+                .map(|(_, v)| v.len())
+                .unwrap_or(0)
+        } else {
+            self.overlays.len()
+        };
+
+        let mut loaded_ovs = Vec::new();
+        for (i, path) in paths.into_iter().enumerate() {
             if let Some(parent) = path.parent() {
                 self.last_browse_dir = Some(parent.to_path_buf());
             }
@@ -901,8 +962,7 @@ impl ClipatronApp {
             self.next_overlay_id += 1;
             match ImageOverlay::load_from_path(id, path) {
                 Ok(mut ov) => {
-                    // Gently stagger newly added images so multiple overlays don't completely hide each other
-                    let offset_step = (self.overlays.len() % 5) as f32;
+                    let offset_step = ((existing_len + i) % 5) as f32;
                     ov.pos_x = (0.5 + (offset_step - 2.0) * 0.05).clamp(0.15, 0.85);
                     ov.pos_y = (0.5 + (offset_step - 2.0) * 0.04).clamp(0.15, 0.85);
 
@@ -915,8 +975,7 @@ impl ClipatronApp {
                         TextureOptions::LINEAR,
                     );
                     self.overlay_textures.insert(id, tex);
-                    self.selected_overlay_id = Some(id);
-                    self.overlays.push(ov);
+                    loaded_ovs.push(ov);
                     added_count += 1;
                 }
                 Err(err) => errors.push(err),
@@ -924,7 +983,21 @@ impl ClipatronApp {
         }
 
         if added_count > 0 {
-            self.images_enabled = true;
+            if let Some(b_idx) = target_batch_item_idx {
+                let last_id = loaded_ovs.last().map(|o| o.id);
+                let default_enabled = self.images_enabled;
+                let default_ovs = self.overlays.clone();
+                let entry = self.batch_items[b_idx]
+                    .custom_overlays
+                    .get_or_insert_with(|| (default_enabled, default_ovs));
+                entry.0 = true;
+                entry.1.extend(loaded_ovs);
+                self.batch_selected_overlay_id = last_id;
+            } else {
+                self.selected_overlay_id = loaded_ovs.last().map(|o| o.id);
+                self.overlays.extend(loaded_ovs);
+                self.images_enabled = true;
+            }
             self.side_tab = SideTab::Images;
         }
         if !errors.is_empty() {
@@ -1411,6 +1484,7 @@ impl ClipatronApp {
             output_dir,
             mirror_subdirs: self.batch_mirror_subdirs,
             overwrite_existing: self.batch_overwrite,
+            name_template: self.batch_name_template.clone(),
             speed,
             format: self.anim_format,
             advanced: self.anim_advanced.clone(),
@@ -1614,8 +1688,21 @@ impl ClipatronApp {
                         .file_stem()
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "Custom Font".to_string());
-                    self.caption.font = FontChoice::System { name, path };
-                    self.caption_preview_key = None;
+                    let choice = FontChoice::System { name, path };
+                    if self.app_mode == AppMode::BatchCrawler && self.batch_edit_per_item {
+                        if let Some(sel_id) = self.batch_inspected_id {
+                            let default_cap = self.caption.clone();
+                            if let Some(item) = self.batch_items.iter_mut().find(|i| i.id == sel_id) {
+                                let cap = item.custom_caption.get_or_insert(default_cap);
+                                cap.font = choice;
+                                self.batch_caption_preview_key = None;
+                            }
+                        }
+                    } else {
+                        self.caption.font = choice;
+                        self.caption_preview_key = None;
+                        self.batch_caption_preview_key = None;
+                    }
                 }
                 Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
                     self.font_dialog_rx = None;
@@ -7331,24 +7418,103 @@ impl ClipatronApp {
                                     &mut self.batch_overwrite,
                                     "Overwrite existing output files",
                                 );
+
+                                ui.add_space(5.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_sized([74.0, 20.0], egui::Label::new("Name pattern"));
+                                    let w = (ui.available_width() - 44.0).max(110.0);
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.batch_name_template)
+                                            .desired_width(w)
+                                            .font(egui::TextStyle::Monospace)
+                                            .hint_text("{name}"),
+                                    )
+                                    .on_hover_text(
+                                        "Filename template for all items (e.g. sticker_{index} or {parent}_{name}). Per-item custom names override this.",
+                                    );
+                                    if !self.batch_name_template.is_empty()
+                                        && ui
+                                            .small_button("×")
+                                            .on_hover_text("Reset to default filenames")
+                                            .clicked()
+                                    {
+                                        self.batch_name_template.clear();
+                                    }
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add_space(74.0);
+                                    for tok in ["{name}", "{parent}", "{index}", "{format}"] {
+                                        if ui
+                                            .small_button(tok)
+                                            .on_hover_text(format!("Insert {tok} into name pattern"))
+                                            .clicked()
+                                        {
+                                            if !self.batch_name_template.is_empty()
+                                                && !self.batch_name_template.ends_with('_')
+                                                && !self.batch_name_template.ends_with('-')
+                                            {
+                                                self.batch_name_template.push('_');
+                                            }
+                                            self.batch_name_template.push_str(tok);
+                                        }
+                                    }
+                                });
                             });
 
                             ui.add_space(8.0);
                             ui.separator();
                             ui.add_space(6.0);
 
-                            // ---- MODE TABS: EXPORT | TEXT | IMAGES (same controls as main page) ----
+                            // ---- MODE TABS: FORMAT | TEXT | IMAGES (supports All Items OR per-item!) ----
+                            let inspected_idx = self
+                                .batch_inspected_id
+                                .and_then(|id| self.batch_items.iter().position(|i| i.id == id));
+                            if inspected_idx.is_none() {
+                                self.batch_edit_per_item = false;
+                            }
+                            let effective_per_item =
+                                self.batch_edit_per_item && inspected_idx.is_some();
+
                             ui.horizontal(|ui| {
                                 let tab_w = ((ui.available_width() - 16.0) / 3.0).max(68.0);
                                 let export_selected = self.side_tab == SideTab::Export;
                                 let text_selected = self.side_tab == SideTab::Text;
                                 let images_selected = self.side_tab == SideTab::Images;
-                                let text_on = self.caption.is_enabled();
-                                let active_img_count = if self.images_enabled {
-                                    self.overlays.iter().filter(|o| o.enabled).count()
-                                } else {
-                                    0
-                                };
+
+                                let (text_on, active_img_count) =
+                                    if let (true, Some(b_idx)) = (effective_per_item, inspected_idx) {
+                                        let item = &self.batch_items[b_idx];
+                                        let t_on = item
+                                            .custom_caption
+                                            .as_ref()
+                                            .unwrap_or(&self.caption)
+                                            .is_enabled();
+                                        let img_cnt = match &item.custom_overlays {
+                                            Some((true, ovs)) => {
+                                                ovs.iter().filter(|o| o.enabled).count()
+                                            }
+                                            Some((false, _)) => 0,
+                                            None => {
+                                                if self.images_enabled {
+                                                    self.overlays
+                                                        .iter()
+                                                        .filter(|o| o.enabled)
+                                                        .count()
+                                                } else {
+                                                    0
+                                                }
+                                            }
+                                        };
+                                        (t_on, img_cnt)
+                                    } else {
+                                        let t_on = self.caption.is_enabled();
+                                        let img_cnt = if self.images_enabled {
+                                            self.overlays.iter().filter(|o| o.enabled).count()
+                                        } else {
+                                            0
+                                        };
+                                        (t_on, img_cnt)
+                                    };
                                 let images_on = active_img_count > 0;
                                 let images_label = if active_img_count > 0 {
                                     format!("Images ({active_img_count})")
@@ -7457,10 +7623,263 @@ impl ClipatronApp {
 
                             ui.add_space(8.0);
 
-                            if self.side_tab == SideTab::Text {
-                                self.render_text_editor_controls(ui, ctx, running);
-                            } else if self.side_tab == SideTab::Images {
-                                self.render_images_controls(ui, ctx, running);
+                            if self.side_tab == SideTab::Text || self.side_tab == SideTab::Images {
+                                // ---- EDIT SCOPE SWITCHER: ALL ITEMS (DEFAULT) vs SELECTED ITEM ----
+                                let inspected_name = inspected_idx
+                                    .map(|i| self.batch_items[i].display_name.clone());
+                                theme::well_frame().show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new("APPLY TO")
+                                                .monospace()
+                                                .strong()
+                                                .size(10.0)
+                                                .color(theme::TEXT_SECONDARY),
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.batch_edit_per_item,
+                                            false,
+                                            "All Items (Default)",
+                                        );
+                                        ui.add_enabled_ui(inspected_idx.is_some(), |ui| {
+                                            let lbl = match &inspected_name {
+                                                Some(n) => {
+                                                    format!("Item: {}", truncate_middle(n, 15))
+                                                }
+                                                None => "Selected Item".to_string(),
+                                            };
+                                            ui.selectable_value(
+                                                &mut self.batch_edit_per_item,
+                                                true,
+                                                lbl,
+                                            );
+                                        });
+                                    });
+                                });
+
+                                ui.add_space(6.0);
+
+                                // Live WYSIWYG overlay preview on the inspected item's frame!
+                                if let Some(b_idx) = inspected_idx {
+                                    self.render_batch_live_overlay_preview(ui, ctx, b_idx, running);
+                                    ui.add_space(6.0);
+                                }
+
+                                let editing_item_idx = if self.batch_edit_per_item {
+                                    inspected_idx
+                                } else {
+                                    None
+                                };
+
+                                if self.side_tab == SideTab::Text {
+                                    if let Some(b_idx) = editing_item_idx {
+                                        let has_custom = self.batch_items[b_idx].custom_caption.is_some();
+                                        let item_name = self.batch_items[b_idx].display_name.clone();
+                                        if !has_custom {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "'{item_name}' currently uses the shared default text."
+                                                ))
+                                                .size(11.0)
+                                                .color(theme::TEXT_SECONDARY),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.add_enabled_ui(!running, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new("Customize Text")
+                                                                    .strong()
+                                                                    .color(Color32::WHITE),
+                                                            )
+                                                            .fill(theme::CYAN_FILL)
+                                                            .stroke(Stroke::new(1.0_f32, theme::CYAN)),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        let cloned = self.caption.clone();
+                                                        self.batch_items[b_idx].custom_caption =
+                                                            Some(cloned);
+                                                        self.batch_caption_preview_key = None;
+                                                    }
+                                                    if ui
+                                                        .button("Start Blank")
+                                                        .on_hover_text(
+                                                            "Create fresh per-item text without copying defaults",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        let mut blank = CaptionConfig::default();
+                                                        blank.switch_mode(CaptionMode::AboveContent);
+                                                        self.batch_items[b_idx].custom_caption =
+                                                            Some(blank);
+                                                        self.batch_caption_preview_key = None;
+                                                    }
+                                                });
+                                            });
+                                        } else {
+                                            let mut reset_to_default = false;
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Custom text for {item_name}"
+                                                    ))
+                                                    .strong()
+                                                    .size(11.0)
+                                                    .color(theme::EMERALD_BRIGHT),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if ui
+                                                            .add_enabled(
+                                                                !running,
+                                                                egui::Button::new("Reset to Default")
+                                                                    .small(),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            reset_to_default = true;
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            ui.add_space(4.0);
+                                            if reset_to_default {
+                                                self.batch_items[b_idx].custom_caption = None;
+                                                self.batch_caption_preview_key = None;
+                                            } else if let Some(mut item_cap) =
+                                                self.batch_items[b_idx].custom_caption.take()
+                                            {
+                                                std::mem::swap(&mut self.caption, &mut item_cap);
+                                                self.render_text_editor_controls(ui, ctx, running);
+                                                std::mem::swap(&mut self.caption, &mut item_cap);
+                                                self.batch_items[b_idx].custom_caption =
+                                                    Some(item_cap);
+                                            }
+                                        }
+                                    } else {
+                                        self.render_text_editor_controls(ui, ctx, running);
+                                    }
+                                } else {
+                                    // SideTab::Images
+                                    if let Some(b_idx) = editing_item_idx {
+                                        let has_custom =
+                                            self.batch_items[b_idx].custom_overlays.is_some();
+                                        let item_name = self.batch_items[b_idx].display_name.clone();
+                                        if !has_custom {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "'{item_name}' currently uses the shared default images."
+                                                ))
+                                                .size(11.0)
+                                                .color(theme::TEXT_SECONDARY),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.add_enabled_ui(!running, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new("Customize Images")
+                                                                    .strong()
+                                                                    .color(Color32::WHITE),
+                                                            )
+                                                            .fill(theme::CYAN_FILL)
+                                                            .stroke(Stroke::new(1.0_f32, theme::CYAN)),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        let cloned = self.clone_overlays_with_fresh_ids(
+                                                            &self.overlays.clone(),
+                                                            ctx,
+                                                        );
+                                                        self.batch_selected_overlay_id =
+                                                            cloned.last().map(|o| o.id);
+                                                        self.batch_items[b_idx].custom_overlays =
+                                                            Some((self.images_enabled, cloned));
+                                                    }
+                                                    if ui
+                                                        .button("Start Blank")
+                                                        .on_hover_text(
+                                                            "Start with no image overlays on this item",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.batch_selected_overlay_id = None;
+                                                        self.batch_items[b_idx].custom_overlays =
+                                                            Some((true, Vec::new()));
+                                                    }
+                                                });
+                                            });
+                                        } else {
+                                            let mut reset_to_default = false;
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Custom images for {item_name}"
+                                                    ))
+                                                    .strong()
+                                                    .size(11.0)
+                                                    .color(theme::EMERALD_BRIGHT),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if ui
+                                                            .add_enabled(
+                                                                !running,
+                                                                egui::Button::new("Reset to Default")
+                                                                    .small(),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            reset_to_default = true;
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            ui.add_space(4.0);
+                                            if reset_to_default {
+                                                self.batch_items[b_idx].custom_overlays = None;
+                                                self.batch_selected_overlay_id = None;
+                                            } else if let Some((mut item_en, mut item_ovs)) =
+                                                self.batch_items[b_idx].custom_overlays.take()
+                                            {
+                                                if !self.batch_selected_overlay_id.is_some_and(
+                                                    |sid| item_ovs.iter().any(|o| o.id == sid),
+                                                ) {
+                                                    self.batch_selected_overlay_id =
+                                                        item_ovs.last().map(|o| o.id);
+                                                }
+                                                let saved_en = self.images_enabled;
+                                                let saved_sel = self.selected_overlay_id;
+                                                let mut saved_ovs =
+                                                    std::mem::replace(&mut self.overlays, item_ovs);
+                                                self.images_enabled = item_en;
+                                                self.selected_overlay_id =
+                                                    self.batch_selected_overlay_id;
+
+                                                self.render_images_controls(ui, ctx, running);
+
+                                                item_en = self.images_enabled;
+                                                self.batch_selected_overlay_id =
+                                                    self.selected_overlay_id;
+                                                item_ovs = std::mem::replace(
+                                                    &mut self.overlays,
+                                                    std::mem::take(&mut saved_ovs),
+                                                );
+                                                self.images_enabled = saved_en;
+                                                self.selected_overlay_id = saved_sel;
+                                                self.batch_items[b_idx].custom_overlays =
+                                                    Some((item_en, item_ovs));
+                                            }
+                                        }
+                                    } else {
+                                        self.render_images_controls(ui, ctx, running);
+                                    }
+                                }
                             } else {
                                 ui.label(theme::section_heading("ANIMATED EXPORT OPTIONS"));
                                 ui.add_space(6.0);
@@ -7688,6 +8107,329 @@ impl ClipatronApp {
             });
     }
 
+    fn clone_overlays_with_fresh_ids(
+        &mut self,
+        src: &[ImageOverlay],
+        ctx: &egui::Context,
+    ) -> Vec<ImageOverlay> {
+        let mut out = Vec::with_capacity(src.len());
+        for orig in src {
+            let new_id = self.next_overlay_id;
+            self.next_overlay_id += 1;
+            let mut copy = orig.clone();
+            copy.id = new_id;
+            let w = copy.image.width() as usize;
+            let h = copy.image.height() as usize;
+            let color_img = ColorImage::from_rgba_unmultiplied([w, h], copy.image.as_raw());
+            let tex = ctx.load_texture(
+                format!("image_overlay_{new_id}"),
+                color_img,
+                TextureOptions::LINEAR,
+            );
+            self.overlay_textures.insert(new_id, tex);
+            out.push(copy);
+        }
+        out
+    }
+
+    /// Interactive WYSIWYG preview of the inspected batch item's first frame with its effective
+    /// text caption and draggable image overlays.
+    fn render_batch_live_overlay_preview(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        item_idx: usize,
+        running: bool,
+    ) {
+        let item_id = self.batch_items[item_idx].id;
+        let thumb_info = self
+            .batch_preview_data
+            .as_ref()
+            .filter(|p| p.item_id == item_id)
+            .and_then(|p| p.thumbs.first().map(|t| (t.texture.id(), t.texture.size_vec2())));
+
+        let Some((frame_tex_id, frame_size)) = thumb_info else {
+            return;
+        };
+
+        let editing_custom_cap = self.batch_edit_per_item
+            && self.batch_items[item_idx].custom_caption.is_some();
+        let editing_custom_ovs = self.batch_edit_per_item
+            && self.batch_items[item_idx].custom_overlays.is_some();
+
+        // Effective caption (for preview rendering)
+        let eff_cap = self.batch_items[item_idx]
+            .custom_caption
+            .as_ref()
+            .unwrap_or(&self.caption)
+            .clone();
+
+        // Refresh cached caption preview texture for batch preview canvas
+        let vw = frame_size.x.round().max(32.0) as u32;
+        let vh = frame_size.y.round().max(32.0) as u32;
+        if !eff_cap.is_active() {
+            self.batch_caption_preview_key = None;
+            self.batch_caption_preview_texture = None;
+            self.batch_caption_preview_mode = CaptionMode::Off;
+        } else {
+            let key = eff_cap.render_key(vw, vh);
+            if self.batch_caption_preview_key != Some(key) {
+                let font = self.font_catalog.resolve_font(&eff_cap.font);
+                if let Some(rendered) = render_caption_image(&eff_cap, &font, vw, vh) {
+                    let rw = rendered.image.width() as usize;
+                    let rh = rendered.image.height() as usize;
+                    let img = ColorImage::from_rgba_unmultiplied([rw, rh], rendered.image.as_raw());
+                    match &mut self.batch_caption_preview_texture {
+                        Some(tex) => tex.set(img, TextureOptions::LINEAR),
+                        None => {
+                            self.batch_caption_preview_texture = Some(ctx.load_texture(
+                                "batch_live_caption_preview",
+                                img,
+                                TextureOptions::LINEAR,
+                            ));
+                        }
+                    }
+                    self.batch_caption_preview_mode = rendered.mode;
+                    self.batch_caption_preview_key = Some(key);
+                } else {
+                    self.batch_caption_preview_texture = None;
+                    self.batch_caption_preview_mode = CaptionMode::Off;
+                    self.batch_caption_preview_key = Some(key);
+                }
+            }
+        }
+
+        let (eff_img_enabled, eff_ovs_snapshot): (bool, Vec<ImageOverlay>) =
+            match &self.batch_items[item_idx].custom_overlays {
+                Some((en, ovs)) => (*en, ovs.clone()),
+                None => (self.images_enabled, self.overlays.clone()),
+            };
+
+        let banner_h_px = if self.batch_caption_preview_mode == CaptionMode::AboveContent {
+            self.batch_caption_preview_texture
+                .as_ref()
+                .map(|t| t.size()[1] as f32)
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let total_src_w = frame_size.x.max(1.0);
+        let total_src_h = frame_size.y.max(1.0) + banner_h_px;
+
+        let max_w = (ui.available_width() - 8.0).clamp(160.0, 380.0);
+        let max_h = 178.0;
+        let scale = (max_w / total_src_w).min(max_h / total_src_h).min(1.0);
+        let disp_w = (total_src_w * scale).max(40.0);
+        let disp_banner_h = banner_h_px * scale;
+        let disp_vid_h = (frame_size.y * scale).max(32.0);
+        let total_disp_h = disp_banner_h + disp_vid_h;
+
+        let mut next_free_text_pos: Option<(f32, f32)> = None;
+        let mut next_overlay_move: Option<(u64, f32, f32)> = None;
+        let mut clicked_ov_id: Option<u64> = None;
+
+        theme::well_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("LIVE PREVIEW")
+                        .monospace()
+                        .strong()
+                        .size(10.0)
+                        .color(theme::CYAN),
+                );
+                ui.label(
+                    RichText::new(truncate_middle(&self.batch_items[item_idx].display_name, 18))
+                        .monospace()
+                        .size(10.0)
+                        .color(theme::TEXT_SECONDARY),
+                );
+            });
+            ui.add_space(3.0);
+
+            let (outer_rect, _) = ui.allocate_exact_size(
+                Vec2::new(ui.available_width(), total_disp_h),
+                Sense::hover(),
+            );
+            let canvas_rect = egui::Rect::from_center_size(
+                outer_rect.center(),
+                Vec2::new(disp_w, total_disp_h),
+            );
+            let vid_rect = egui::Rect::from_min_size(
+                egui::pos2(canvas_rect.left(), canvas_rect.top() + disp_banner_h),
+                Vec2::new(disp_w, disp_vid_h),
+            );
+            let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+            let painter = ui.painter();
+
+            // 1) AboveContent banner
+            if disp_banner_h > 0.5 {
+                if let Some(cap_tex) = self.batch_caption_preview_texture.as_ref() {
+                    let cap_rect = egui::Rect::from_min_size(
+                        canvas_rect.min,
+                        Vec2::new(disp_w, disp_banner_h),
+                    );
+                    painter.image(cap_tex.id(), cap_rect, uv, Color32::WHITE);
+                }
+            }
+
+            // 2) Frame thumbnail on transparency checkerboard
+            paint_transparency_checkerboard(painter, vid_rect, 6.0);
+            painter.image(frame_tex_id, vid_rect, uv, Color32::WHITE);
+
+            // 3) Image overlays
+            if eff_img_enabled {
+                let clipped = painter.with_clip_rect(vid_rect);
+                let active_sel = if self.batch_edit_per_item {
+                    self.batch_selected_overlay_id
+                } else {
+                    self.selected_overlay_id
+                };
+                for ov in &eff_ovs_snapshot {
+                    if !ov.enabled || ov.opacity <= 0.005 {
+                        continue;
+                    }
+                    if let Some(tex) = self.overlay_textures.get(&ov.id) {
+                        let (lx, ty, dw, dh) =
+                            ov.rect_in_canvas(vid_rect.width(), vid_rect.height());
+                        let r = egui::Rect::from_min_size(
+                            egui::pos2(vid_rect.left() + lx, vid_rect.top() + ty),
+                            Vec2::new(dw, dh),
+                        );
+                        let alpha = (ov.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+                        clipped.image(tex.id(), r, uv, Color32::from_white_alpha(alpha));
+                        if active_sel == Some(ov.id) && !running {
+                            clipped.rect_stroke(
+                                r,
+                                CornerRadius::ZERO,
+                                Stroke::new(1.3_f32, theme::CYAN_BRIGHT),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 4) OnContent text overlay
+            if self.batch_caption_preview_mode == CaptionMode::OnContent {
+                if let Some(cap_tex) = self.batch_caption_preview_texture.as_ref() {
+                    painter.image(cap_tex.id(), vid_rect, uv, Color32::WHITE);
+                }
+            }
+
+            painter.rect_stroke(
+                canvas_rect,
+                CornerRadius::same(2),
+                Stroke::new(1.0_f32, theme::BORDER_DECK),
+                egui::StrokeKind::Inside,
+            );
+
+            // 5) Direct drag-to-move for images and free-position text!
+            let can_drag_img = !running
+                && eff_img_enabled
+                && eff_ovs_snapshot.iter().any(|o| o.enabled && o.opacity > 0.005)
+                && (!self.batch_edit_per_item || editing_custom_ovs);
+            let can_drag_txt = !running
+                && self.batch_caption_preview_mode == CaptionMode::OnContent
+                && eff_cap.free_position
+                && (!self.batch_edit_per_item || editing_custom_cap);
+
+            if can_drag_img || can_drag_txt {
+                let drag_resp = ui.interact(
+                    vid_rect,
+                    Id::new(("batch_live_preview_drag", item_id)),
+                    Sense::click_and_drag(),
+                );
+                if drag_resp.drag_started() {
+                    self.batch_dragging_overlay_id = None;
+                    self.batch_dragging_free_text = false;
+                    if let Some(pos) = ctx
+                        .input(|i| i.pointer.press_origin().or_else(|| i.pointer.interact_pos()))
+                    {
+                        let mut hit: Option<(u64, f32, f32)> = None;
+                        if can_drag_img {
+                            for ov in eff_ovs_snapshot.iter().rev() {
+                                if !ov.enabled || ov.opacity <= 0.005 {
+                                    continue;
+                                }
+                                let (lx, ty, dw, dh) =
+                                    ov.rect_in_canvas(vid_rect.width(), vid_rect.height());
+                                let r = egui::Rect::from_min_size(
+                                    egui::pos2(vid_rect.left() + lx, vid_rect.top() + ty),
+                                    Vec2::new(dw, dh),
+                                );
+                                if r.contains(pos) {
+                                    let nx = (pos.x - vid_rect.left()) / vid_rect.width().max(1.0);
+                                    let ny = (pos.y - vid_rect.top()) / vid_rect.height().max(1.0);
+                                    hit = Some((ov.id, nx - ov.pos_x, ny - ov.pos_y));
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some((oid, ox, oy)) = hit {
+                            self.batch_dragging_overlay_id = Some(oid);
+                            self.batch_drag_grab_offset = (ox, oy);
+                            clicked_ov_id = Some(oid);
+                        } else if can_drag_txt {
+                            self.batch_dragging_free_text = true;
+                        }
+                    }
+                }
+                if drag_resp.dragged() {
+                    if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                        let nx = (pos.x - vid_rect.left()) / vid_rect.width().max(1.0);
+                        let ny = (pos.y - vid_rect.top()) / vid_rect.height().max(1.0);
+                        if let Some(oid) = self.batch_dragging_overlay_id {
+                            let (ox, oy) = self.batch_drag_grab_offset;
+                            next_overlay_move = Some((
+                                oid,
+                                (nx - ox).clamp(-0.25, 1.25),
+                                (ny - oy).clamp(-0.25, 1.25),
+                            ));
+                        } else if self.batch_dragging_free_text {
+                            next_free_text_pos = Some((nx.clamp(0.0, 1.0), ny.clamp(0.0, 1.0)));
+                        }
+                    }
+                }
+                if drag_resp.drag_stopped() {
+                    self.batch_dragging_overlay_id = None;
+                    self.batch_dragging_free_text = false;
+                }
+            }
+        });
+
+        if let Some(oid) = clicked_ov_id {
+            if self.batch_edit_per_item {
+                self.batch_selected_overlay_id = Some(oid);
+            } else {
+                self.selected_overlay_id = Some(oid);
+            }
+        }
+        if let Some((oid, nx, ny)) = next_overlay_move {
+            if self.batch_edit_per_item {
+                if let Some((_, ovs)) = &mut self.batch_items[item_idx].custom_overlays {
+                    if let Some(ov) = ovs.iter_mut().find(|o| o.id == oid) {
+                        ov.pos_x = nx;
+                        ov.pos_y = ny;
+                    }
+                }
+            } else if let Some(ov) = self.overlays.iter_mut().find(|o| o.id == oid) {
+                ov.pos_x = nx;
+                ov.pos_y = ny;
+            }
+        }
+        if let Some((nx, ny)) = next_free_text_pos {
+            if self.batch_edit_per_item {
+                if let Some(cap) = &mut self.batch_items[item_idx].custom_caption {
+                    cap.pos_x = nx;
+                    cap.pos_y = ny;
+                }
+            } else {
+                self.caption.pos_x = nx;
+                self.caption.pos_y = ny;
+            }
+        }
+    }
+
     fn render_batch_inspector_panel(&mut self, ctx: &egui::Context) {
         let Some(sel_id) = self.batch_inspected_id else {
             return;
@@ -7695,18 +8437,24 @@ impl ClipatronApp {
         if self.batch_items.is_empty() {
             return;
         }
-        let Some(item) = self.batch_items.iter().find(|i| i.id == sel_id).cloned() else {
+        let Some(item_idx) = self.batch_items.iter().position(|i| i.id == sel_id) else {
             return;
         };
+        let item = self.batch_items[item_idx].clone();
+        let running = self.is_batch_running();
+        let batch_settings_ok = self.build_batch_settings().ok();
 
         let mut open_frame_manager_for: Option<u64> = None;
         let mut clicked_lightbox: Option<BatchLightboxState> = None;
+        let mut custom_name_buf = item.custom_output_name.clone();
+        let mut custom_name_changed = false;
+        let mut jump_edit_tab: Option<SideTab> = None;
 
         egui::TopBottomPanel::bottom("batch_inspector_panel")
             .resizable(true)
-            .default_height(212.0)
-            .min_height(152.0)
-            .max_height(380.0)
+            .default_height(228.0)
+            .min_height(162.0)
+            .max_height(400.0)
             .frame(
                 Frame::new()
                     .fill(theme::BG_VOID)
@@ -7762,8 +8510,111 @@ impl ClipatronApp {
                                         }
                                     }
 
-                                    if let Ok(settings) = self.build_batch_settings() {
-                                        if let Ok(out_p) = resolve_output_path(&item, &settings) {
+                                    // Quick per-item Text & Images edit buttons
+                                    ui.add_enabled_ui(!running, |ui| {
+                                        let txt_lbl = if item.has_custom_caption() {
+                                            "Edit Text*"
+                                        } else {
+                                            "Edit Text"
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(txt_lbl).size(10.5).color(
+                                                        if item.has_custom_caption() {
+                                                            theme::EMERALD_BRIGHT
+                                                        } else {
+                                                            theme::TEXT_PRIMARY
+                                                        },
+                                                    ),
+                                                )
+                                                .small(),
+                                            )
+                                            .on_hover_text(
+                                                "Customize text caption specifically for this item",
+                                            )
+                                            .clicked()
+                                        {
+                                            jump_edit_tab = Some(SideTab::Text);
+                                        }
+
+                                        let img_lbl = if item.has_custom_overlays() {
+                                            "Edit Images*"
+                                        } else {
+                                            "Edit Images"
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(img_lbl).size(10.5).color(
+                                                        if item.has_custom_overlays() {
+                                                            theme::EMERALD_BRIGHT
+                                                        } else {
+                                                            theme::TEXT_PRIMARY
+                                                        },
+                                                    ),
+                                                )
+                                                .small(),
+                                            )
+                                            .on_hover_text(
+                                                "Customize image overlays specifically for this item",
+                                            )
+                                            .clicked()
+                                        {
+                                            jump_edit_tab = Some(SideTab::Images);
+                                        }
+                                    });
+                                });
+
+                                // Per-item custom output filename row
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("Output name:")
+                                            .size(11.0)
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
+                                    let default_hint = item.default_stem();
+                                    let ext = self.anim_format.extension();
+                                    ui.add_enabled_ui(!running, |ui| {
+                                        let resp = ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut custom_name_buf)
+                                                    .desired_width(170.0)
+                                                    .font(egui::TextStyle::Monospace)
+                                                    .hint_text(&default_hint),
+                                            )
+                                            .on_hover_text(
+                                                "Type a custom output filename for this item (leave blank to use default / name pattern)",
+                                            );
+                                        if resp.changed() {
+                                            custom_name_changed = true;
+                                        }
+                                        ui.label(
+                                            RichText::new(format!(".{ext}"))
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(theme::TEXT_MUTED),
+                                        );
+                                        if !custom_name_buf.is_empty()
+                                            && ui
+                                                .small_button("×")
+                                                .on_hover_text("Reset to automatic filename")
+                                                .clicked()
+                                        {
+                                            custom_name_buf.clear();
+                                            custom_name_changed = true;
+                                        }
+                                    });
+
+                                    if let Some(settings) = &batch_settings_ok {
+                                        let mut preview_item = item.clone();
+                                        preview_item.custom_output_name = custom_name_buf.clone();
+                                        if let Ok(out_p) = resolve_output_path(
+                                            &preview_item,
+                                            settings,
+                                            Some(item_idx),
+                                        ) {
                                             let out_name = out_p
                                                 .file_name()
                                                 .map(|n| n.to_string_lossy().into_owned())
@@ -8140,6 +8991,34 @@ impl ClipatronApp {
                 );
             });
 
+        if custom_name_changed {
+            self.batch_items[item_idx].custom_output_name = custom_name_buf;
+        }
+        if let Some(tab) = jump_edit_tab {
+            self.side_tab = tab;
+            self.batch_edit_per_item = true;
+            match tab {
+                SideTab::Text => {
+                    if self.batch_items[item_idx].custom_caption.is_none() {
+                        let mut cap = self.caption.clone();
+                        if !cap.is_enabled() {
+                            cap.switch_mode(CaptionMode::AboveContent);
+                        }
+                        self.batch_items[item_idx].custom_caption = Some(cap);
+                        self.batch_caption_preview_key = None;
+                    }
+                }
+                SideTab::Images => {
+                    if self.batch_items[item_idx].custom_overlays.is_none() {
+                        let cloned =
+                            self.clone_overlays_with_fresh_ids(&self.overlays.clone(), ctx);
+                        self.batch_selected_overlay_id = cloned.last().map(|o| o.id);
+                        self.batch_items[item_idx].custom_overlays = Some((true, cloned));
+                    }
+                }
+                SideTab::Export => {}
+            }
+        }
         if let Some(id) = open_frame_manager_for {
             self.open_sequence_frame_manager(id, ctx);
         }
@@ -8317,18 +9196,47 @@ impl ClipatronApp {
                             return;
                         }
 
+                        let batch_settings_preview = self.build_batch_settings().ok();
+
                         // Fill 100% of remaining vertical space in CentralPanel (inspector sits cleanly below!)
                         ScrollArea::vertical()
                             .id_salt("batch_items_scroll")
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                for idx in visible_indices {
+                                for (vis_order, idx) in visible_indices.into_iter().enumerate() {
                                     let item_id = self.batch_items[idx].id;
                                     let is_inspected = self.batch_inspected_id == Some(item_id);
                                     let is_seq = self.batch_items[idx].is_sequence();
                                     let rel_path = self.batch_items[idx].rel_path.clone();
                                     let detail = self.batch_items[idx].detail_summary();
                                     let status = self.batch_items[idx].status.clone();
+                                    let has_custom_txt = self.batch_items[idx].has_custom_caption();
+                                    let custom_img_count = self.batch_items[idx]
+                                        .custom_overlays
+                                        .as_ref()
+                                        .map(|(en, ovs)| {
+                                            if *en {
+                                                ovs.iter().filter(|o| o.enabled).count()
+                                            } else {
+                                                0
+                                            }
+                                        });
+                                    let has_custom_name =
+                                        !self.batch_items[idx].custom_output_name.trim().is_empty();
+                                    let resolved_out_name = batch_settings_preview
+                                        .as_ref()
+                                        .and_then(|s| {
+                                            resolve_output_path(
+                                                &self.batch_items[idx],
+                                                s,
+                                                Some(vis_order),
+                                            )
+                                            .ok()
+                                        })
+                                        .and_then(|p| {
+                                            p.file_name()
+                                                .map(|n| n.to_string_lossy().into_owned())
+                                        });
                                     let seq_counts = self.batch_items[idx].sequence_frame_counts();
                                     let anim_fmt_label = match &self.batch_items[idx].kind {
                                         BatchItemKind::AnimatedImage { format_label, .. } => {
@@ -8458,6 +9366,62 @@ impl ClipatronApp {
                                                             theme::TEXT_SECONDARY
                                                         }),
                                                 );
+
+                                                if let Some(out_name) = &resolved_out_name {
+                                                    if has_custom_name
+                                                        || !self
+                                                            .batch_name_template
+                                                            .trim()
+                                                            .is_empty()
+                                                    {
+                                                        ui.label(
+                                                            RichText::new(format!("→ {out_name}"))
+                                                                .monospace()
+                                                                .size(10.5)
+                                                                .color(if has_custom_name {
+                                                                    theme::EMERALD_BRIGHT
+                                                                } else {
+                                                                    theme::TEXT_SECONDARY
+                                                                }),
+                                                        );
+                                                    }
+                                                }
+
+                                                if has_custom_txt {
+                                                    Frame::new()
+                                                        .fill(theme::CYAN_DIM_BG)
+                                                        .stroke(Stroke::new(1.0_f32, theme::CYAN))
+                                                        .corner_radius(CornerRadius::same(3))
+                                                        .inner_margin(Margin::symmetric(4, 1))
+                                                        .show(ui, |ui| {
+                                                            ui.label(
+                                                                RichText::new("TXT")
+                                                                    .monospace()
+                                                                    .strong()
+                                                                    .size(9.5)
+                                                                    .color(theme::CYAN_BRIGHT),
+                                                            );
+                                                        });
+                                                }
+                                                if let Some(cnt) = custom_img_count {
+                                                    Frame::new()
+                                                        .fill(theme::EMERALD_FILL)
+                                                        .stroke(Stroke::new(
+                                                            1.0_f32,
+                                                            theme::EMERALD,
+                                                        ))
+                                                        .corner_radius(CornerRadius::same(3))
+                                                        .inner_margin(Margin::symmetric(4, 1))
+                                                        .show(ui, |ui| {
+                                                            ui.label(
+                                                                RichText::new(format!("IMG ({cnt})"))
+                                                                    .monospace()
+                                                                    .strong()
+                                                                    .size(9.5)
+                                                                    .color(theme::EMERALD_BRIGHT),
+                                                            );
+                                                        });
+                                                }
 
                                                 ui.with_layout(
                                                     Layout::right_to_left(Align::Center),

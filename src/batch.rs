@@ -100,6 +100,12 @@ pub struct BatchItem {
     pub rel_path: String,
     pub kind: BatchItemKind,
     pub status: BatchItemStatus,
+    /// Optional custom output filename stem typed by the user (empty = use default/template).
+    pub custom_output_name: String,
+    /// Optional per-item text caption override (`None` = inherit shared batch caption).
+    pub custom_caption: Option<CaptionConfig>,
+    /// Optional per-item image overlay override (`(enabled, overlays)`; `None` = inherit shared batch overlays).
+    pub custom_overlays: Option<(bool, Vec<ImageOverlay>)>,
 }
 
 impl BatchItem {
@@ -113,6 +119,43 @@ impl BatchItem {
 
     pub fn is_sequence(&self) -> bool {
         matches!(self.kind, BatchItemKind::ImageSequence { .. })
+    }
+
+    pub fn has_custom_caption(&self) -> bool {
+        self.custom_caption.is_some()
+    }
+
+    pub fn has_custom_overlays(&self) -> bool {
+        self.custom_overlays.is_some()
+    }
+
+    pub fn default_stem(&self) -> String {
+        match &self.kind {
+            BatchItemKind::Video { path, .. } | BatchItemKind::AnimatedImage { path, .. } => path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "clip".to_string()),
+            BatchItemKind::ImageSequence { .. } => self.display_name.clone(),
+        }
+    }
+
+    pub fn parent_folder_name(&self, root: &Path) -> String {
+        let p = match &self.kind {
+            BatchItemKind::Video { path, .. } | BatchItemKind::AnimatedImage { path, .. } => {
+                path.parent()
+            }
+            BatchItemKind::ImageSequence { dir, .. } => dir.parent(),
+        };
+        p.and_then(|d| d.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                root.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "batch".to_string())
     }
 
     pub fn matches_filter(&self, filter: BatchFilter) -> bool {
@@ -356,6 +399,9 @@ fn crawl_dir(
                 file_size_bytes: size,
             },
             status: BatchItemStatus::Idle,
+            custom_output_name: String::new(),
+            custom_caption: None,
+            custom_overlays: None,
         });
     }
 
@@ -388,6 +434,9 @@ fn crawl_dir(
                 format_label,
             },
             status: BatchItemStatus::Idle,
+            custom_output_name: String::new(),
+            custom_caption: None,
+            custom_overlays: None,
         });
     }
 
@@ -442,6 +491,9 @@ fn crawl_dir(
                 ext_summary,
             },
             status: BatchItemStatus::Idle,
+            custom_output_name: String::new(),
+            custom_caption: None,
+            custom_overlays: None,
         });
     }
 
@@ -463,6 +515,9 @@ pub struct BatchExportSettings {
     pub output_dir: Option<PathBuf>,
     pub mirror_subdirs: bool,
     pub overwrite_existing: bool,
+    /// Optional filename template supporting `{name}`, `{parent}`, `{index}`, `{format}`.
+    /// Empty or `"{name}"` uses default naming (overridden per item by `custom_output_name`).
+    pub name_template: String,
     pub speed: f64,
     pub format: AnimFormat,
     pub advanced: AnimAdvancedSettings,
@@ -581,7 +636,7 @@ fn run_batch_sync(
             continue;
         }
 
-        let output_path = match resolve_output_path(item, settings) {
+        let output_path = match resolve_output_path(item, settings, Some(idx)) {
             Ok(p) => p,
             Err(err) => {
                 failed += 1;
@@ -741,6 +796,17 @@ fn export_single_batch_item(
         }
     };
 
+    let resolved_caption = item
+        .custom_caption
+        .as_ref()
+        .unwrap_or(&settings.caption)
+        .clone();
+    let resolved_overlays = match &item.custom_overlays {
+        Some((true, ovs)) => ovs.clone(),
+        Some((false, _)) => Vec::new(),
+        None => settings.overlays.clone(),
+    };
+
     let req = AnimExportRequest {
         media,
         output_path: output_path.to_path_buf(),
@@ -756,8 +822,8 @@ fn export_single_batch_item(
         custom_width: settings.custom_width,
         custom_height: settings.custom_height,
         subtitle_track: None,
-        caption: settings.caption.clone(),
-        overlays: settings.overlays.clone(),
+        caption: resolved_caption,
+        overlays: resolved_overlays,
     };
 
     run_anim_export_sync(&req, avail, work_dir, cancel_flag, send)
@@ -804,51 +870,33 @@ fn escape_concat_path(path: &Path) -> String {
 pub fn resolve_output_path(
     item: &BatchItem,
     settings: &BatchExportSettings,
+    batch_index: Option<usize>,
 ) -> Result<PathBuf, String> {
     let ext = settings.format.extension();
 
-    let base_path = match (&settings.output_mode, &settings.output_dir) {
+    // 1) Resolve target directory
+    let target_dir: PathBuf = match (&settings.output_mode, &settings.output_dir) {
         (BatchOutputMode::SingleFolder, Some(out_dir)) => {
             if settings.mirror_subdirs {
                 match &item.kind {
                     BatchItemKind::Video { path, .. }
                     | BatchItemKind::AnimatedImage { path, .. } => {
                         let rel = path.strip_prefix(&settings.root_dir).unwrap_or(path);
-                        let mut p = out_dir.join(rel);
-                        p.set_extension(ext);
-                        p
+                        let parent = rel.parent().unwrap_or_else(|| Path::new(""));
+                        out_dir.join(parent)
                     }
                     BatchItemKind::ImageSequence { dir, .. } => {
                         let rel = dir.strip_prefix(&settings.root_dir).unwrap_or(dir);
                         if rel.as_os_str().is_empty() {
-                            out_dir.join(format!("{}.{ext}", sanitize_stem(&item.display_name)))
+                            out_dir.clone()
                         } else {
                             let parent = rel.parent().unwrap_or_else(|| Path::new(""));
-                            out_dir
-                                .join(parent)
-                                .join(format!("{}.{ext}", sanitize_stem(&item.display_name)))
+                            out_dir.join(parent)
                         }
                     }
                 }
             } else {
-                let flat_stem = match &item.kind {
-                    BatchItemKind::Video { path, .. }
-                    | BatchItemKind::AnimatedImage { path, .. } => {
-                        let rel = path.strip_prefix(&settings.root_dir).unwrap_or(path);
-                        let mut p = rel.to_path_buf();
-                        p.set_extension("");
-                        sanitize_rel_stem(&p)
-                    }
-                    BatchItemKind::ImageSequence { dir, .. } => {
-                        let rel = dir.strip_prefix(&settings.root_dir).unwrap_or(dir);
-                        if rel.as_os_str().is_empty() {
-                            sanitize_stem(&item.display_name)
-                        } else {
-                            sanitize_rel_stem(rel)
-                        }
-                    }
-                };
-                out_dir.join(format!("{flat_stem}.{ext}"))
+                out_dir.clone()
             }
         }
         (BatchOutputMode::SingleFolder, None) => {
@@ -856,46 +904,132 @@ pub fn resolve_output_path(
         }
         (BatchOutputMode::NextToSource, _) => match &item.kind {
             BatchItemKind::Video { path, .. } | BatchItemKind::AnimatedImage { path, .. } => {
-                let mut candidate = path.clone();
-                candidate.set_extension(ext);
-                // Never overwrite the source file itself (e.g. GIF -> GIF in place)
-                if candidate == *path {
-                    let stem = path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "clip".to_string());
-                    candidate = path.with_file_name(format!("{stem}_out.{ext}"));
-                }
-                candidate
+                path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf()
             }
             BatchItemKind::ImageSequence { dir, .. } => {
-                // Save `dir_a.gif` right beside folder `dir_a/` (or inside root if scanning root itself)
                 if dir == &settings.root_dir {
-                    dir.join(format!("{}.{ext}", sanitize_stem(&item.display_name)))
+                    dir.clone()
                 } else {
-                    let parent = dir.parent().unwrap_or(dir);
-                    parent.join(format!("{}.{ext}", sanitize_stem(&item.display_name)))
+                    dir.parent().unwrap_or(dir).to_path_buf()
                 }
             }
         },
     };
 
+    // 2) Resolve filename stem (per-item custom name > batch name template > default)
+    let custom_trim = item.custom_output_name.trim();
+    let tmpl_trim = settings.name_template.trim();
+
+    let stem = if !custom_trim.is_empty() {
+        let stripped = strip_matching_ext(custom_trim, ext);
+        sanitize_user_filename(stripped)
+    } else if !tmpl_trim.is_empty() && tmpl_trim != "{name}" {
+        let name_val = item.default_stem();
+        let parent_val = item.parent_folder_name(&settings.root_dir);
+        let idx_num = batch_index
+            .unwrap_or_else(|| item.id.saturating_sub(1) as usize)
+            + 1;
+        let idx_val = format!("{idx_num:02}");
+        let has_unique_token = tmpl_trim.contains("{name}") || tmpl_trim.contains("{index}");
+        let mut expanded = tmpl_trim
+            .replace("{name}", &name_val)
+            .replace("{parent}", &parent_val)
+            .replace("{index}", &idx_val)
+            .replace("{format}", ext);
+        if !has_unique_token {
+            expanded.push_str(&format!("_{idx_val}"));
+        }
+        let stripped = strip_matching_ext(&expanded, ext);
+        sanitize_user_filename(stripped)
+    } else {
+        let is_flat_single = matches!(settings.output_mode, BatchOutputMode::SingleFolder)
+            && !settings.mirror_subdirs;
+        if is_flat_single {
+            match &item.kind {
+                BatchItemKind::Video { path, .. } | BatchItemKind::AnimatedImage { path, .. } => {
+                    let rel = path.strip_prefix(&settings.root_dir).unwrap_or(path);
+                    let mut p = rel.to_path_buf();
+                    p.set_extension("");
+                    sanitize_rel_stem(&p)
+                }
+                BatchItemKind::ImageSequence { dir, .. } => {
+                    let rel = dir.strip_prefix(&settings.root_dir).unwrap_or(dir);
+                    if rel.as_os_str().is_empty() {
+                        sanitize_stem(&item.display_name)
+                    } else {
+                        sanitize_rel_stem(rel)
+                    }
+                }
+            }
+        } else {
+            match &item.kind {
+                BatchItemKind::Video { path, .. } | BatchItemKind::AnimatedImage { path, .. } => {
+                    path.file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "clip".to_string())
+                }
+                BatchItemKind::ImageSequence { .. } => sanitize_stem(&item.display_name),
+            }
+        }
+    };
+
+    let mut base_path = target_dir.join(format!("{stem}.{ext}"));
+
+    // Never overwrite the source file itself (e.g. GIF -> GIF in place)
+    let source_path = match &item.kind {
+        BatchItemKind::Video { path, .. } | BatchItemKind::AnimatedImage { path, .. } => Some(path),
+        BatchItemKind::ImageSequence { .. } => None,
+    };
+    if source_path.is_some_and(|sp| base_path == *sp) {
+        base_path = target_dir.join(format!("{stem}_out.{ext}"));
+    }
+
     if settings.overwrite_existing || !base_path.exists() {
         return Ok(base_path);
     }
 
-    let stem = base_path
+    let final_stem = base_path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "output".to_string());
     let parent = base_path.parent().unwrap_or_else(|| Path::new("."));
     for n in 1..=9999 {
-        let candidate = parent.join(format!("{stem}_{n}.{ext}"));
+        let candidate = parent.join(format!("{final_stem}_{n}.{ext}"));
         if !candidate.exists() {
             return Ok(candidate);
         }
     }
     Ok(base_path)
+}
+
+fn strip_matching_ext<'a>(raw: &'a str, ext: &str) -> &'a str {
+    let dot_ext = format!(".{ext}");
+    if raw.len() > dot_ext.len()
+        && raw[raw.len() - dot_ext.len()..].eq_ignore_ascii_case(&dot_ext)
+    {
+        &raw[..raw.len() - dot_ext.len()]
+    } else {
+        raw
+    }
+}
+
+/// Sanitize a user-typed filename stem while preserving readable spaces, dots, hyphens, and underscores.
+fn sanitize_user_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "clip".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn sanitize_stem(raw: &str) -> String {
@@ -1590,6 +1724,7 @@ mod tests {
             output_dir: Some(out_dir.clone()),
             mirror_subdirs: false,
             overwrite_existing: true,
+            name_template: String::new(),
             speed: 1.0,
             format: AnimFormat::Gif,
             advanced: AnimAdvancedSettings::from_preset(AnimFormat::Gif, QualityPreset::Medium, 10.0),
@@ -1757,6 +1892,7 @@ mod tests {
             output_dir: Some(out_dir.clone()),
             mirror_subdirs: false,
             overwrite_existing: true,
+            name_template: String::new(),
             speed: 1.0,
             format: AnimFormat::Gif,
             advanced: adv,
@@ -1800,5 +1936,111 @@ mod tests {
         let opaque_vid = probe_media(&out_dir.join("vids__clip.gif"), None, None, false)
             .expect("probe opaque clip.gif");
         assert_eq!((opaque_vid.width, opaque_vid.height), (160, 120));
+    }
+
+    #[test]
+    fn batch_custom_output_names_templates_and_per_item_text_and_images() {
+        use crate::caption::CaptionMode;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let seq_a = root.path().join("pack").join("alpha");
+        let seq_b = root.path().join("pack").join("beta");
+        let out_dir = root.path().join("named_out");
+        fs::create_dir_all(&seq_a).unwrap();
+        fs::create_dir_all(&seq_b).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        for dir in [&seq_a, &seq_b] {
+            for i in 1..=3u8 {
+                let img = RgbaImage::from_pixel(160, 120, Rgba([20, 20, 80 + i * 20, 255]));
+                img.save(dir.join(format!("{i}.png"))).unwrap();
+            }
+        }
+
+        let mut items = scan_directory(root.path()).expect("scan");
+        assert_eq!(items.len(), 2);
+
+        // Item 0 (alpha): custom filename + custom AboveContent text banner (increases height!)
+        items[0].custom_output_name = "my_hero_gif".to_string();
+        let mut cap_a = CaptionConfig::default();
+        cap_a.switch_mode(CaptionMode::AboveContent);
+        cap_a.caption_text = "ALPHA CUSTOM".to_string();
+        items[0].custom_caption = Some(cap_a);
+
+        // Item 1 (beta): inherits template `{parent}_{name}_{index}` + custom bright green image overlay (no banner -> stays 120px tall!)
+        let green_ov = ImageOverlay {
+            id: 99,
+            name: "dot.png".to_string(),
+            path: root.path().join("dot.png"),
+            enabled: true,
+            pos_x: 0.5,
+            pos_y: 0.5,
+            scale: 0.6,
+            opacity: 1.0,
+            start_secs: None,
+            end_secs: None,
+            image: Arc::new(RgbaImage::from_pixel(40, 40, Rgba([20, 255, 40, 255]))),
+        };
+        items[1].custom_overlays = Some((true, vec![green_ov]));
+
+        let avail = AvailableEncoders::detect();
+        let settings = BatchExportSettings {
+            root_dir: root.path().to_path_buf(),
+            output_mode: BatchOutputMode::SingleFolder,
+            output_dir: Some(out_dir.clone()),
+            mirror_subdirs: false,
+            overwrite_existing: true,
+            name_template: "{parent}_{name}_{index}".to_string(),
+            speed: 1.0,
+            format: AnimFormat::Gif,
+            advanced: AnimAdvancedSettings::from_preset(AnimFormat::Gif, QualityPreset::Medium, 10.0),
+            resolution: ResolutionPreset::Original,
+            aspect_ratio: AspectRatioMode::Original,
+            custom_aspect: None,
+            aspect_fit: AspectFitMode::Crop,
+            custom_width: None,
+            custom_height: None,
+            caption: CaptionConfig::default(),
+            overlays: Vec::new(),
+        };
+
+        let work_dir = root.path().join("_work");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done_count = std::sync::Mutex::new((0usize, 0usize));
+        run_batch_sync(&items, &settings, &avail, &work_dir, &cancel, &|ev| {
+            if let BatchEvent::AllDone {
+                succeeded, failed, ..
+            } = ev
+            {
+                *done_count.lock().unwrap() = (succeeded, failed);
+            }
+        });
+
+        let (ok, err) = *done_count.lock().unwrap();
+        assert_eq!((ok, err), (2, 0));
+
+        // Verify custom filename for alpha + taller height from AboveContent banner
+        let p_alpha = out_dir.join("my_hero_gif.gif");
+        assert!(p_alpha.is_file(), "expected custom-named output {}", p_alpha.display());
+        let probed_a = probe_media(&p_alpha, None, None, false).expect("probe alpha");
+        assert_eq!(probed_a.width, 160);
+        assert!(
+            probed_a.height > 120,
+            "alpha should have per-item banner height > 120, got {}",
+            probed_a.height
+        );
+
+        // Verify template-named output for beta + no banner (120px tall) + green center pixel from per-item image overlay!
+        let p_beta = out_dir.join("pack_beta_02.gif");
+        assert!(p_beta.is_file(), "expected template-named output {}", p_beta.display());
+        let probed_b = probe_media(&p_beta, None, None, false).expect("probe beta");
+        assert_eq!((probed_b.width, probed_b.height), (160, 120));
+        let beta_img = image::open(&p_beta).expect("open beta gif").to_rgba8();
+        let center_px = beta_img.get_pixel(80, 60);
+        assert!(
+            center_px[1] > 180 && center_px[0] < 80,
+            "beta center pixel should be green from per-item image overlay, got {:?}",
+            center_px
+        );
     }
 }
