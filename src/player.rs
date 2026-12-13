@@ -146,12 +146,15 @@ impl PlaybackSession {
                 }
                 let seg = &segs_for_video[seg_idx];
                 let (_, seg_global_start, _) = spans[seg_idx];
-                let local_start = if seg_idx == first_idx {
+                let trimmed_offset = if seg_idx == first_idx {
                     first_local_t
                 } else {
                     0.0
                 };
+                let (seg_trim_start, _) = seg.resolved_trim_bounds();
                 let seg_dur = seg.duration_secs();
+                let rem_dur = (seg_dur - trimmed_offset).max(0.05);
+                let src_start = seg_trim_start + trimmed_offset;
 
                 if seg.is_still_image {
                     let fps = 30.0_f64;
@@ -160,7 +163,7 @@ impl PlaybackSession {
                     else {
                         continue;
                     };
-                    let mut local_t = local_start;
+                    let mut local_t = trimmed_offset;
                     while local_t < seg_dur - 1e-4 {
                         if v_stop.load(Ordering::Relaxed) {
                             break;
@@ -184,12 +187,14 @@ impl PlaybackSession {
                 v_cmd.args(["-v", "error", "-nostdin"]);
                 if crate::media::is_animated_image_codec(&seg.media.video_codec) {
                     v_cmd.arg("-i").arg(&seg.media.path);
-                    if local_start > 0.001 {
-                        v_cmd.args(["-ss", &format!("{local_start:.6}")]);
+                    if src_start > 0.001 {
+                        v_cmd.args(["-ss", &format!("{src_start:.6}")]);
                     }
+                    v_cmd.args(["-t", &format!("{rem_dur:.6}")]);
                 } else {
                     v_cmd
-                        .args(["-ss", &format!("{local_start:.6}")])
+                        .args(["-ss", &format!("{src_start:.6}")])
+                        .args(["-t", &format!("{rem_dur:.6}")])
                         .arg("-i")
                         .arg(&seg.media.path);
                 }
@@ -197,7 +202,7 @@ impl PlaybackSession {
                     &mut v_cmd,
                     &seg.media,
                     seg.subtitle_track,
-                    local_start,
+                    src_start,
                     preview_w,
                     preview_h,
                     Some(fps),
@@ -228,7 +233,7 @@ impl PlaybackSession {
                     if read_exact_or_eof(&mut v_stdout, &mut buf).is_err() {
                         break;
                     }
-                    let local_pts = local_start + (frame_idx as f64) / fps;
+                    let local_pts = trimmed_offset + (frame_idx as f64) / fps;
                     frame_idx += 1;
                     let frame = DecodedFrame {
                         pts_secs: seg_global_start + local_pts,
@@ -273,7 +278,8 @@ impl PlaybackSession {
                 continue;
             }
             let seg = &segments[*idx];
-            let local_start = (start_secs - *g_start).max(0.0);
+            let (seg_trim_start, _) = seg.resolved_trim_bounds();
+            let local_start = seg_trim_start + (start_secs - *g_start).max(0.0);
             let rem_dur = (*g_end - start_secs.max(*g_start)).max(0.05);
             let valid_track = if mute_video_audio || seg.is_still_image {
                 None
@@ -370,6 +376,7 @@ impl PlaybackSession {
                         if let Some(track_idx) = audio_slices[0].valid_track {
                             a_cmd
                                 .args(["-ss", &format!("{:.6}", audio_slices[0].local_start)])
+                                .args(["-t", &format!("{:.6}", audio_slices[0].rem_dur)])
                                 .arg("-i")
                                 .arg(&audio_slices[0].seg.media.path)
                                 .args(["-map", &format!("0:a:{track_idx}"), "-vn", "-sn"]);
@@ -1190,12 +1197,14 @@ impl VideoPlayer {
         else {
             return;
         };
-        let info = self.segments[seg_idx].media.clone();
+        let seg = &self.segments[seg_idx];
+        let src_ts = seg.source_timestamp_for_offset(local_ts);
+        let info = seg.media.clone();
         self.hover_worker.submit(ThumbRequest {
             media_gen: self.media_gen,
             bucket,
             info,
-            ts_secs: local_ts,
+            ts_secs: src_ts,
             thumb_w: self.thumb_w,
             thumb_h: self.thumb_h,
             ctx: ctx.clone(),
@@ -1613,6 +1622,7 @@ impl VideoPlayer {
             return;
         };
         let seg = &self.segments[seg_idx];
+        let src_ts = seg.source_timestamp_for_offset(local_ts);
         // Fast live scrubbing shares the current generation so every decoded frame renders
         // immediately as you drag, while explicit seeks/plays bump generation to discard stale frames.
         if !fast_scrub {
@@ -1622,7 +1632,7 @@ impl VideoPlayer {
         self.scrub_worker.submit(ScrubRequest {
             generation,
             info: seg.media.clone(),
-            ts_secs: local_ts,
+            ts_secs: src_ts,
             global_pts_secs: ts_secs,
             preview_w: self.preview_w,
             preview_h: self.preview_h,

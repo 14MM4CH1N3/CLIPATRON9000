@@ -134,6 +134,7 @@ enum ClipboardItem {
 struct EditorSnapshot {
     trim_start_secs: f64,
     trim_end_secs: f64,
+    segment_trims: Vec<(u64, f64, Option<f64>, f64)>,
     source_audio: SourceAudioSettings,
     external_audios: Vec<ExternalAudioConfig>,
     mute_video_audio: bool,
@@ -308,6 +309,11 @@ pub struct ClipatronApp {
     segments: Vec<ClipSegment>,
     next_segment_id: u64,
     selected_segment_idx: usize,
+    seg_trim_synced_id: Option<u64>,
+    seg_trim_start_input: String,
+    seg_trim_start_valid: bool,
+    seg_trim_end_input: String,
+    seg_trim_end_valid: bool,
     scrubbing: bool,
     scrub_value: f64,
     was_playing_before_scrub: bool,
@@ -549,6 +555,11 @@ impl ClipatronApp {
             segments: Vec::new(),
             next_segment_id: 1,
             selected_segment_idx: 0,
+            seg_trim_synced_id: None,
+            seg_trim_start_input: "00:00.000".to_string(),
+            seg_trim_start_valid: true,
+            seg_trim_end_input: "00:00.000".to_string(),
+            seg_trim_end_valid: true,
             scrubbing: false,
             scrub_value: 0.0,
             was_playing_before_scrub: false,
@@ -1499,6 +1510,58 @@ impl ClipatronApp {
             progress: None,
         };
         self.active_load = Some(start_load(cleaned, job_dir, ctx.clone()));
+    }
+
+    fn refresh_selected_segment_trim_inputs(&mut self, force: bool) {
+        let Some(seg) = self.segments.get(self.selected_segment_idx) else {
+            self.seg_trim_synced_id = None;
+            return;
+        };
+        if !force && self.seg_trim_synced_id == Some(seg.id) {
+            return;
+        }
+        self.seg_trim_synced_id = Some(seg.id);
+        let (s, e) = seg.resolved_trim_bounds();
+        self.seg_trim_start_input = format_timestamp(s, true);
+        self.seg_trim_start_valid = true;
+        self.seg_trim_end_input = format_timestamp(e, true);
+        self.seg_trim_end_valid = true;
+    }
+
+    fn set_selected_segment_trim_start(&mut self, start_secs: f64, reformat: bool, ctx: &egui::Context) {
+        let idx = self.selected_segment_idx;
+        if idx >= self.segments.len() || self.segments[idx].is_still_image {
+            return;
+        }
+        let old_total = sequence_total_duration(&self.segments);
+        let raw_dur = self.segments[idx].media.duration_secs.max(0.05);
+        let (_, cur_end) = self.segments[idx].resolved_trim_bounds();
+        let clamped_s = start_secs.clamp(0.0, (cur_end - 0.05).max(0.0));
+        self.segments[idx].trim_start_secs = clamped_s;
+        if self.segments[idx].trim_end_secs.is_some_and(|e| e < clamped_s + 0.05) {
+            self.segments[idx].trim_end_secs = Some((clamped_s + 0.05).min(raw_dur));
+        }
+        self.seg_trim_start_valid = true;
+        if reformat {
+            self.refresh_selected_segment_trim_inputs(true);
+        }
+        self.sync_segments_after_edit(old_total, ctx);
+    }
+
+    fn set_selected_segment_trim_end(&mut self, end_secs: Option<f64>, reformat: bool, ctx: &egui::Context) {
+        let idx = self.selected_segment_idx;
+        if idx >= self.segments.len() || self.segments[idx].is_still_image {
+            return;
+        }
+        let old_total = sequence_total_duration(&self.segments);
+        let raw_dur = self.segments[idx].media.duration_secs.max(0.05);
+        let (cur_start, _) = self.segments[idx].resolved_trim_bounds();
+        self.segments[idx].trim_end_secs = end_secs.map(|e| e.clamp((cur_start + 0.05).min(raw_dur), raw_dur));
+        self.seg_trim_end_valid = true;
+        if reformat {
+            self.refresh_selected_segment_trim_inputs(true);
+        }
+        self.sync_segments_after_edit(old_total, ctx);
     }
 
     fn sync_segments_after_edit(&mut self, old_total: f64, ctx: &egui::Context) {
@@ -3168,6 +3231,11 @@ impl ClipatronApp {
         EditorSnapshot {
             trim_start_secs: self.trim_start_secs,
             trim_end_secs: self.trim_end_secs,
+            segment_trims: self
+                .segments
+                .iter()
+                .map(|s| (s.id, s.trim_start_secs, s.trim_end_secs, s.still_duration_secs))
+                .collect(),
             source_audio: self.source_audio.clone(),
             external_audios: self.external_audios.clone(),
             mute_video_audio: self.mute_video_audio,
@@ -3183,6 +3251,12 @@ impl ClipatronApp {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.trim_start_secs.to_bits().hash(&mut h);
         self.trim_end_secs.to_bits().hash(&mut h);
+        for s in &self.segments {
+            s.id.hash(&mut h);
+            s.trim_start_secs.to_bits().hash(&mut h);
+            s.trim_end_secs.map(|v| v.to_bits()).hash(&mut h);
+            s.still_duration_secs.to_bits().hash(&mut h);
+        }
         self.source_audio.volume.to_bits().hash(&mut h);
         self.source_audio.pitch_semitones.to_bits().hash(&mut h);
         self.source_audio.mute_regions.len().hash(&mut h);
@@ -3326,6 +3400,24 @@ impl ClipatronApp {
     }
 
     fn restore_editor_snapshot(&mut self, snap: EditorSnapshot, ctx: &egui::Context) {
+        let mut segs_changed = false;
+        for (sid, ts, te, sdur) in &snap.segment_trims {
+            if let Some(seg) = self.segments.iter_mut().find(|s| s.id == *sid) {
+                if (seg.trim_start_secs - *ts).abs() > 1e-6
+                    || seg.trim_end_secs != *te
+                    || (seg.still_duration_secs - *sdur).abs() > 1e-6
+                {
+                    seg.trim_start_secs = *ts;
+                    seg.trim_end_secs = *te;
+                    seg.still_duration_secs = *sdur;
+                    segs_changed = true;
+                }
+            }
+        }
+        if segs_changed {
+            self.player.set_segments(self.segments.clone(), ctx);
+            self.refresh_selected_segment_trim_inputs(true);
+        }
         self.trim_start_secs = snap.trim_start_secs;
         self.trim_end_secs = snap.trim_end_secs;
         self.trim_start_input = format_timestamp(self.trim_start_secs, true);
@@ -11387,8 +11479,9 @@ impl ClipatronApp {
                                                         } else {
                                                             "VID"
                                                         };
+                                                        let trim_mark = if seg.is_trimmed() { " [trim]" } else { "" };
                                                         let label = format!(
-                                                            "#{} [{}] {} ({:.1}s)",
+                                                            "#{} [{}] {} ({:.1}s){trim_mark}",
                                                             idx + 1,
                                                             kind,
                                                             truncate_middle(&seg.display_name(), 16),
@@ -11409,7 +11502,7 @@ impl ClipatronApp {
                                                                 .frame(false),
                                                             )
                                                             .on_hover_text(
-                                                                "Click to select clip for Audio/Subs tracks • Alt+Click to jump to clip start",
+                                                                "Click to select clip for per-clip Start/End trim & Audio/Subs tracks • Alt+Click to jump to clip start",
                                                             );
                                                         if btn.clicked() {
                                                             self.selected_segment_idx = idx;
@@ -11492,6 +11585,220 @@ impl ClipatronApp {
                                 let snapped = snap_to_exact_frame(t, self.player.fps())
                                     .clamp(0.0, self.player.duration_secs());
                                 self.player.seek_to(snapped, ctx);
+                            }
+
+                            // Per-clip Start / End trim bar for the selected clip when sequencing 2+ clips
+                            if self.segments.len() > 1 {
+                                self.refresh_selected_segment_trim_inputs(false);
+                                let sel_idx =
+                                    self.selected_segment_idx.min(self.segments.len() - 1);
+                                let sel_seg = &self.segments[sel_idx];
+                                let sel_is_still = sel_seg.is_still_image;
+                                let sel_raw_dur = sel_seg.media.duration_secs.max(0.05);
+                                let (sel_s, sel_e) = sel_seg.resolved_trim_bounds();
+                                let sel_is_trimmed = sel_seg.is_trimmed();
+                                let sel_span = sequence_spans(&self.segments)
+                                    .get(sel_idx)
+                                    .copied()
+                                    .unwrap_or((sel_idx, 0.0, sel_seg.duration_secs()));
+                                // Playhead's corresponding timestamp inside the selected clip's source file (if playhead is inside this clip)
+                                let playhead_in_sel_src = if displayed_pos >= sel_span.1 - 0.02
+                                    && displayed_pos <= sel_span.2 + 0.02
+                                {
+                                    Some(
+                                        (sel_s + (displayed_pos - sel_span.1).max(0.0))
+                                            .clamp(0.0, sel_raw_dur),
+                                    )
+                                } else {
+                                    None
+                                };
+
+                                if !sel_is_still {
+                                    ui.add_space(4.0);
+                                    let mut apply_start: Option<(f64, bool)> = None;
+                                    let mut apply_end: Option<(Option<f64>, bool)> = None;
+                                    let mut reset_full = false;
+                                    let mut jump_to_clip = false;
+
+                                    Frame::new()
+                                        .fill(theme::BG_WELL)
+                                        .stroke(Stroke::new(1.0_f32, theme::BORDER_WELL))
+                                        .corner_radius(CornerRadius::same(4))
+                                        .inner_margin(Margin::symmetric(8, 3))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                ui.label(
+                                                    RichText::new(format!("Clip #{} Trim", sel_idx + 1))
+                                                        .monospace()
+                                                        .strong()
+                                                        .size(10.5)
+                                                        .color(theme::AMBER),
+                                                );
+
+                                                ui.label(
+                                                    RichText::new("Start")
+                                                        .size(11.0)
+                                                        .color(theme::TEXT_SECONDARY),
+                                                );
+                                                let mut s_edit = egui::TextEdit::singleline(
+                                                    &mut self.seg_trim_start_input,
+                                                )
+                                                .desired_width(78.0)
+                                                .font(egui::TextStyle::Monospace)
+                                                .hint_text("00:00.000");
+                                                if !self.seg_trim_start_valid {
+                                                    s_edit = s_edit.text_color(theme::CRIMSON);
+                                                }
+                                                let s_resp = ui.add(s_edit).on_hover_text(
+                                                    "Start timestamp inside this clip's source file (MM:SS.mmm or seconds)",
+                                                );
+                                                if s_resp.changed() {
+                                                    match parse_timestamp(&self.seg_trim_start_input) {
+                                                        Ok(v) => {
+                                                            self.seg_trim_start_valid = true;
+                                                            apply_start = Some((v, false));
+                                                        }
+                                                        Err(_) => {
+                                                            self.seg_trim_start_valid = false;
+                                                        }
+                                                    }
+                                                }
+                                                if s_resp.lost_focus() {
+                                                    if let Ok(v) =
+                                                        parse_timestamp(&self.seg_trim_start_input)
+                                                    {
+                                                        apply_start = Some((v, true));
+                                                    }
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        playhead_in_sel_src.is_some(),
+                                                        egui::Button::new("Now").small(),
+                                                    )
+                                                    .on_hover_text(
+                                                        "Set this clip's Start to the current playhead position (scrub inside this clip first)",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    if let Some(t) = playhead_in_sel_src {
+                                                        apply_start = Some((t, true));
+                                                    }
+                                                }
+
+                                                ui.label(
+                                                    RichText::new("End")
+                                                        .size(11.0)
+                                                        .color(theme::TEXT_SECONDARY),
+                                                );
+                                                let mut e_edit = egui::TextEdit::singleline(
+                                                    &mut self.seg_trim_end_input,
+                                                )
+                                                .desired_width(78.0)
+                                                .font(egui::TextStyle::Monospace)
+                                                .hint_text(format_timestamp(sel_raw_dur, true));
+                                                if !self.seg_trim_end_valid {
+                                                    e_edit = e_edit.text_color(theme::CRIMSON);
+                                                }
+                                                let e_resp = ui.add(e_edit).on_hover_text(
+                                                    "End timestamp inside this clip's source file (MM:SS.mmm or seconds)",
+                                                );
+                                                if e_resp.changed() {
+                                                    let tr = self.seg_trim_end_input.trim();
+                                                    if tr.is_empty() {
+                                                        self.seg_trim_end_valid = true;
+                                                        apply_end = Some((None, false));
+                                                    } else {
+                                                        match parse_timestamp(tr) {
+                                                            Ok(v) => {
+                                                                self.seg_trim_end_valid = true;
+                                                                apply_end = Some((Some(v), false));
+                                                            }
+                                                            Err(_) => {
+                                                                self.seg_trim_end_valid = false;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if e_resp.lost_focus() {
+                                                    let tr = self.seg_trim_end_input.trim();
+                                                    if tr.is_empty() {
+                                                        apply_end = Some((None, true));
+                                                    } else if let Ok(v) = parse_timestamp(tr) {
+                                                        apply_end = Some((Some(v), true));
+                                                    }
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        playhead_in_sel_src.is_some(),
+                                                        egui::Button::new("Now").small(),
+                                                    )
+                                                    .on_hover_text(
+                                                        "Set this clip's End to the current playhead position (scrub inside this clip first)",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    if let Some(t) = playhead_in_sel_src {
+                                                        apply_end = Some((Some(t), true));
+                                                    }
+                                                }
+
+                                                if sel_is_trimmed
+                                                    && ui
+                                                        .small_button("Full")
+                                                        .on_hover_text("Reset this clip to its full untrimmed length")
+                                                        .clicked()
+                                                {
+                                                    reset_full = true;
+                                                }
+                                                if ui
+                                                    .small_button("Go")
+                                                    .on_hover_text("Jump playhead to start of this clip")
+                                                    .clicked()
+                                                {
+                                                    jump_to_clip = true;
+                                                }
+
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "{:.2}s / {:.2}s src",
+                                                                (sel_e - sel_s).max(0.0),
+                                                                sel_raw_dur
+                                                            ))
+                                                            .monospace()
+                                                            .size(10.0)
+                                                            .color(theme::TEXT_MUTED),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                        });
+
+                                    if reset_full {
+                                        let old_total = sequence_total_duration(&self.segments);
+                                        if let Some(seg) = self.segments.get_mut(sel_idx) {
+                                            seg.trim_start_secs = 0.0;
+                                            seg.trim_end_secs = None;
+                                        }
+                                        self.refresh_selected_segment_trim_inputs(true);
+                                        self.sync_segments_after_edit(old_total, ctx);
+                                    } else if let Some((v, reformat)) = apply_start {
+                                        self.set_selected_segment_trim_start(v, reformat, ctx);
+                                    } else if let Some((v, reformat)) = apply_end {
+                                        self.set_selected_segment_trim_end(v, reformat, ctx);
+                                    }
+                                    if jump_to_clip {
+                                        let snapped = snap_to_exact_frame(
+                                            sel_span.1,
+                                            self.player.fps(),
+                                        )
+                                        .clamp(0.0, self.player.duration_secs());
+                                        self.player.seek_to(snapped, ctx);
+                                    }
+                                }
                             }
                         }
 

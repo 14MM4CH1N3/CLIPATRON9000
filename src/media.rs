@@ -411,6 +411,10 @@ pub struct ClipSegment {
     pub media: MediaInfo,
     pub is_still_image: bool,
     pub still_duration_secs: f64,
+    /// Per-clip trim start inside `media` (seconds, default `0.0`).
+    pub trim_start_secs: f64,
+    /// Optional per-clip trim end inside `media` (seconds, `None` = full clip end).
+    pub trim_end_secs: Option<f64>,
     pub audio_track: Option<usize>,
     pub subtitle_track: Option<usize>,
 }
@@ -433,17 +437,47 @@ impl ClipSegment {
             media,
             is_still_image: is_still,
             still_duration_secs: still_dur,
+            trim_start_secs: 0.0,
+            trim_end_secs: None,
             audio_track: default_audio,
             subtitle_track: None,
         }
     }
 
-    pub fn duration_secs(&self) -> f64 {
+    /// Resolved `[start, end]` bounds inside this segment's own source media file.
+    pub fn resolved_trim_bounds(&self) -> (f64, f64) {
         if self.is_still_image {
-            self.still_duration_secs.max(0.1)
+            (0.0, self.still_duration_secs.max(0.1))
         } else {
-            self.media.duration_secs.max(0.05)
+            let raw = self.media.duration_secs.max(0.05);
+            let s = self.trim_start_secs.clamp(0.0, (raw - 0.05).max(0.0));
+            let e = self
+                .trim_end_secs
+                .unwrap_or(raw)
+                .clamp((s + 0.05).min(raw), raw);
+            (s, e)
         }
+    }
+
+    /// Map an offset inside this segment's active trimmed range `[0 .. duration_secs()]`
+    /// to the exact source media timestamp inside `self.media.path`.
+    pub fn source_timestamp_for_offset(&self, trimmed_offset_secs: f64) -> f64 {
+        let (s, e) = self.resolved_trim_bounds();
+        (s + trimmed_offset_secs.max(0.0)).min((e - 0.001).max(s))
+    }
+
+    pub fn is_trimmed(&self) -> bool {
+        if self.is_still_image {
+            return false;
+        }
+        let raw = self.media.duration_secs.max(0.05);
+        let (s, e) = self.resolved_trim_bounds();
+        s > 0.005 || e < raw - 0.005
+    }
+
+    pub fn duration_secs(&self) -> f64 {
+        let (s, e) = self.resolved_trim_bounds();
+        (e - s).max(0.05)
     }
 
     pub fn display_name(&self) -> &str {

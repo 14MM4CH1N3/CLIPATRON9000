@@ -845,16 +845,18 @@ pub(crate) fn resolve_active_clip_slices(
         if ov_e <= ov_s + 0.005 {
             continue;
         }
+        let (seg_trim_start, _) = eff_segs[idx].resolved_trim_bounds();
         out.push(ActiveClipSlice {
             seg: eff_segs[idx].clone(),
-            local_start: (ov_s - g_start).max(0.0),
+            local_start: seg_trim_start + (ov_s - g_start).max(0.0),
             local_dur: (ov_e - ov_s).max(0.05),
         });
     }
     if out.is_empty() && !eff_segs.is_empty() {
+        let (seg_trim_start, _) = eff_segs[0].resolved_trim_bounds();
         out.push(ActiveClipSlice {
             seg: eff_segs[0].clone(),
-            local_start: 0.0,
+            local_start: seg_trim_start,
             local_dur: (end_secs - start_secs).max(0.05),
         });
     }
@@ -4108,5 +4110,131 @@ mod tests {
         assert!(probed.duration_secs > 2.3 && probed.duration_secs < 3.3);
         assert!(probed.height > 180, "Above Video banner should expand output height");
         assert_eq!(probed.audio_tracks.len(), 1);
+    }
+
+    #[test]
+    fn exports_multiclip_with_separate_per_clip_start_and_end_times() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clip_a = dir.path().join("clip_a.mp4");
+        let clip_b = dir.path().join("clip_b.mp4");
+        let out_mp4 = dir.path().join("trimmed_seq.mp4");
+
+        let avail = AvailableEncoders::detect();
+        let enc = CodecPreset::H264
+            .resolve_video_encoder(&avail)
+            .unwrap_or("mpeg4");
+
+        // Clip A: 0..1s RED, 1..2s GREEN
+        let s1 = crate::platform::tool_command("ffmpeg")
+            .args([
+                "-y", "-v", "error", "-nostdin",
+                "-f", "lavfi", "-i", "color=c=red:s=160x90:r=24:d=1.0",
+                "-f", "lavfi", "-i", "color=c=green:s=160x90:r=24:d=1.0",
+                "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+                "-map", "[v]", "-c:v", enc, "-pix_fmt", "yuv420p",
+            ])
+            .arg(&clip_a)
+            .status()
+            .expect("gen clip_a");
+        assert!(s1.success());
+
+        // Clip B: 0..1s BLUE, 1..2s YELLOW
+        let s2 = crate::platform::tool_command("ffmpeg")
+            .args([
+                "-y", "-v", "error", "-nostdin",
+                "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=24:d=1.0",
+                "-f", "lavfi", "-i", "color=c=yellow:s=160x90:r=24:d=1.0",
+                "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+                "-map", "[v]", "-c:v", enc, "-pix_fmt", "yuv420p",
+            ])
+            .arg(&clip_b)
+            .status()
+            .expect("gen clip_b");
+        assert!(s2.success());
+
+        let ma = probe_media(&clip_a, None, None, false).expect("probe a");
+        let mb = probe_media(&clip_b, None, None, false).expect("probe b");
+
+        // Trim Clip 1 to [1.1..1.8] (0.7s of GREEN) and Clip 2 to [1.1..1.9] (0.8s of YELLOW)
+        let mut seg1 = ClipSegment::from_media(1, ma.clone());
+        seg1.trim_start_secs = 1.1;
+        seg1.trim_end_secs = Some(1.8);
+        assert!(seg1.is_trimmed());
+        assert!((seg1.duration_secs() - 0.7).abs() < 0.01);
+
+        let mut seg2 = ClipSegment::from_media(2, mb);
+        seg2.trim_start_secs = 1.1;
+        seg2.trim_end_secs = Some(1.9);
+        assert!(seg2.is_trimmed());
+        assert!((seg2.duration_secs() - 0.8).abs() < 0.01);
+
+        let segs = vec![seg1, seg2];
+        assert!((crate::media::sequence_total_duration(&segs) - 1.5).abs() < 0.02);
+
+        let slices = resolve_active_clip_slices(&segs, &ma, None, None, 0.0, 1.5);
+        assert_eq!(slices.len(), 2);
+        assert!((slices[0].local_start - 1.1).abs() < 0.01);
+        assert!((slices[0].local_dur - 0.7).abs() < 0.01);
+        assert!((slices[1].local_start - 1.1).abs() < 0.01);
+        assert!((slices[1].local_dur - 0.8).abs() < 0.01);
+
+        let req = ExportRequest {
+            media: ma,
+            segments: segs,
+            output_path: out_mp4,
+            start_secs: 0.0,
+            end_secs: 1.5,
+            speed: 1.0,
+            codec: CodecPreset::H264,
+            advanced: AdvancedExportSettings::from_preset(
+                CodecPreset::H264,
+                QualityPreset::Medium,
+                &avail,
+            ),
+            resolution: ResolutionPreset::Original,
+            aspect_ratio: AspectRatioMode::Original,
+            custom_aspect: None,
+            aspect_fit: AspectFitMode::Crop,
+            custom_width: None,
+            custom_height: None,
+            audio_track: None,
+            source_audio: SourceAudioSettings::default(),
+            external_audios: Vec::new(),
+            subtitle_track: None,
+            caption: CaptionConfig::default(),
+            overlays: Vec::new(),
+            effects: Vec::new(),
+            web_optimize: false,
+            target_size_mb: None,
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let noop = |_: ExportEvent| {};
+        let (path, bytes) =
+            run_export_sync(&req, &avail, dir.path(), &cancel, &noop).expect("export trimmed seq");
+        assert!(bytes > 500);
+        let probed = probe_media(&path, None, None, false).expect("probe trimmed seq");
+        assert!(
+            (probed.duration_secs - 1.5).abs() < 0.25,
+            "expected ~1.5s trimmed sequence, got {:.2}s",
+            probed.duration_secs
+        );
+
+        let sample_mid = |ts: f64| -> [u8; 3] {
+            let out = crate::platform::tool_command("ffmpeg")
+                .args(["-v", "error", "-nostdin", "-ss", &format!("{ts:.2}"), "-i"])
+                .arg(&path)
+                .args(["-frames:v", "1", "-c:v", "png", "-f", "image2pipe", "pipe:1"])
+                .output()
+                .expect("extract");
+            assert!(out.status.success());
+            let img = image::load_from_memory(&out.stdout).expect("decode").to_rgba8();
+            let px = img.get_pixel(img.width() / 2, img.height() / 2);
+            [px[0], px[1], px[2]]
+        };
+        let p_clip1 = sample_mid(0.3);
+        let p_clip2 = sample_mid(1.1);
+        assert!(p_clip1[1] > 100 && p_clip1[0] < 60, "Clip 1 trimmed portion should be GREEN, got {p_clip1:?}");
+        assert!(p_clip2[0] > 180 && p_clip2[1] > 180 && p_clip2[2] < 60, "Clip 2 trimmed portion should be YELLOW, got {p_clip2:?}");
     }
 }
