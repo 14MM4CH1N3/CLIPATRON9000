@@ -93,6 +93,7 @@ pub struct ClipatronApp {
     ext_audio_offset_valid: bool,
 
     // Multi-image overlays & live drag state
+    images_enabled: bool,
     overlays: Vec<ImageOverlay>,
     overlay_textures: HashMap<u64, TextureHandle>,
     next_overlay_id: u64,
@@ -195,6 +196,7 @@ impl ClipatronApp {
             external_audio: None,
             ext_audio_offset_input: "00:00.000".to_string(),
             ext_audio_offset_valid: true,
+            images_enabled: true,
             overlays: Vec::new(),
             overlay_textures: HashMap::new(),
             next_overlay_id: 1,
@@ -401,6 +403,7 @@ impl ClipatronApp {
         }
 
         if added_count > 0 {
+            self.images_enabled = true;
             self.side_tab = SideTab::Images;
         }
         if !errors.is_empty() {
@@ -707,7 +710,11 @@ impl ClipatronApp {
                     external_audio: self.external_audio.clone(),
                     subtitle_track: self.player.selected_subtitle_track(),
                     caption: self.caption.clone(),
-                    overlays: self.overlays.clone(),
+                    overlays: if self.images_enabled {
+                        self.overlays.clone()
+                    } else {
+                        Vec::new()
+                    },
                     web_optimize: self.export_web_optimize,
                     target_size_mb,
                 };
@@ -735,7 +742,11 @@ impl ClipatronApp {
                     custom_height,
                     subtitle_track: self.player.selected_subtitle_track(),
                     caption: self.caption.clone(),
-                    overlays: self.overlays.clone(),
+                    overlays: if self.images_enabled {
+                        self.overlays.clone()
+                    } else {
+                        Vec::new()
+                    },
                 };
                 self.active_export = Some(start_anim_export(
                     request,
@@ -1506,21 +1517,26 @@ impl ClipatronApp {
                             ui.separator();
                             ui.add_space(6.0);
 
-                            // ---- MODE TABS: EXPORT | TEXT [ON/OFF] | IMAGES ----
+                            // ---- MODE TABS: EXPORT | TEXT | IMAGES ----
                             ui.horizontal(|ui| {
-                                let toggle_w = 40.0;
-                                let tab_w = ((ui.available_width() - toggle_w - 22.0) / 3.0).max(58.0);
+                                let tab_w = ((ui.available_width() - 16.0) / 3.0).max(68.0);
                                 let export_selected = self.side_tab == SideTab::Export;
                                 let text_selected = self.side_tab == SideTab::Text;
                                 let images_selected = self.side_tab == SideTab::Images;
                                 let text_on = self.caption.is_enabled();
-                                let img_count = self.overlays.iter().filter(|o| o.enabled).count();
-                                let images_label = if img_count > 0 {
-                                    format!("Images ({img_count})")
+                                let active_img_count = if self.images_enabled {
+                                    self.overlays.iter().filter(|o| o.enabled).count()
+                                } else {
+                                    0
+                                };
+                                let images_on = active_img_count > 0;
+                                let images_label = if active_img_count > 0 {
+                                    format!("Images ({active_img_count})")
                                 } else {
                                     "Images".to_string()
                                 };
 
+                                // Export tab
                                 if ui
                                     .add(
                                         egui::Button::new(
@@ -1542,71 +1558,87 @@ impl ClipatronApp {
                                     self.side_tab = SideTab::Export;
                                 }
 
+                                // Text tab (highlighted green when turned ON)
+                                let (text_fill, text_stroke, text_fg) = if text_selected {
+                                    (
+                                        Color32::from_rgb(47, 111, 235),
+                                        if text_on {
+                                            Stroke::new(1.8_f32, Color32::from_rgb(66, 204, 122))
+                                        } else {
+                                            Stroke::NONE
+                                        },
+                                        Color32::WHITE,
+                                    )
+                                } else if text_on {
+                                    (
+                                        Color32::from_rgb(28, 86, 54),
+                                        Stroke::new(1.2_f32, Color32::from_rgb(56, 178, 108)),
+                                        Color32::from_rgb(220, 250, 232),
+                                    )
+                                } else {
+                                    (
+                                        Color32::from_rgb(34, 38, 48),
+                                        Stroke::NONE,
+                                        Color32::from_rgb(165, 174, 190),
+                                    )
+                                };
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new("Text").strong().color(if text_selected {
-                                                Color32::WHITE
-                                            } else {
-                                                Color32::from_rgb(165, 174, 190)
-                                            }),
+                                            RichText::new("Text").strong().color(text_fg),
                                         )
-                                        .fill(if text_selected {
-                                            Color32::from_rgb(47, 111, 235)
-                                        } else {
-                                            Color32::from_rgb(34, 38, 48)
-                                        })
-                                        .min_size(Vec2::new(tab_w - 8.0, 28.0)),
+                                        .fill(text_fill)
+                                        .stroke(text_stroke)
+                                        .min_size(Vec2::new(tab_w, 28.0)),
                                     )
+                                    .on_hover_text(if text_on {
+                                        "Text overlay is ON"
+                                    } else {
+                                        "Text overlay is OFF"
+                                    })
                                     .clicked()
                                 {
                                     self.side_tab = SideTab::Text;
                                 }
 
-                                let toggle_btn = ui.add_enabled(
-                                    !exporting,
-                                    egui::Button::new(
-                                        RichText::new(if text_on { "ON" } else { "OFF" })
-                                            .strong()
-                                            .size(11.0)
-                                            .color(if text_on {
-                                                Color32::WHITE
-                                            } else {
-                                                Color32::from_rgb(150, 158, 174)
-                                            }),
+                                // Images tab (highlighted green when turned ON with active image(s))
+                                let (img_fill, img_stroke, img_fg) = if images_selected {
+                                    (
+                                        Color32::from_rgb(47, 111, 235),
+                                        if images_on {
+                                            Stroke::new(1.8_f32, Color32::from_rgb(66, 204, 122))
+                                        } else {
+                                            Stroke::NONE
+                                        },
+                                        Color32::WHITE,
                                     )
-                                    .fill(if text_on {
-                                        Color32::from_rgb(38, 138, 82)
-                                    } else {
-                                        Color32::from_rgb(38, 42, 52)
-                                    })
-                                    .min_size(Vec2::new(toggle_w, 28.0)),
-                                );
-                                if toggle_btn
-                                    .on_hover_text("Toggle text overlay ON / OFF")
-                                    .clicked()
-                                {
-                                    self.caption.toggle_enabled();
-                                }
-
+                                } else if images_on {
+                                    (
+                                        Color32::from_rgb(28, 86, 54),
+                                        Stroke::new(1.2_f32, Color32::from_rgb(56, 178, 108)),
+                                        Color32::from_rgb(220, 250, 232),
+                                    )
+                                } else {
+                                    (
+                                        Color32::from_rgb(34, 38, 48),
+                                        Stroke::NONE,
+                                        Color32::from_rgb(165, 174, 190),
+                                    )
+                                };
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new(images_label).strong().color(
-                                                if images_selected {
-                                                    Color32::WHITE
-                                                } else {
-                                                    Color32::from_rgb(165, 174, 190)
-                                                },
-                                            ),
+                                            RichText::new(images_label).strong().color(img_fg),
                                         )
-                                        .fill(if images_selected {
-                                            Color32::from_rgb(47, 111, 235)
-                                        } else {
-                                            Color32::from_rgb(34, 38, 48)
-                                        })
-                                        .min_size(Vec2::new(tab_w + 8.0, 28.0)),
+                                        .fill(img_fill)
+                                        .stroke(img_stroke)
+                                        .min_size(Vec2::new(tab_w, 28.0)),
                                     )
+                                    .on_hover_text(if images_on {
+                                        "Image overlays are ON"
+                                    } else {
+                                        "Image overlays are OFF"
+                                    })
                                     .clicked()
                                 {
                                     self.side_tab = SideTab::Images;
@@ -2308,8 +2340,14 @@ impl ClipatronApp {
                                         Color32::from_rgb(186, 194, 208)
                                     }),
                             );
-                            let active_imgs = self.overlays.iter().filter(|o| o.enabled).count();
-                            let imgs_desc = if active_imgs == 0 {
+                            let active_imgs = if self.images_enabled {
+                                self.overlays.iter().filter(|o| o.enabled).count()
+                            } else {
+                                0
+                            };
+                            let imgs_desc = if !self.images_enabled && !self.overlays.is_empty() {
+                                "Off".to_string()
+                            } else if active_imgs == 0 {
                                 "None".to_string()
                             } else if active_imgs == 1 {
                                 "1 image overlay".to_string()
@@ -2542,13 +2580,54 @@ impl ClipatronApp {
         exporting: bool,
     ) {
         ui.add_enabled_ui(!exporting, |ui| {
-            ui.label(
-                RichText::new("IMAGE OVERLAYS")
-                    .strong()
-                    .size(12.0)
-                    .color(Color32::from_rgb(154, 163, 178)),
-            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("IMAGE OVERLAYS")
+                        .strong()
+                        .size(12.0)
+                        .color(Color32::from_rgb(154, 163, 178)),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let on = self.images_enabled;
+                    let toggle_btn = ui.add(
+                        egui::Button::new(
+                            RichText::new(if on { "ON" } else { "OFF" })
+                                .strong()
+                                .size(11.0)
+                                .color(if on {
+                                    Color32::WHITE
+                                } else {
+                                    Color32::from_rgb(150, 158, 174)
+                                }),
+                        )
+                        .fill(if on {
+                            Color32::from_rgb(38, 138, 82)
+                        } else {
+                            Color32::from_rgb(38, 42, 52)
+                        })
+                        .min_size(Vec2::new(46.0, 22.0)),
+                    );
+                    if toggle_btn
+                        .on_hover_text("Toggle image overlays ON / OFF")
+                        .clicked()
+                    {
+                        self.images_enabled = !self.images_enabled;
+                        if !self.images_enabled {
+                            self.dragging_overlay_id = None;
+                        }
+                    }
+                });
+            });
             ui.add_space(6.0);
+
+            if !self.images_enabled && !self.overlays.is_empty() {
+                ui.label(
+                    RichText::new("Image overlays are OFF (hidden in preview and export). Click ON above to enable.")
+                        .size(11.0)
+                        .color(Color32::from_rgb(186, 156, 118)),
+                );
+                ui.add_space(4.0);
+            }
 
             ui.horizontal(|ui| {
                 let add_btn = ui.add_enabled(
@@ -3230,18 +3309,47 @@ impl ClipatronApp {
         exporting: bool,
     ) {
         ui.add_enabled_ui(!exporting, |ui| {
-            ui.label(
-                RichText::new("TEXT OVERLAY")
-                    .strong()
-                    .size(12.0)
-                    .color(Color32::from_rgb(154, 163, 178)),
-            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("TEXT OVERLAY")
+                        .strong()
+                        .size(12.0)
+                        .color(Color32::from_rgb(154, 163, 178)),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let on = self.caption.is_enabled();
+                    let toggle_btn = ui.add(
+                        egui::Button::new(
+                            RichText::new(if on { "ON" } else { "OFF" })
+                                .strong()
+                                .size(11.0)
+                                .color(if on {
+                                    Color32::WHITE
+                                } else {
+                                    Color32::from_rgb(150, 158, 174)
+                                }),
+                        )
+                        .fill(if on {
+                            Color32::from_rgb(38, 138, 82)
+                        } else {
+                            Color32::from_rgb(38, 42, 52)
+                        })
+                        .min_size(Vec2::new(46.0, 22.0)),
+                    );
+                    if toggle_btn
+                        .on_hover_text("Toggle text overlay ON / OFF")
+                        .clicked()
+                    {
+                        self.caption.toggle_enabled();
+                    }
+                });
+            });
             ui.add_space(6.0);
 
-            // Mode selector: Off | Above Video | On Video
+            // Mode selector: Above Video | On Video
             let mut desired_mode = self.caption.mode;
             ui.horizontal(|ui| {
-                for mode in CaptionMode::ALL {
+                for mode in [CaptionMode::AboveContent, CaptionMode::OnContent] {
                     let selected = desired_mode == mode;
                     if ui
                         .selectable_label(selected, RichText::new(mode.label()).size(12.0))
@@ -3259,7 +3367,7 @@ impl ClipatronApp {
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(
-                        "Pick 'Above Video' to place a caption banner above the clip, or 'On Video' to overlay text directly on the footage.",
+                        "Text overlay is OFF. Click ON above or pick 'Above Video' / 'On Video' to enable it.",
                     )
                     .size(11.5)
                     .color(Color32::from_rgb(138, 146, 162)),
@@ -4145,64 +4253,66 @@ impl ClipatronApp {
                     // 3. Paint all enabled image overlays (clipped to video bounds to match export)
                     let hover_pos = ctx.input(|i| i.pointer.hover_pos());
                     let mut hovered_overlay_id: Option<u64> = None;
-                    if let Some(hp) = hover_pos {
-                        if vid_rect.contains(hp) {
-                            for ov in self.overlays.iter().rev() {
-                                if !ov.enabled || ov.opacity <= 0.005 {
-                                    continue;
+                    if self.images_enabled {
+                        if let Some(hp) = hover_pos {
+                            if vid_rect.contains(hp) {
+                                for ov in self.overlays.iter().rev() {
+                                    if !ov.enabled || ov.opacity <= 0.005 {
+                                        continue;
+                                    }
+                                    let (lx, ty, dw, dh) =
+                                        ov.rect_in_canvas(vid_rect.width(), vid_rect.height());
+                                    let r = egui::Rect::from_min_size(
+                                        egui::pos2(vid_rect.left() + lx, vid_rect.top() + ty),
+                                        Vec2::new(dw, dh),
+                                    );
+                                    if r.contains(hp) {
+                                        hovered_overlay_id = Some(ov.id);
+                                        break;
+                                    }
                                 }
+                            }
+                        }
+
+                        let clipped_painter = painter.with_clip_rect(vid_rect);
+                        for ov in &self.overlays {
+                            if !ov.enabled || ov.opacity <= 0.005 {
+                                continue;
+                            }
+                            if let Some(ov_tex) = self.overlay_textures.get(&ov.id) {
                                 let (lx, ty, dw, dh) =
                                     ov.rect_in_canvas(vid_rect.width(), vid_rect.height());
                                 let r = egui::Rect::from_min_size(
                                     egui::pos2(vid_rect.left() + lx, vid_rect.top() + ty),
                                     Vec2::new(dw, dh),
                                 );
-                                if r.contains(hp) {
-                                    hovered_overlay_id = Some(ov.id);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-
-                    let clipped_painter = painter.with_clip_rect(vid_rect);
-                    for ov in &self.overlays {
-                        if !ov.enabled || ov.opacity <= 0.005 {
-                            continue;
-                        }
-                        if let Some(ov_tex) = self.overlay_textures.get(&ov.id) {
-                            let (lx, ty, dw, dh) =
-                                ov.rect_in_canvas(vid_rect.width(), vid_rect.height());
-                            let r = egui::Rect::from_min_size(
-                                egui::pos2(vid_rect.left() + lx, vid_rect.top() + ty),
-                                Vec2::new(dw, dh),
-                            );
-                            let alpha = (ov.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
-                            clipped_painter.image(
-                                ov_tex.id(),
-                                r,
-                                uv,
-                                Color32::from_white_alpha(alpha),
-                            );
-
-                            let is_active = self.dragging_overlay_id == Some(ov.id)
-                                || (self.side_tab == SideTab::Images
-                                    && self.selected_overlay_id == Some(ov.id))
-                                || hovered_overlay_id == Some(ov.id);
-                            if is_active && !self.is_exporting() {
-                                let stroke_col = if self.dragging_overlay_id == Some(ov.id)
-                                    || self.selected_overlay_id == Some(ov.id)
-                                {
-                                    Color32::from_rgba_unmultiplied(79, 140, 255, 220)
-                                } else {
-                                    Color32::from_rgba_unmultiplied(180, 210, 255, 160)
-                                };
-                                clipped_painter.rect_stroke(
+                                let alpha = (ov.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+                                clipped_painter.image(
+                                    ov_tex.id(),
                                     r,
-                                    CornerRadius::ZERO,
-                                    Stroke::new(1.5_f32, stroke_col),
-                                    egui::StrokeKind::Inside,
+                                    uv,
+                                    Color32::from_white_alpha(alpha),
                                 );
+
+                                let is_active = self.dragging_overlay_id == Some(ov.id)
+                                    || (self.side_tab == SideTab::Images
+                                        && self.selected_overlay_id == Some(ov.id))
+                                    || hovered_overlay_id == Some(ov.id);
+                                if is_active && !self.is_exporting() {
+                                    let stroke_col = if self.dragging_overlay_id == Some(ov.id)
+                                        || self.selected_overlay_id == Some(ov.id)
+                                    {
+                                        Color32::from_rgba_unmultiplied(79, 140, 255, 220)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(180, 210, 255, 160)
+                                    };
+                                    clipped_painter.rect_stroke(
+                                        r,
+                                        CornerRadius::ZERO,
+                                        Stroke::new(1.5_f32, stroke_col),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
                             }
                         }
                     }
@@ -4215,8 +4325,10 @@ impl ClipatronApp {
                     }
 
                     // 5. Interactive hit-test & drag-to-move for image overlays and free-position text
+                    let has_visible_images = self.images_enabled
+                        && self.overlays.iter().any(|o| o.enabled && o.opacity > 0.005);
                     let can_drag_anything = !self.is_exporting()
-                        && (self.overlays.iter().any(|o| o.enabled && o.opacity > 0.005)
+                        && (has_visible_images
                             || (self.caption_preview_mode == CaptionMode::OnContent
                                 && self.caption.free_position));
 
@@ -4233,21 +4345,23 @@ impl ClipatronApp {
                             if let Some(pos) = ctx.input(|i| i.pointer.press_origin().or_else(|| i.pointer.interact_pos())) {
                                 // Hit-test overlays front-to-back first
                                 let mut hit_ov: Option<(u64, f32, f32)> = None;
-                                for ov in self.overlays.iter().rev() {
-                                    if !ov.enabled || ov.opacity <= 0.005 {
-                                        continue;
-                                    }
-                                    let (lx, ty, dw, dh) =
-                                        ov.rect_in_canvas(vid_rect.width(), vid_rect.height());
-                                    let r = egui::Rect::from_min_size(
-                                        egui::pos2(vid_rect.left() + lx, vid_rect.top() + ty),
-                                        Vec2::new(dw, dh),
-                                    );
-                                    if r.contains(pos) {
-                                        let norm_x = (pos.x - vid_rect.left()) / vid_rect.width().max(1.0);
-                                        let norm_y = (pos.y - vid_rect.top()) / vid_rect.height().max(1.0);
-                                        hit_ov = Some((ov.id, norm_x - ov.pos_x, norm_y - ov.pos_y));
-                                        break;
+                                if self.images_enabled {
+                                    for ov in self.overlays.iter().rev() {
+                                        if !ov.enabled || ov.opacity <= 0.005 {
+                                            continue;
+                                        }
+                                        let (lx, ty, dw, dh) =
+                                            ov.rect_in_canvas(vid_rect.width(), vid_rect.height());
+                                        let r = egui::Rect::from_min_size(
+                                            egui::pos2(vid_rect.left() + lx, vid_rect.top() + ty),
+                                            Vec2::new(dw, dh),
+                                        );
+                                        if r.contains(pos) {
+                                            let norm_x = (pos.x - vid_rect.left()) / vid_rect.width().max(1.0);
+                                            let norm_y = (pos.y - vid_rect.top()) / vid_rect.height().max(1.0);
+                                            hit_ov = Some((ov.id, norm_x - ov.pos_x, norm_y - ov.pos_y));
+                                            break;
+                                        }
                                     }
                                 }
 

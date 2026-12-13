@@ -20,12 +20,6 @@ pub enum CaptionMode {
 }
 
 impl CaptionMode {
-    pub const ALL: [CaptionMode; 3] = [
-        CaptionMode::Off,
-        CaptionMode::AboveContent,
-        CaptionMode::OnContent,
-    ];
-
     pub fn label(self) -> &'static str {
         match self {
             CaptionMode::Off => "Off",
