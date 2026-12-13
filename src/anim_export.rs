@@ -391,7 +391,16 @@ pub(crate) fn run_anim_export_sync(
         req.custom_height,
     );
 
-    let layers = prepare_visual_layers(&req.caption, &req.overlays, out_w, out_h, work_dir)?;
+    let layers = prepare_visual_layers(
+        &req.caption,
+        &req.overlays,
+        out_w,
+        out_h,
+        req.start_secs,
+        req.end_secs,
+        speed,
+        work_dir,
+    )?;
 
     match req.format {
         AnimFormat::Gif => run_gifski_export(
@@ -446,7 +455,7 @@ fn build_anim_video_graph(
     alpha_crop: Option<AlphaCropBox>,
     layers: &PreparedVisualLayers,
     banner_idx: Option<usize>,
-    overlay_idx: Option<usize>,
+    overlay_inputs: &[(usize, Option<(f64, f64)>)],
 ) -> String {
     let speed_changed = (speed - 1.0).abs() > 0.001;
     let resize_filter = build_resize_filter(
@@ -513,9 +522,16 @@ fn build_anim_video_graph(
     let mut parts = vec![base_chain];
     let mut cur = "[vbase]".to_string();
 
-    if let Some(ov_idx) = overlay_idx {
-        parts.push(format!("{cur}[{ov_idx}:v]overlay=0:0:format=auto[vov]"));
-        cur = "[vov]".to_string();
+    for (k, (ov_idx, window)) in overlay_inputs.iter().enumerate() {
+        let next_v = format!("[vov{k}]");
+        if let Some((t0, t1)) = window {
+            parts.push(format!(
+                "{cur}[{ov_idx}:v]overlay=0:0:format=auto:enable='between(t,{t0:.4},{t1:.4})'{next_v}"
+            ));
+        } else {
+            parts.push(format!("{cur}[{ov_idx}:v]overlay=0:0:format=auto{next_v}"));
+        }
+        cur = next_v;
     }
     if let Some(ban_idx) = banner_idx {
         parts.push(format!(
@@ -538,7 +554,7 @@ fn build_anim_video_graph(
 fn attach_visual_layer_inputs(
     cmd: &mut Command,
     layers: &PreparedVisualLayers,
-) -> (Option<usize>, Option<usize>) {
+) -> (Option<usize>, Vec<(usize, Option<(f64, f64)>)>) {
     let mut next_input: usize = 1;
     let banner_idx = if let Some(banner_path) = &layers.banner_png {
         cmd.args(["-loop", "1"]).arg("-i").arg(banner_path);
@@ -548,14 +564,14 @@ fn attach_visual_layer_inputs(
     } else {
         None
     };
-    let overlay_idx = if let Some(overlay_path) = &layers.overlay_png {
-        cmd.arg("-i").arg(overlay_path);
+    let mut overlay_inputs = Vec::new();
+    for layer in &layers.overlay_layers {
+        cmd.arg("-i").arg(&layer.png_path);
         let idx = next_input;
-        Some(idx)
-    } else {
-        None
-    };
-    (banner_idx, overlay_idx)
+        next_input += 1;
+        overlay_inputs.push((idx, layer.enable_window));
+    }
+    (banner_idx, overlay_inputs)
 }
 
 struct GifskiProgress<'a, F: Fn(ExportEvent) + Sync> {
@@ -643,7 +659,7 @@ fn run_gifski_export(
     }
     cmd.arg("-i").arg(&req.media.path);
 
-    let (banner_idx, overlay_idx) = attach_visual_layer_inputs(&mut cmd, layers);
+    let (banner_idx, overlay_inputs) = attach_visual_layer_inputs(&mut cmd, layers);
     let graph = build_anim_video_graph(
         req,
         speed,
@@ -651,7 +667,7 @@ fn run_gifski_export(
         alpha_crop,
         layers,
         banner_idx,
-        overlay_idx,
+        &overlay_inputs,
     );
     cmd.args([
         "-filter_complex",
@@ -834,7 +850,7 @@ fn build_ffmpeg_anim_command(
     }
     cmd.arg("-i").arg(&req.media.path);
 
-    let (banner_idx, overlay_idx) = attach_visual_layer_inputs(&mut cmd, layers);
+    let (banner_idx, overlay_inputs) = attach_visual_layer_inputs(&mut cmd, layers);
     let base_graph = build_anim_video_graph(
         req,
         speed,
@@ -842,7 +858,7 @@ fn build_ffmpeg_anim_command(
         alpha_crop,
         layers,
         banner_idx,
-        overlay_idx,
+        &overlay_inputs,
     );
     let adv = &req.advanced;
 

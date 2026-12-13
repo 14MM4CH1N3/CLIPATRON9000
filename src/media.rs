@@ -392,6 +392,30 @@ pub fn is_animated_image_codec(codec: &str) -> bool {
     matches!(codec, "gif" | "webp" | "apng")
 }
 
+/// Quickly probe the duration of an audio (or media) file in seconds using bundled `ffprobe`.
+pub fn probe_audio_duration(path: &Path) -> Option<f64> {
+    let output = crate::platform::tool_command("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=nw=1:nk=1",
+        ])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+}
+
 /// Pure-Rust GIF timing inspector: reads frame delays to get exact total duration and average FPS.
 fn probe_gif_timing(path: &Path) -> Option<(f64, f64)> {
     let file = File::open(path).ok()?;

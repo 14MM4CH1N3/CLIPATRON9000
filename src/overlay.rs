@@ -10,10 +10,12 @@ pub struct ImageOverlay {
     pub name: String,
     pub path: PathBuf,
     pub enabled: bool,
-    pub pos_x: f32,   // 0.0..=1.0 normalized center X on video
-    pub pos_y: f32,   // 0.0..=1.0 normalized center Y on video
-    pub scale: f32,   // width as fraction of video width (0.05..=2.0)
-    pub opacity: f32, // 0.0..=1.0
+    pub pos_x: f32,              // 0.0..=1.0 normalized center X on video
+    pub pos_y: f32,              // 0.0..=1.0 normalized center Y on video
+    pub scale: f32,              // width as fraction of video width (0.05..=2.0)
+    pub opacity: f32,            // 0.0..=1.0
+    pub start_secs: Option<f64>, // None = visible from start of clip
+    pub end_secs: Option<f64>,   // None = visible until end of clip
     pub image: Arc<RgbaImage>,
 }
 
@@ -38,8 +40,32 @@ impl ImageOverlay {
             pos_y: 0.5,
             scale: 0.30,
             opacity: 1.0,
+            start_secs: None,
+            end_secs: None,
             image: Arc::new(rgba),
         })
+    }
+
+    pub fn has_custom_timing(&self) -> bool {
+        self.start_secs.is_some() || self.end_secs.is_some()
+    }
+
+    /// Whether this image overlay should be shown at video timestamp `t_secs`.
+    pub fn is_visible_at(&self, t_secs: f64) -> bool {
+        if !self.enabled || self.opacity <= 0.005 {
+            return false;
+        }
+        if let Some(s) = self.start_secs {
+            if t_secs < s - 1e-4 {
+                return false;
+            }
+        }
+        if let Some(e) = self.end_secs {
+            if t_secs > e + 1e-4 {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn aspect(&self) -> f32 {
@@ -189,6 +215,8 @@ mod tests {
             pos_y: 0.5,
             scale: 0.25,
             opacity: 1.0,
+            start_secs: None,
+            end_secs: None,
             image: Arc::new(red),
         };
         let ov2 = ImageOverlay {
@@ -200,8 +228,14 @@ mod tests {
             pos_y: 0.5,
             scale: 0.25,
             opacity: 0.5,
+            start_secs: Some(1.0),
+            end_secs: Some(3.0),
             image: Arc::new(blue),
         };
+        assert!(ov1.is_visible_at(0.0));
+        assert!(!ov2.is_visible_at(0.5));
+        assert!(ov2.is_visible_at(1.5));
+        assert!(!ov2.is_visible_at(3.5));
 
         let combined =
             render_combined_overlay_frame(&[ov1, ov2], None, 200, 100).expect("combined frame");

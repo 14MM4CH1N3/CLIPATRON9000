@@ -254,25 +254,39 @@ pub enum ExternalAudioMode {
     Mix,
 }
 
-impl ExternalAudioMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            ExternalAudioMode::Replace => "Replace audio",
-            ExternalAudioMode::Mix => "Mix with video",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExternalAudioConfig {
+    pub id: u64,
     pub path: PathBuf,
     pub name: String,
+    pub enabled: bool,
     pub mode: ExternalAudioMode,
     pub volume: f32,
+    /// Start offset inside the external audio file itself (skip first N seconds of the file).
     pub offset_secs: f64,
-    /// Optional timestamp on the video timeline when the external audio begins playing.
-    /// `None` means it starts immediately at the beginning of the clip (`Start`).
+    /// Optional timestamp on the video timeline when this audio begins playing (`None` = clip start).
     pub play_at_secs: Option<f64>,
+    /// Optional timestamp on the video timeline when this audio stops playing (`None` = play full audio / clip end).
+    pub end_at_secs: Option<f64>,
+    /// Probed duration of the audio file itself (used for timeline bar sizing).
+    pub audio_duration_secs: Option<f64>,
+}
+
+impl ExternalAudioConfig {
+    /// Resolve the visual `[start, end]` span on a video timeline of `video_duration`.
+    pub fn resolved_timeline_span(&self, video_duration: f64) -> (f64, f64) {
+        let dur = video_duration.max(0.05);
+        let start = self.play_at_secs.unwrap_or(0.0).clamp(0.0, dur);
+        let default_end = match self.audio_duration_secs {
+            Some(ad) => (start + (ad - self.offset_secs).max(0.1)).min(dur),
+            None => dur,
+        };
+        let end = self
+            .end_at_secs
+            .unwrap_or(default_end)
+            .clamp((start + 0.05).min(dur), dur);
+        (start, end)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -701,7 +715,7 @@ pub struct ExportRequest {
     pub custom_width: Option<u32>,
     pub custom_height: Option<u32>,
     pub audio_track: Option<usize>,
-    pub external_audio: Option<ExternalAudioConfig>,
+    pub external_audios: Vec<ExternalAudioConfig>,
     pub subtitle_track: Option<usize>,
     pub caption: CaptionConfig,
     pub overlays: Vec<ImageOverlay>,
@@ -709,13 +723,19 @@ pub struct ExportRequest {
     pub target_size_mb: Option<f64>,
 }
 
-/// Pre-rendered PNG assets (optional top banner + optional combined image/on-video-text overlay).
+/// One pre-rendered RGBA PNG overlay layer with an optional clip-relative output visibility window.
+pub(crate) struct TimedOverlayLayer {
+    pub png_path: PathBuf,
+    pub enable_window: Option<(f64, f64)>,
+}
+
+/// Pre-rendered PNG assets (optional top banner + ordered image/on-video-text overlay layers).
 pub(crate) struct PreparedVisualLayers {
     pub out_w: u32,
     pub out_h: u32,
     pub final_h: u32,
     pub banner_png: Option<PathBuf>,
-    pub overlay_png: Option<PathBuf>,
+    pub overlay_layers: Vec<TimedOverlayLayer>,
 }
 
 pub(crate) fn prepare_visual_layers(
@@ -723,6 +743,9 @@ pub(crate) fn prepare_visual_layers(
     overlays: &[ImageOverlay],
     out_w: u32,
     out_h: u32,
+    clip_start_secs: f64,
+    clip_end_secs: f64,
+    speed: f64,
     work_dir: &Path,
 ) -> Result<PreparedVisualLayers, ExportError> {
     let mut final_h = out_h;
@@ -750,23 +773,88 @@ pub(crate) fn prepare_visual_layers(
         }
     }
 
-    let overlay_png = if let Some(combined) =
-        render_combined_overlay_frame(overlays, on_video_text_img.as_ref(), out_w, out_h)
-    {
-        let _ = fs::create_dir_all(work_dir);
-        let path = work_dir.join("overlay_layer.png");
-        save_overlay_png(&combined, &path).map_err(ExportError::Message)?;
-        Some(path)
-    } else {
-        None
-    };
+    let speed = speed.clamp(0.25, 16.0);
+    let clip_dur = (clip_end_secs - clip_start_secs).max(0.05);
+    let out_dur = clip_dur / speed;
+
+    // Group consecutive visible image overlays that share the same output enable window
+    // so untimed overlays collapse into a single PNG while timed overlays preserve exact z-order.
+    let mut groups: Vec<(Option<(f64, f64)>, Vec<ImageOverlay>)> = Vec::new();
+    for ov in overlays {
+        if !ov.enabled || ov.opacity <= 0.005 {
+            continue;
+        }
+        let window = if ov.has_custom_timing() {
+            let s = ov.start_secs.unwrap_or(clip_start_secs).max(clip_start_secs);
+            let e = ov.end_secs.unwrap_or(clip_end_secs).min(clip_end_secs);
+            if e <= s + 0.005 {
+                continue; // Outside exported clip range
+            }
+            let t0 = ((s - clip_start_secs) / speed).clamp(0.0, out_dur);
+            let t1 = ((e - clip_start_secs) / speed).clamp(0.0, out_dur);
+            if t0 <= 0.002 && t1 >= out_dur - 0.002 {
+                None
+            } else {
+                Some((t0, t1))
+            }
+        } else {
+            None
+        };
+
+        let same_as_last = groups.last().is_some_and(|(last_w, _)| match (last_w, window) {
+            (None, None) => true,
+            (Some((a0, a1)), Some((b0, b1))) => (a0 - b0).abs() < 1e-4 && (a1 - b1).abs() < 1e-4,
+            _ => false,
+        });
+        if same_as_last {
+            if let Some((_, list)) = groups.last_mut() {
+                list.push(ov.clone());
+            }
+        } else {
+            groups.push((window, vec![ov.clone()]));
+        }
+    }
+
+    let mut overlay_layers: Vec<TimedOverlayLayer> = Vec::new();
+    let mut text_consumed = false;
+    let total_groups = groups.len();
+    for (idx, (window, group_ovs)) in groups.into_iter().enumerate() {
+        let attach_text = idx + 1 == total_groups && window.is_none() && on_video_text_img.is_some();
+        let text_ref = if attach_text {
+            text_consumed = true;
+            on_video_text_img.as_ref()
+        } else {
+            None
+        };
+        if let Some(combined) = render_combined_overlay_frame(&group_ovs, text_ref, out_w, out_h) {
+            let _ = fs::create_dir_all(work_dir);
+            let path = work_dir.join(format!("overlay_layer_{idx}.png"));
+            save_overlay_png(&combined, &path).map_err(ExportError::Message)?;
+            overlay_layers.push(TimedOverlayLayer {
+                png_path: path,
+                enable_window: window,
+            });
+        }
+    }
+
+    if !text_consumed {
+        if let Some(text_img) = on_video_text_img.as_ref() {
+            let _ = fs::create_dir_all(work_dir);
+            let path = work_dir.join("overlay_text_layer.png");
+            save_overlay_png(text_img, &path).map_err(ExportError::Message)?;
+            overlay_layers.push(TimedOverlayLayer {
+                png_path: path,
+                enable_window: None,
+            });
+        }
+    }
 
     Ok(PreparedVisualLayers {
         out_w,
         out_h,
         final_h,
         banner_png,
-        overlay_png,
+        overlay_layers,
     })
 }
 
@@ -1003,11 +1091,12 @@ fn run_export_sync(
         .resolve_video_encoder(avail)
         .map_err(ExportError::Message)?;
 
+    let enabled_ext_audios = req.external_audios.iter().any(|e| e.enabled);
     let has_audio = req
         .audio_track
         .filter(|&i| i < req.media.audio_tracks.len())
         .is_some()
-        || req.external_audio.is_some();
+        || enabled_ext_audios;
 
     let use_target_size = req.web_optimize
         && req.target_size_mb.is_some_and(|mb| mb > 0.0)
@@ -1035,7 +1124,16 @@ fn run_export_sync(
         req.custom_height,
     );
 
-    let layers = prepare_visual_layers(&req.caption, &req.overlays, out_w, out_h, pass_log_dir)?;
+    let layers = prepare_visual_layers(
+        &req.caption,
+        &req.overlays,
+        out_w,
+        out_h,
+        req.start_secs,
+        req.end_secs,
+        speed,
+        pass_log_dir,
+    )?;
 
     if let (Some(budget), true) = (budget, supports_two_pass) {
         let _ = fs::create_dir_all(pass_log_dir);
@@ -1146,50 +1244,62 @@ fn build_ffmpeg_command(
         None
     };
 
-    let overlay_idx = if let Some(overlay_path) = &layers.overlay_png {
-        cmd.arg("-i").arg(overlay_path);
+    let mut overlay_inputs: Vec<(usize, Option<(f64, f64)>)> = Vec::new();
+    for layer in &layers.overlay_layers {
+        cmd.arg("-i").arg(&layer.png_path);
         let idx = next_input;
         next_input += 1;
-        Some(idx)
-    } else {
-        None
-    };
+        overlay_inputs.push((idx, layer.enable_window));
+    }
 
     let is_pass1 = matches!(two_pass, Some((1, _)));
     let output_duration = (clip_duration / speed).max(0.05);
 
-    // Compute how the optional external audio aligns inside [req.start_secs, req.end_secs]
-    let mut ext_delay_ms: u64 = 0;
-    let mut ext_after_clip_end = false;
-    let ext_audio_idx = if !is_pass1 {
-        if let Some(ext) = &req.external_audio {
-            let anchor = ext.play_at_secs.unwrap_or(req.start_secs).max(0.0);
-            let rel_delay_src = anchor - req.start_secs;
-            if rel_delay_src >= clip_duration - 0.005 {
-                ext_after_clip_end = true;
-                None
-            } else {
-                let (ext_seek, ext_read_dur) = if rel_delay_src > 0.0005 {
-                    ext_delay_ms = ((rel_delay_src / speed) * 1000.0).round().max(0.0) as u64;
-                    (ext.offset_secs.max(0.0), (clip_duration - rel_delay_src).max(0.05))
-                } else {
-                    let pre_elapsed = (-rel_delay_src).max(0.0);
-                    ((ext.offset_secs + pre_elapsed).max(0.0), clip_duration)
-                };
-                cmd.args(["-ss", &format!("{ext_seek:.6}")])
-                    .args(["-t", &format!("{ext_read_dur:.6}")])
-                    .arg("-i")
-                    .arg(&ext.path);
-                let idx = next_input;
-                next_input += 1;
-                Some(idx)
+    // Attach all enabled external audio tracks that overlap [req.start_secs, req.end_secs].
+    let enabled_exts: Vec<&ExternalAudioConfig> =
+        req.external_audios.iter().filter(|e| e.enabled).collect();
+    let mute_video_audio = enabled_exts
+        .iter()
+        .any(|e| e.mode == ExternalAudioMode::Replace);
+
+    struct AttachedExtAudio {
+        input_idx: usize,
+        volume: f32,
+        delay_ms: u64,
+    }
+    let mut attached_exts: Vec<AttachedExtAudio> = Vec::new();
+    if !is_pass1 {
+        for ext in &enabled_exts {
+            let track_start = ext.play_at_secs.unwrap_or(req.start_secs).max(0.0);
+            let track_end = ext
+                .end_at_secs
+                .map(|e| e.max(track_start))
+                .unwrap_or(req.end_secs);
+            let ov_start = track_start.max(req.start_secs);
+            let ov_end = track_end.min(req.end_secs);
+            if ov_end <= ov_start + 0.005 {
+                continue;
             }
-        } else {
-            None
+            let pre_elapsed = (ov_start - track_start).max(0.0);
+            let ext_seek = (ext.offset_secs + pre_elapsed).max(0.0);
+            let ext_read_dur = (ov_end - ov_start).max(0.05);
+            let delay_ms = (((ov_start - req.start_secs).max(0.0) / speed) * 1000.0)
+                .round()
+                .max(0.0) as u64;
+
+            cmd.args(["-ss", &format!("{ext_seek:.6}")])
+                .args(["-t", &format!("{ext_read_dur:.6}")])
+                .arg("-i")
+                .arg(&ext.path);
+            let idx = next_input;
+            next_input += 1;
+            attached_exts.push(AttachedExtAudio {
+                input_idx: idx,
+                volume: ext.volume.clamp(0.0, 3.0),
+                delay_ms,
+            });
         }
-    } else {
-        None
-    };
+    }
     let _ = next_input;
 
     let speed_changed = (speed - 1.0).abs() > 0.001;
@@ -1197,16 +1307,11 @@ fn build_ffmpeg_command(
         .subtitle_track
         .and_then(|idx| req.media.subtitle_tracks.get(idx));
     let has_bitmap_sub = selected_sub.is_some_and(|t| t.is_bitmap_subtitle());
-    let has_visual_layers = banner_idx.is_some() || overlay_idx.is_some();
+    let has_visual_layers = banner_idx.is_some() || !overlay_inputs.is_empty();
     let valid_video_audio = req
         .audio_track
         .filter(|&i| i < req.media.audio_tracks.len());
-    let needs_complex_audio = ext_audio_idx.is_some()
-        || (ext_after_clip_end
-            && req
-                .external_audio
-                .as_ref()
-                .is_some_and(|e| e.mode == ExternalAudioMode::Replace));
+    let needs_complex_audio = !attached_exts.is_empty() || mute_video_audio;
 
     let use_filter_complex = has_visual_layers || has_bitmap_sub || needs_complex_audio;
 
@@ -1281,13 +1386,20 @@ fn build_ffmpeg_command(
         };
         fc_parts.push(base_chain);
 
-        // 2) Optional image + on-video text overlay
+        // 2) Optional image + on-video text overlays (supporting per-layer timing windows)
         let mut current_v = "[vbase]".to_string();
-        if let Some(ov_idx) = overlay_idx {
-            fc_parts.push(format!(
-                "{current_v}[{ov_idx}:v]overlay=0:0:format=auto[vov]"
-            ));
-            current_v = "[vov]".to_string();
+        for (layer_k, (ov_idx, window)) in overlay_inputs.iter().enumerate() {
+            let next_v = format!("[vov{layer_k}]");
+            if let Some((t0, t1)) = window {
+                fc_parts.push(format!(
+                    "{current_v}[{ov_idx}:v]overlay=0:0:format=auto:enable='between(t,{t0:.4},{t1:.4})'{next_v}"
+                ));
+            } else {
+                fc_parts.push(format!(
+                    "{current_v}[{ov_idx}:v]overlay=0:0:format=auto{next_v}"
+                ));
+            }
+            current_v = next_v;
         }
 
         // 3) Optional above-video caption banner
@@ -1298,12 +1410,13 @@ fn build_ffmpeg_command(
             current_v = "[vout]".to_string();
         }
 
-        // 4) Audio chain inside filter_complex
+        // 4) Multi-track audio chain inside filter_complex
         let mut mapped_audio_label: Option<String> = None;
         if !is_pass1 {
-            match (ext_audio_idx, &req.external_audio, valid_video_audio) {
-                (Some(e_idx), Some(ext), Some(v_track)) if ext.mode == ExternalAudioMode::Mix => {
-                    let vol = ext.volume.clamp(0.0, 3.0);
+            let keep_video_audio = !mute_video_audio && valid_video_audio.is_some();
+            if !attached_exts.is_empty() {
+                let mut mix_labels: Vec<String> = Vec::new();
+                if let (true, Some(v_track)) = (keep_video_audio, valid_video_audio) {
                     let mut v_chain = format!(
                         "[0:a:{v_track}]aformat=sample_rates=48000:channel_layouts=stereo"
                     );
@@ -1311,61 +1424,56 @@ fn build_ffmpeg_command(
                         v_chain.push(',');
                         v_chain.push_str(&build_atempo_chain(speed));
                     }
-                    v_chain.push_str("[a0]");
+                    v_chain.push_str("[abase]");
+                    fc_parts.push(v_chain);
+                    mix_labels.push("[abase]".to_string());
+                } else {
+                    // Silent base bed of exact clip duration anchors amix so multiple spaced SFX tracks stay aligned.
+                    fc_parts.push(format!(
+                        "anullsrc=r=48000:cl=stereo:d={output_duration:.6}[abase]"
+                    ));
+                    mix_labels.push("[abase]".to_string());
+                }
 
+                for (k, att) in attached_exts.iter().enumerate() {
                     let mut e_chain = format!(
-                        "[{e_idx}:a:0]aformat=sample_rates=48000:channel_layouts=stereo,volume={vol:.3}"
+                        "[{}:a:0]aformat=sample_rates=48000:channel_layouts=stereo,volume={:.3}",
+                        att.input_idx, att.volume
                     );
                     if speed_changed {
                         e_chain.push(',');
                         e_chain.push_str(&build_atempo_chain(speed));
                     }
-                    if ext_delay_ms > 0 {
-                        e_chain.push_str(&format!(",adelay={ext_delay_ms}|{ext_delay_ms}"));
+                    if att.delay_ms > 0 {
+                        e_chain.push_str(&format!(",adelay={0}|{0}", att.delay_ms));
                     }
-                    e_chain.push_str("[a1]");
+                    let lbl = format!("[ae{k}]");
+                    e_chain.push_str(&lbl);
+                    fc_parts.push(e_chain);
+                    mix_labels.push(lbl);
+                }
 
+                let inputs_str = mix_labels.join("");
+                let n_inputs = mix_labels.len();
+                fc_parts.push(format!(
+                    "{inputs_str}amix=inputs={n_inputs}:duration=first:dropout_transition=0:normalize=0[aout]"
+                ));
+                mapped_audio_label = Some("[aout]".to_string());
+            } else if mute_video_audio {
+                fc_parts.push(format!(
+                    "anullsrc=r=48000:cl=stereo:d={output_duration:.6}[aout]"
+                ));
+                mapped_audio_label = Some("[aout]".to_string());
+            } else if let Some(v_track) = valid_video_audio {
+                if speed_changed {
                     fc_parts.push(format!(
-                        "{v_chain};{e_chain};[a0][a1]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
+                        "[0:a:{v_track}]{}[aout]",
+                        build_atempo_chain(speed)
                     ));
                     mapped_audio_label = Some("[aout]".to_string());
+                } else {
+                    mapped_audio_label = Some(format!("0:a:{v_track}"));
                 }
-                (Some(e_idx), Some(ext), _) => {
-                    let vol = ext.volume.clamp(0.0, 3.0);
-                    let mut chain = format!(
-                        "[{e_idx}:a:0]aformat=sample_rates=48000:channel_layouts=stereo,volume={vol:.3}"
-                    );
-                    if speed_changed {
-                        chain.push(',');
-                        chain.push_str(&build_atempo_chain(speed));
-                    }
-                    if ext_delay_ms > 0 {
-                        chain.push_str(&format!(",adelay={ext_delay_ms}|{ext_delay_ms}"));
-                    }
-                    chain.push_str(&format!(
-                        ",apad=whole_dur={output_duration:.6},atrim=duration={output_duration:.6}[aout]"
-                    ));
-                    fc_parts.push(chain);
-                    mapped_audio_label = Some("[aout]".to_string());
-                }
-                (None, Some(ext), _) if ext_after_clip_end && ext.mode == ExternalAudioMode::Replace => {
-                    fc_parts.push(format!(
-                        "anullsrc=r=48000:cl=stereo,atrim=duration={output_duration:.6}[aout]"
-                    ));
-                    mapped_audio_label = Some("[aout]".to_string());
-                }
-                (None, _, Some(v_track)) => {
-                    if speed_changed {
-                        fc_parts.push(format!(
-                            "[0:a:{v_track}]{}[aout]",
-                            build_atempo_chain(speed)
-                        ));
-                        mapped_audio_label = Some("[aout]".to_string());
-                    } else {
-                        mapped_audio_label = Some(format!("0:a:{v_track}"));
-                    }
-                }
-                _ => {}
             }
         }
 
@@ -1967,6 +2075,8 @@ mod tests {
             pos_y: 0.2,
             scale: 0.2,
             opacity: 0.9,
+            start_secs: None,
+            end_secs: None,
             image: Arc::new(image::RgbaImage::from_pixel(
                 32,
                 32,
@@ -1992,14 +2102,32 @@ mod tests {
             custom_width: None,
             custom_height: None,
             audio_track: Some(1),
-            external_audio: Some(ExternalAudioConfig {
-                path: ext_wav,
-                name: "ext_tone.wav".to_string(),
-                mode: ExternalAudioMode::Mix,
-                volume: 0.8,
-                offset_secs: 0.0,
-                play_at_secs: Some(1.5),
-            }),
+            external_audios: vec![
+                ExternalAudioConfig {
+                    id: 1,
+                    path: ext_wav.clone(),
+                    name: "ext_tone_1.wav".to_string(),
+                    enabled: true,
+                    mode: ExternalAudioMode::Mix,
+                    volume: 0.8,
+                    offset_secs: 0.0,
+                    play_at_secs: Some(1.2),
+                    end_at_secs: Some(1.8),
+                    audio_duration_secs: Some(4.0),
+                },
+                ExternalAudioConfig {
+                    id: 2,
+                    path: ext_wav,
+                    name: "ext_tone_2.wav".to_string(),
+                    enabled: true,
+                    mode: ExternalAudioMode::Mix,
+                    volume: 0.6,
+                    offset_secs: 0.2,
+                    play_at_secs: Some(2.0),
+                    end_at_secs: Some(2.8),
+                    audio_duration_secs: Some(4.0),
+                },
+            ],
             subtitle_track: Some(0),
             caption: {
                 let mut c = CaptionConfig::default();
@@ -2007,7 +2135,12 @@ mod tests {
                 c.caption_text = "WHEN THE BANNER EXPORT WORKS".to_string();
                 c
             },
-            overlays: vec![sample_ov],
+            overlays: vec![{
+                let mut timed_ov = sample_ov;
+                timed_ov.start_secs = Some(1.2);
+                timed_ov.end_secs = Some(2.4);
+                timed_ov
+            }],
             web_optimize: false,
             target_size_mb: None,
         };
@@ -2045,7 +2178,7 @@ mod tests {
             custom_width: None,
             custom_height: None,
             audio_track: Some(0),
-            external_audio: None,
+            external_audios: Vec::new(),
             subtitle_track: None,
             caption: {
                 let mut c = CaptionConfig::default();
@@ -2087,7 +2220,7 @@ mod tests {
                 custom_width: None,
                 custom_height: None,
                 audio_track: Some(0),
-                external_audio: None,
+                external_audios: Vec::new(),
                 subtitle_track: Some(0),
                 caption: CaptionConfig::default(),
                 overlays: Vec::new(),
@@ -2120,7 +2253,7 @@ mod tests {
                 custom_width: None,
                 custom_height: None,
                 audio_track: None,
-                external_audio: None,
+                external_audios: Vec::new(),
                 subtitle_track: None,
                 caption: CaptionConfig::default(),
                 overlays: Vec::new(),
@@ -2221,7 +2354,7 @@ mod tests {
             custom_width: None,
             custom_height: None,
             audio_track: None,
-            external_audio: None,
+            external_audios: Vec::new(),
             subtitle_track: None,
             caption: {
                 let mut c = CaptionConfig::default();
@@ -2240,5 +2373,144 @@ mod tests {
         assert_eq!(probed.width % 2, 0);
         assert_eq!(probed.height % 2, 0);
         assert!(probed.duration_secs > 0.7 && probed.duration_secs < 1.35);
+    }
+
+    #[test]
+    fn exports_multi_audio_regions_and_timed_image_overlay_visibility() {
+        let avail = AvailableEncoders::detect();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_video = dir.path().join("dark.mp4");
+        let sfx1 = dir.path().join("sfx1.wav");
+        let sfx2 = dir.path().join("sfx2.wav");
+
+        // Solid dark blue 2.4s video
+        let st = crate::platform::tool_command("ffmpeg")
+            .args([
+                "-y", "-v", "error",
+                "-f", "lavfi", "-i", "color=c=0x101830:s=160x120:r=15:d=2.4",
+                "-c:v", "mpeg4", "-pix_fmt", "yuv420p",
+            ])
+            .arg(&src_video)
+            .status()
+            .expect("gen dark video");
+        assert!(st.success());
+
+        for (p, freq) in [(&sfx1, 440), (&sfx2, 880)] {
+            let st_a = crate::platform::tool_command("ffmpeg")
+                .args([
+                    "-y", "-v", "error",
+                    "-f", "lavfi", "-i", &format!("sine=frequency={freq}:duration=2"),
+                ])
+                .arg(p)
+                .status()
+                .expect("gen wav");
+            assert!(st_a.success());
+        }
+
+        let info = probe_media(&src_video, None, None, false).expect("probe dark");
+        // Bright red overlay visible ONLY between 0.8s and 1.6s on the video timeline!
+        let timed_red = ImageOverlay {
+            id: 1,
+            name: "red_popup.png".to_string(),
+            path: dir.path().join("red.png"),
+            enabled: true,
+            pos_x: 0.5,
+            pos_y: 0.5,
+            scale: 0.6,
+            opacity: 1.0,
+            start_secs: Some(0.8),
+            end_secs: Some(1.6),
+            image: std::sync::Arc::new(image::RgbaImage::from_pixel(
+                64,
+                64,
+                image::Rgba([255, 20, 20, 255]),
+            )),
+        };
+
+        let out_mp4 = dir.path().join("mini_editor.mp4");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let noop = |_ev: ExportEvent| {};
+        let req = ExportRequest {
+            media: info,
+            output_path: out_mp4,
+            start_secs: 0.0,
+            end_secs: 2.4,
+            speed: 1.0,
+            codec: CodecPreset::H264,
+            advanced: AdvancedExportSettings::from_preset(
+                CodecPreset::H264,
+                QualityPreset::High,
+                &avail,
+            ),
+            resolution: ResolutionPreset::Original,
+            aspect_ratio: AspectRatioMode::Original,
+            custom_aspect: None,
+            aspect_fit: AspectFitMode::Crop,
+            custom_width: None,
+            custom_height: None,
+            audio_track: None,
+            external_audios: vec![
+                ExternalAudioConfig {
+                    id: 1,
+                    path: sfx1,
+                    name: "sfx1.wav".to_string(),
+                    enabled: true,
+                    mode: ExternalAudioMode::Replace,
+                    volume: 0.9,
+                    offset_secs: 0.0,
+                    play_at_secs: Some(0.2),
+                    end_at_secs: Some(0.9),
+                    audio_duration_secs: Some(2.0),
+                },
+                ExternalAudioConfig {
+                    id: 2,
+                    path: sfx2,
+                    name: "sfx2.wav".to_string(),
+                    enabled: true,
+                    mode: ExternalAudioMode::Replace,
+                    volume: 0.9,
+                    offset_secs: 0.1,
+                    play_at_secs: Some(1.2),
+                    end_at_secs: Some(2.1),
+                    audio_duration_secs: Some(2.0),
+                },
+            ],
+            subtitle_track: None,
+            caption: CaptionConfig::default(),
+            overlays: vec![timed_red],
+            web_optimize: false,
+            target_size_mb: None,
+        };
+
+        let (path, bytes) =
+            run_export_sync(&req, &avail, dir.path(), &cancel, &noop).expect("mini editor export");
+        assert!(bytes > 0);
+        let probed = probe_media(&path, None, None, false).expect("probe out");
+        assert_eq!(probed.audio_tracks.len(), 1);
+        assert!((probed.duration_secs - 2.4).abs() < 0.35);
+
+        // Verify center pixel is dark at t=0.25s, bright RED at t=1.2s, and dark again at t=2.0s!
+        let sample_center_r = |ts: f64| -> u8 {
+            let out = crate::platform::tool_command("ffmpeg")
+                .args([
+                    "-v", "error", "-nostdin",
+                    "-ss", &format!("{ts:.2}"),
+                    "-i",
+                ])
+                .arg(&path)
+                .args(["-frames:v", "1", "-c:v", "png", "-f", "image2pipe", "pipe:1"])
+                .output()
+                .expect("extract frame");
+            assert!(out.status.success());
+            let img = image::load_from_memory(&out.stdout).expect("decode png").to_rgba8();
+            img.get_pixel(img.width() / 2, img.height() / 2)[0]
+        };
+
+        let r_before = sample_center_r(0.25);
+        let r_during = sample_center_r(1.20);
+        let r_after = sample_center_r(2.00);
+        assert!(r_before < 60, "overlay should be hidden at 0.25s, got R={r_before}");
+        assert!(r_during > 180, "overlay should be bright red at 1.20s, got R={r_during}");
+        assert!(r_after < 60, "overlay should be hidden again at 2.00s, got R={r_after}");
     }
 }
