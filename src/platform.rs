@@ -165,8 +165,8 @@ fn ensure_bundled_tools_extracted(compressed: &[u8]) -> Result<PathBuf, String> 
 
     let mut decoder = zstd::stream::read::Decoder::new(Cursor::new(compressed))
         .map_err(|e| format!("Failed initializing zstd decoder: {e}"))?;
-    // Allow long-distance matching up to 256 MB window (used to deduplicate shared libs across ffmpeg+ffprobe)
-    let _ = decoder.window_log_max(28);
+    // Allow long-distance matching up to 512 MB window (deduplicates shared libs across ffmpeg+ffprobe)
+    let _ = decoder.window_log_max(29);
 
     extract_one_binary(&mut decoder, &bin_dir, &ffmpeg_name)?;
     extract_one_binary(&mut decoder, &bin_dir, &ffprobe_name)?;

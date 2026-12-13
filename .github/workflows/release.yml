@@ -208,18 +208,18 @@ jobs:
             "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" .
 
       - name: Download & pack static full-codec FFmpeg (Windows x86_64)
-        shell: bash
+        shell: pwsh
         run: |
-          if ! command -v zstd >/dev/null 2>&1; then
-            choco install zstandard -y
-          fi
-          mkdir -p bundled_ffmpeg
-          curl -fSL -o bundled_ffmpeg/ffmpeg.zip \
+          if (-not (Get-Command zstd -ErrorAction SilentlyContinue)) {
+            choco install zstandard -y --no-progress
+          }
+          New-Item -ItemType Directory -Force -Path bundled_ffmpeg | Out-Null
+          curl.exe -fSL -o bundled_ffmpeg/ffmpeg.zip `
             "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
-          unzip -o -q bundled_ffmpeg/ffmpeg.zip -d bundled_ffmpeg
-          FFMPEG_BIN=$(find bundled_ffmpeg -type f -path '*/bin/ffmpeg.exe' | head -n 1)
-          FFPROBE_BIN=$(find bundled_ffmpeg -type f -path '*/bin/ffprobe.exe' | head -n 1)
-          python3 scripts/pack_ffmpeg.py "$FFMPEG_BIN" "$FFPROBE_BIN" bundled_ffmpeg/tools-win-x86_64.zst
+          Expand-Archive -Path bundled_ffmpeg/ffmpeg.zip -DestinationPath bundled_ffmpeg -Force
+          $ffmpeg = (Get-ChildItem -Path bundled_ffmpeg -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1).FullName
+          $ffprobe = (Get-ChildItem -Path bundled_ffmpeg -Recurse -Filter "ffprobe.exe" | Select-Object -First 1).FullName
+          python scripts/pack_ffmpeg.py "$ffmpeg" "$ffprobe" bundled_ffmpeg/tools-win-x86_64.zst
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable

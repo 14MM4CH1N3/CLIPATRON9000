@@ -23,6 +23,15 @@ def main() -> int:
             return 1
 
     zstd_bin = shutil.which("zstd")
+    if not zstd_bin and os.name == "nt":
+        for candidate in (
+            r"C:\ProgramData\chocolatey\bin\zstd.exe",
+            r"C:\Program Files\Git\usr\bin\zstd.exe",
+            r"C:\msys64\usr\bin\zstd.exe",
+        ):
+            if os.path.isfile(candidate):
+                zstd_bin = candidate
+                break
     if not zstd_bin:
         print("zstd CLI not found on PATH", file=sys.stderr)
         return 1
@@ -32,11 +41,11 @@ def main() -> int:
     raw_total = ffmpeg_size + ffprobe_size + 16
     print(
         f"Packing ffmpeg ({ffmpeg_size / 1e6:.1f} MB) + ffprobe ({ffprobe_size / 1e6:.1f} MB) "
-        f"-> {out_path} with zstd -15 --long=27..."
+        f"-> {out_path} with zstd -15 --long=28..."
     )
 
     proc = subprocess.Popen(
-        [zstd_bin, "-15", "--long=27", "-T0", "-f", "-o", out_path],
+        [zstd_bin, "-15", "--long=28", "-T0", "-f", "-o", out_path],
         stdin=subprocess.PIPE,
     )
     assert proc.stdin is not None

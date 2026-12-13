@@ -1456,7 +1456,7 @@ fn build_ffmpeg_command(
     }
 
     if let Some((pass_num, pass_prefix)) = two_pass {
-        cmd.args(["-pass", &pass_num.to_string(), "-passlogfile"])
+        cmd.args(["-pass:v", &pass_num.to_string(), "-passlogfile:v"])
             .arg(pass_prefix);
     }
 
