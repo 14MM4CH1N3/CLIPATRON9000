@@ -209,6 +209,8 @@ impl PlaybackSession {
             ext_ts: f64,
             ext_dur: Option<f64>,
             delay_ms: u64,
+            speed: f64,
+            needs_loop: bool,
         }
         let (default_clip_start, default_clip_end) =
             clip_bounds.unwrap_or((0.0, info.duration_secs));
@@ -223,16 +225,35 @@ impl PlaybackSession {
                     continue;
                 }
             }
+            let spd = if ext.playback_speed.is_finite() && ext.playback_speed > 0.01 {
+                ext.playback_speed.clamp(0.25, 8.0)
+            } else {
+                1.0
+            };
             let ov_start = track_start.max(start_secs);
-            let pre_elapsed = (ov_start - track_start).max(0.0);
-            let ext_ts = (ext.offset_secs + pre_elapsed).max(0.0);
-            let ext_dur = effective_end.map(|e| (e - ov_start).max(0.05));
+            let pre_elapsed = (ov_start - track_start).max(0.0) * spd;
+            let raw_ts = (ext.offset_secs + pre_elapsed).max(0.0);
+            let ext_dur = effective_end.map(|e| (e - ov_start).max(0.05) * spd);
+            let media_dur = ext.audio_duration_secs.unwrap_or(0.0);
+            let needs_loop = ext.loop_audio
+                && media_dur > 0.05
+                && ext_dur.is_none_or(|d| raw_ts + d > media_dur + 0.02);
+            let ext_ts = if ext.loop_audio && media_dur > 0.05 {
+                raw_ts.rem_euclid(media_dur)
+            } else {
+                raw_ts
+            };
+            if !ext.loop_audio && media_dur > 0.05 && ext_ts >= media_dur {
+                continue;
+            }
             let delay_ms = ((ov_start - start_secs).max(0.0) * 1000.0).round() as u64;
             live_exts.push(LiveExtAudio {
                 ext,
                 ext_ts,
                 ext_dur,
                 delay_ms,
+                speed: spd,
+                needs_loop,
             });
         }
 
@@ -276,16 +297,36 @@ impl PlaybackSession {
                         }
 
                         for (k, le) in live_exts.iter().enumerate() {
-                            a_cmd.args(["-ss", &format!("{:.6}", le.ext_ts)]);
-                            if let Some(d) = le.ext_dur {
-                                a_cmd.args(["-t", &format!("{d:.6}")]);
+                            if le.needs_loop {
+                                a_cmd.args(["-stream_loop", "-1"]);
+                                if le.ext_ts > 0.005 {
+                                    a_cmd.args(["-ss", &format!("{:.6}", le.ext_ts)]);
+                                }
+                                a_cmd.arg("-i").arg(&le.ext.path);
+                            } else {
+                                if le.ext_ts > 0.005 {
+                                    a_cmd.args(["-ss", &format!("{:.6}", le.ext_ts)]);
+                                }
+                                if let Some(d) = le.ext_dur {
+                                    a_cmd.args(["-t", &format!("{d:.6}")]);
+                                }
+                                a_cmd.arg("-i").arg(&le.ext.path);
                             }
-                            a_cmd.arg("-i").arg(&le.ext.path);
 
                             let vol = le.ext.volume.clamp(0.0, 3.0);
                             let mut chain = format!(
-                                "[{next_in}:a:0]aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=stereo,volume={vol:.3}"
+                                "[{next_in}:a:0]aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=stereo"
                             );
+                            if le.needs_loop {
+                                if let Some(d) = le.ext_dur {
+                                    chain.push_str(&format!(",atrim=duration={d:.6},asetpts=PTS-STARTPTS"));
+                                }
+                            }
+                            chain.push_str(&format!(",volume={vol:.3}"));
+                            if (le.speed - 1.0).abs() > 0.001 {
+                                chain.push(',');
+                                chain.push_str(&crate::export::build_atempo_chain(le.speed));
+                            }
                             if le.delay_ms > 0 {
                                 chain.push_str(&format!(",adelay={0}|{0}", le.delay_ms));
                             }

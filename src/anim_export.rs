@@ -14,9 +14,10 @@ use rgb::RGBA8;
 
 use crate::caption::CaptionConfig;
 use crate::export::{
-    build_resize_filter, compute_target_video_size, extract_meaningful_ffmpeg_error,
-    format_file_size, prepare_visual_layers, run_ffmpeg_with_progress, split_extra_args,
-    AspectFitMode, AspectRatioMode, AvailableEncoders, ExportError, ExportEvent, ExportHandle,
+    append_overlay_layer_filter, attach_overlay_layer_input, build_resize_filter,
+    compute_target_video_size, extract_meaningful_ffmpeg_error, format_file_size,
+    prepare_visual_layers, run_ffmpeg_with_progress, split_extra_args, AspectFitMode,
+    AspectRatioMode, AvailableEncoders, ExportError, ExportEvent, ExportHandle,
     PreparedVisualLayers, QualityPreset, ResolutionPreset, TimedOverlayLayer,
 };
 use crate::media::MediaInfo;
@@ -620,43 +621,10 @@ fn build_anim_video_graph(
 
     let mut has_anim_ov = false;
     for (k, (ov_idx, layer)) in overlay_inputs.iter().enumerate() {
-        let next_v = format!("[vov{k}]");
-        let x = layer.x;
-        let y = layer.y;
-        if layer.is_animated {
+        if layer.is_animated() {
             has_anim_ov = true;
-            let ov_label = if let Some((t0, _)) = layer.enable_window {
-                if t0 > 0.002 {
-                    let shifted = format!("[ovsrc{k}]");
-                    parts.push(format!(
-                        "[{ov_idx}:v]setpts=PTS-STARTPTS+{t0:.4}/TB{shifted}"
-                    ));
-                    shifted
-                } else {
-                    format!("[{ov_idx}:v]")
-                }
-            } else {
-                format!("[{ov_idx}:v]")
-            };
-            if let Some((t0, t1)) = layer.enable_window {
-                parts.push(format!(
-                    "{cur}{ov_label}overlay=x={x}:y={y}:format=auto:shortest=1:enable='between(t,{t0:.4},{t1:.4})'{next_v}"
-                ));
-            } else {
-                parts.push(format!(
-                    "{cur}{ov_label}overlay=x={x}:y={y}:format=auto:shortest=1{next_v}"
-                ));
-            }
-        } else if let Some((t0, t1)) = layer.enable_window {
-            parts.push(format!(
-                "{cur}[{ov_idx}:v]overlay=x={x}:y={y}:format=auto:enable='between(t,{t0:.4},{t1:.4})'{next_v}"
-            ));
-        } else {
-            parts.push(format!(
-                "{cur}[{ov_idx}:v]overlay=x={x}:y={y}:format=auto{next_v}"
-            ));
         }
-        cur = next_v;
+        cur = append_overlay_layer_filter(&mut parts, &cur, *ov_idx, k, layer);
     }
     if let Some(ban_idx) = banner_idx {
         parts.push(format!(
@@ -665,8 +633,8 @@ fn build_anim_video_graph(
         cur = "[vcap]".to_string();
     }
 
-    // Re-lock clean CFR after animated APNG overlays so AVIF (SVT-AV1) and WebP/APNG
-    // never inherit the APNG 1/1000 timebase or VFR timestamps.
+    // Re-lock clean CFR after animated/video overlays so AVIF (SVT-AV1) and WebP/APNG
+    // never inherit mismatched timebases or VFR timestamps.
     if has_anim_ov {
         parts.push(format!("{cur}fps={fps:.4}[vcfr]"));
         cur = "[vcfr]".to_string();
@@ -698,11 +666,7 @@ fn attach_visual_layer_inputs<'a>(
     };
     let mut overlay_inputs = Vec::new();
     for layer in &layers.overlay_layers {
-        if layer.is_animated {
-            cmd.args(["-ignore_loop", "0"]).arg("-i").arg(&layer.path);
-        } else {
-            cmd.arg("-i").arg(&layer.path);
-        }
+        attach_overlay_layer_input(cmd, layer);
         let idx = next_input;
         next_input += 1;
         overlay_inputs.push((idx, layer));

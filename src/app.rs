@@ -50,6 +50,10 @@ const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "wav", "flac", "ogg", "opus", "m4a", "aac", "wma", "webm", "mkv", "mp4",
 ];
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif", "apng"];
+const OVERLAY_MEDIA_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "bmp", "gif", "apng", "mp4", "mkv", "mov", "avi", "m4v", "flv",
+    "wmv", "ts", "webm",
+];
 const DROP_IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
 
 enum BannerState {
@@ -597,8 +601,33 @@ impl ClipatronApp {
         for ext in &mut self.external_audios {
             ext.mode = mode;
         }
-        self.player
-            .set_external_audios(self.external_audios.clone(), ctx);
+        let mut combined = self.external_audios.clone();
+        if self.images_enabled {
+            for ov in &self.overlays {
+                if ov.enabled
+                    && ov.is_video
+                    && ov.has_audio
+                    && ov.audio_enabled
+                    && ov.audio_volume > 0.001
+                {
+                    combined.push(ExternalAudioConfig {
+                        id: 1_000_000 + ov.id,
+                        path: ov.path.clone(),
+                        name: ov.name.clone(),
+                        enabled: true,
+                        mode: ExternalAudioMode::Mix,
+                        volume: ov.audio_volume,
+                        offset_secs: 0.0,
+                        play_at_secs: ov.start_secs,
+                        end_at_secs: ov.end_secs,
+                        audio_duration_secs: Some(ov.anim_duration_secs),
+                        playback_speed: ov.playback_speed,
+                        loop_audio: ov.loop_playback,
+                    });
+                }
+            }
+        }
+        self.player.set_external_audios(combined, ctx);
     }
 
     fn refresh_selected_audio_inputs(&mut self, force: bool) {
@@ -677,6 +706,8 @@ impl ClipatronApp {
                 play_at_secs: start,
                 end_at_secs: None,
                 audio_duration_secs: audio_dur,
+                playback_speed: 1.0,
+                loop_audio: false,
             });
             last_added_id = Some(id);
         }
@@ -934,7 +965,7 @@ impl ClipatronApp {
         self.timeline_view_start = (anchor_secs - frac * new_dur).clamp(0.0, max_start);
     }
 
-    fn remove_selected_overlay(&mut self) {
+    fn remove_selected_overlay(&mut self, ctx: &egui::Context) {
         if self.app_mode == AppMode::BatchCrawler && self.batch_edit_per_item {
             if let (Some(item_id), Some(sel_id)) =
                 (self.batch_inspected_id, self.batch_selected_overlay_id)
@@ -979,6 +1010,7 @@ impl ClipatronApp {
                 Some(self.overlays[next_idx].id)
             };
             self.refresh_selected_overlay_time_inputs(true);
+            self.sync_external_audios_to_player(ctx);
         }
     }
 
@@ -1008,8 +1040,10 @@ impl ClipatronApp {
         let initial_dir = self.last_browse_dir.clone();
         self.image_dialog_rx = Some(run_file_dialog(ctx, move || {
             let mut dialog = rfd::FileDialog::new()
-                .set_title("Load Image Overlay(s)")
-                .add_filter("Image Files", IMAGE_EXTENSIONS)
+                .set_title("Load Image, GIF, or Video Overlay(s)")
+                .add_filter("Images, GIFs & Videos", OVERLAY_MEDIA_EXTENSIONS)
+                .add_filter("Images & Animated Images", IMAGE_EXTENSIONS)
+                .add_filter("Videos", VIDEO_EXTENSIONS)
                 .add_filter("All Files", &["*"]);
             if let Some(dir) = initial_dir {
                 if dir.is_dir() {
@@ -1087,6 +1121,7 @@ impl ClipatronApp {
                 self.selected_overlay_id = loaded_ovs.last().map(|o| o.id);
                 self.overlays.extend(loaded_ovs);
                 self.images_enabled = true;
+                self.sync_external_audios_to_player(ctx);
             }
             self.side_tab = SideTab::Images;
         }
@@ -2592,7 +2627,7 @@ impl ClipatronApp {
                                 let lower = e.to_ascii_lowercase();
                                 DROP_IMAGE_EXTENSIONS.contains(&lower.as_str())
                                     || (self.side_tab == SideTab::Images
-                                        && matches!(lower.as_str(), "gif" | "apng"))
+                                        && OVERLAY_MEDIA_EXTENSIONS.contains(&lower.as_str()))
                             })
                             .unwrap_or(false)
                     });
@@ -2647,7 +2682,7 @@ impl ClipatronApp {
                     || i.consume_key(Modifiers::NONE, Key::Delete)
             });
             if del_pressed {
-                self.remove_selected_overlay();
+                self.remove_selected_overlay(ctx);
             }
         }
 
@@ -4717,13 +4752,14 @@ impl ClipatronApp {
                         .min_size(Vec2::new(48.0, 22.0)),
                     );
                     if toggle_btn
-                        .on_hover_text("Toggle image overlays ON / OFF")
+                        .on_hover_text("Toggle image/video overlays ON / OFF")
                         .clicked()
                     {
                         self.images_enabled = !self.images_enabled;
                         if !self.images_enabled {
                             self.dragging_overlay_id = None;
                         }
+                        self.sync_external_audios_to_player(ctx);
                     }
                 });
             });
@@ -4742,16 +4778,18 @@ impl ClipatronApp {
                 let add_btn = ui.add_enabled(
                     self.image_dialog_rx.is_none(),
                     egui::Button::new(
-                        RichText::new("+ Load Image(s)...")
+                        RichText::new("+ Load Image / Video...")
                             .strong()
                             .color(Color32::WHITE),
                     )
                     .fill(theme::CYAN_FILL)
                     .stroke(Stroke::new(1.0_f32, theme::CYAN))
-                    .min_size(Vec2::new(152.0, 28.0)),
+                    .min_size(Vec2::new(166.0, 28.0)),
                 );
                 if add_btn
-                    .on_hover_text("Pick one or more images (PNG, JPG, WebP, BMP, GIF) to overlay on the video")
+                    .on_hover_text(
+                        "Pick one or more images, animated GIFs/WebPs/APNGs, or videos to overlay on the video",
+                    )
                     .clicked()
                 {
                     self.open_image_overlay_picker(ctx);
@@ -4764,6 +4802,7 @@ impl ClipatronApp {
                         self.overlay_texture_frame.clear();
                         self.selected_overlay_id = None;
                         self.dragging_overlay_id = None;
+                        self.sync_external_audios_to_player(ctx);
                     }
                 });
             });
@@ -4773,7 +4812,7 @@ impl ClipatronApp {
             if self.overlays.is_empty() {
                 ui.label(
                     RichText::new(
-                        "Load one or more images (PNG with transparency, JPG, WebP, etc.) to place on top of your video. You can drag each image directly on the video preview.",
+                        "Load images, animated GIFs, or videos to overlay on top of your clip. Drag directly on the preview to move, resize corners, or rotate.",
                     )
                     .size(11.5)
                     .color(Color32::from_rgb(138, 146, 162)),
@@ -4782,7 +4821,7 @@ impl ClipatronApp {
             }
 
             ui.label(
-                RichText::new("Drag on preview to move  •  Backspace to remove selected")
+                RichText::new("Drag to move/resize/rotate  •  Backspace to remove")
                     .size(11.0)
                     .color(theme::CYAN_BRIGHT),
             );
@@ -4792,6 +4831,7 @@ impl ClipatronApp {
             let mut move_up_idx: Option<usize> = None;
             let mut move_down_idx: Option<usize> = None;
             let mut remove_idx: Option<usize> = None;
+            let mut overlay_audio_dirty = false;
             let len = self.overlays.len();
 
             for rev_i in (0..len).rev() {
@@ -4815,10 +4855,12 @@ impl ClipatronApp {
                     .inner_margin(Margin::symmetric(6, 4))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.checkbox(&mut self.overlays[rev_i].enabled, "");
+                            if ui.checkbox(&mut self.overlays[rev_i].enabled, "").changed() {
+                                overlay_audio_dirty = true;
+                            }
 
-                            let short_name = if self.overlays[rev_i].name.len() > 18 {
-                                format!("{}…", &self.overlays[rev_i].name[..17])
+                            let short_name = if self.overlays[rev_i].name.len() > 16 {
+                                format!("{}…", &self.overlays[rev_i].name[..15])
                             } else {
                                 self.overlays[rev_i].name.clone()
                             };
@@ -4826,12 +4868,29 @@ impl ClipatronApp {
                                 is_selected,
                                 RichText::new(short_name).size(12.0),
                             );
-                            let hover_tip = if self.overlays[rev_i].is_animated() {
+                            let hover_tip = if self.overlays[rev_i].is_video {
+                                let aud = if !self.overlays[rev_i].has_audio {
+                                    "no audio"
+                                } else if self.overlays[rev_i].audio_enabled {
+                                    "audio on"
+                                } else {
+                                    "audio muted"
+                                };
                                 format!(
-                                    "{}\nAnimated ({} frames • {:.2}s loop)",
+                                    "{}\nVideo overlay ({}×{} • {:.2}s • {:.2}x • {aud})",
+                                    self.overlays[rev_i].path.display(),
+                                    self.overlays[rev_i].src_width,
+                                    self.overlays[rev_i].src_height,
+                                    self.overlays[rev_i].anim_duration_secs,
+                                    self.overlays[rev_i].playback_speed,
+                                )
+                            } else if self.overlays[rev_i].is_animated_image() {
+                                format!(
+                                    "{}\nAnimated ({} frames • {:.2}s loop • {:.2}x)",
                                     self.overlays[rev_i].path.display(),
                                     self.overlays[rev_i].anim_frames.len(),
-                                    self.overlays[rev_i].anim_duration_secs
+                                    self.overlays[rev_i].anim_duration_secs,
+                                    self.overlays[rev_i].playback_speed,
                                 )
                             } else {
                                 self.overlays[rev_i].path.display().to_string()
@@ -4839,7 +4898,25 @@ impl ClipatronApp {
                             if label_resp.on_hover_text(hover_tip).clicked() {
                                 self.selected_overlay_id = Some(ov_id);
                             }
-                            if self.overlays[rev_i].is_animated() {
+                            if self.overlays[rev_i].is_video {
+                                let badge = if self.overlays[rev_i].has_audio {
+                                    if self.overlays[rev_i].audio_enabled {
+                                        "VID+AUD"
+                                    } else {
+                                        "VID MUTE"
+                                    }
+                                } else {
+                                    "VID"
+                                };
+                                let col = if self.overlays[rev_i].has_audio
+                                    && self.overlays[rev_i].audio_enabled
+                                {
+                                    theme::VIOLET
+                                } else {
+                                    theme::TEXT_SECONDARY
+                                };
+                                ui.label(RichText::new(badge).monospace().size(9.5).color(col));
+                            } else if self.overlays[rev_i].is_animated_image() {
                                 ui.label(
                                     RichText::new(format!(
                                         "ANIM {}f",
@@ -4899,6 +4976,7 @@ impl ClipatronApp {
                 if self.dragging_overlay_id == Some(removed.id) {
                     self.dragging_overlay_id = None;
                 }
+                overlay_audio_dirty = true;
             }
 
             // Selected image inspector
@@ -5072,6 +5150,118 @@ impl ClipatronApp {
                                     duplicate_source = Some(ov.clone());
                                 }
                             });
+
+                            if ov.is_animated() {
+                                ui.add_space(6.0);
+                                ui.separator();
+                                ui.add_space(4.0);
+
+                                ui.label(
+                                    RichText::new("PLAYBACK & AUDIO")
+                                        .monospace()
+                                        .strong()
+                                        .size(10.5)
+                                        .color(theme::VIOLET),
+                                );
+                                ui.add_space(3.0);
+
+                                // Overlay playback speed (for animated images and video overlays)
+                                ui.horizontal(|ui| {
+                                    ui.add_sized([50.0, 18.0], egui::Label::new("Speed"));
+                                    let mut spd = ov.playback_speed as f32;
+                                    ui.spacing_mut().slider_width =
+                                        (ui.available_width() - 62.0).max(60.0);
+                                    let sl = ui.add(
+                                        egui::Slider::new(&mut spd, 0.25..=4.0)
+                                            .logarithmic(true)
+                                            .show_value(false),
+                                    );
+                                    if sl.changed() {
+                                        ov.playback_speed = (spd as f64).clamp(0.25, 8.0);
+                                    }
+                                    if sl.drag_stopped() {
+                                        overlay_audio_dirty = true;
+                                    }
+                                    let mut spd_dv = ov.playback_speed;
+                                    let dv = ui.add(
+                                        egui::DragValue::new(&mut spd_dv)
+                                            .range(0.25..=8.0)
+                                            .speed(0.05)
+                                            .fixed_decimals(2)
+                                            .suffix("x"),
+                                    );
+                                    if dv.changed() {
+                                        ov.playback_speed = spd_dv.clamp(0.25, 8.0);
+                                        overlay_audio_dirty = true;
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.add_sized([50.0, 18.0], egui::Label::new(""));
+                                    for (lbl, val) in [("0.5×", 0.5), ("1×", 1.0), ("2×", 2.0)] {
+                                        let active = (ov.playback_speed - val).abs() < 0.01;
+                                        if ui.selectable_label(active, lbl).clicked() {
+                                            ov.playback_speed = val;
+                                            overlay_audio_dirty = true;
+                                        }
+                                    }
+                                    ui.add_space(6.0);
+                                    if ui
+                                        .checkbox(&mut ov.loop_playback, "Loop")
+                                        .on_hover_text(
+                                            "Repeat when shorter than its visible timeline window",
+                                        )
+                                        .changed()
+                                    {
+                                        overlay_audio_dirty = true;
+                                    }
+                                });
+
+                                if ov.is_video {
+                                    ui.add_space(3.0);
+                                    if ov.has_audio {
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .checkbox(
+                                                    &mut ov.audio_enabled,
+                                                    "Include overlay audio",
+                                                )
+                                                .on_hover_text(
+                                                    "Mix this overlaid video's audio into live preview and exported video",
+                                                )
+                                                .changed()
+                                            {
+                                                overlay_audio_dirty = true;
+                                            }
+                                        });
+                                        if ov.audio_enabled {
+                                            ui.horizontal(|ui| {
+                                                ui.add_sized([50.0, 18.0], egui::Label::new("Volume"));
+                                                let mut vol_pct = ov.audio_volume * 100.0;
+                                                ui.spacing_mut().slider_width =
+                                                    (ui.available_width() - 56.0).max(70.0);
+                                                let vsl = ui.add(
+                                                    egui::Slider::new(&mut vol_pct, 0.0..=200.0)
+                                                        .show_value(false),
+                                                );
+                                                if vsl.changed() {
+                                                    ov.audio_volume =
+                                                        (vol_pct / 100.0).clamp(0.0, 2.0);
+                                                }
+                                                if vsl.drag_stopped() {
+                                                    overlay_audio_dirty = true;
+                                                }
+                                                ui.monospace(format!("{:.0}%", vol_pct));
+                                            });
+                                        }
+                                    } else {
+                                        ui.label(
+                                            RichText::new("Video has no audio track")
+                                                .size(10.5)
+                                                .color(theme::TEXT_MUTED),
+                                        );
+                                    }
+                                }
+                            }
 
                             if self.app_mode == AppMode::SingleClip {
                                 ui.add_space(6.0);
@@ -5324,6 +5514,7 @@ impl ClipatronApp {
 
                 if resync_overlay_inputs {
                     self.refresh_selected_overlay_time_inputs(true);
+                    overlay_audio_dirty = true;
                 }
                 if let Some(t) = jump_to_overlay_secs {
                     self.player.seek_to(t, ctx);
@@ -5347,6 +5538,11 @@ impl ClipatronApp {
                     self.selected_overlay_id = Some(new_id);
                     self.overlays.push(dup);
                     self.refresh_selected_overlay_time_inputs(true);
+                    overlay_audio_dirty = true;
+                }
+
+                if overlay_audio_dirty {
+                    self.sync_external_audios_to_player(ctx);
                 }
             }
         });
@@ -7336,8 +7532,14 @@ impl ClipatronApp {
                                             self.timeline_paint_target = None;
                                         }
                                     }
-                                    TimelineDragOp::OverlayPaint { .. } => {
-                                        self.timeline_paint_target = None;
+                                    TimelineDragOp::OverlayMove { .. }
+                                    | TimelineDragOp::OverlayResizeStart { .. }
+                                    | TimelineDragOp::OverlayResizeEnd { .. }
+                                    | TimelineDragOp::OverlayPaint { .. } => {
+                                        ext_audios_dirty = true;
+                                        if matches!(op, TimelineDragOp::OverlayPaint { .. }) {
+                                            self.timeline_paint_target = None;
+                                        }
                                     }
                                     _ => {}
                                 }

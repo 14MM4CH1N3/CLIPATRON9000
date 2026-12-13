@@ -1,11 +1,16 @@
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;
 use image::{AnimationDecoder, ColorType, ImageEncoder, Rgba, RgbaImage};
+
+pub const OVERLAY_VIDEO_EXTENSIONS: &[&str] = &[
+    "mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "ts",
+];
 
 #[derive(Debug, Clone)]
 pub struct AnimatedOverlayFrame {
@@ -30,19 +35,73 @@ pub struct ImageOverlay {
     pub image: Arc<RgbaImage>,
     pub anim_frames: Vec<AnimatedOverlayFrame>,
     pub anim_duration_secs: f64,
+    pub is_video: bool,
+    pub src_width: u32,
+    pub src_height: u32,
+    pub src_fps: f64,
+    pub has_audio: bool,
+    pub audio_enabled: bool,
+    pub audio_volume: f32,
+    pub playback_speed: f64,
+    pub loop_playback: bool,
 }
 
 impl ImageOverlay {
+    #[cfg(test)]
+    pub fn from_rgba_image(id: u64, name: String, path: PathBuf, rgba: RgbaImage) -> Self {
+        let w = rgba.width().max(1);
+        let h = rgba.height().max(1);
+        Self {
+            id,
+            name,
+            path,
+            enabled: true,
+            pos_x: 0.5,
+            pos_y: 0.5,
+            scale: 0.30,
+            rotation_deg: 0.0,
+            opacity: 1.0,
+            start_secs: None,
+            end_secs: None,
+            image: Arc::new(rgba),
+            anim_frames: Vec::new(),
+            anim_duration_secs: 0.0,
+            is_video: false,
+            src_width: w,
+            src_height: h,
+            src_fps: 0.0,
+            has_audio: false,
+            audio_enabled: false,
+            audio_volume: 1.0,
+            playback_speed: 1.0,
+            loop_playback: true,
+        }
+    }
+
     pub fn load_from_path(id: u64, path: PathBuf) -> Result<Self, String> {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Overlay".to_string());
 
-        // Attempt animated decoding for GIF, animated WebP, and APNG first.
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        // 1) Video overlay (MP4 / MKV / WebM / MOV / AVI / etc.) with optional audio + preview frames
+        if OVERLAY_VIDEO_EXTENSIONS.contains(&ext.as_str()) {
+            return load_video_overlay(id, name, path);
+        }
+
+        // 2) Animated image overlay (GIF, animated WebP, APNG)
         if let Some((frames, total_dur)) = try_decode_animated_overlay(&path) {
             if frames.len() > 1 && total_dur > 0.01 {
                 let first = Arc::clone(&frames[0].image);
+                let w = first.width().max(1);
+                let h = first.height().max(1);
+                let fps = (frames.len() as f64 / total_dur).clamp(1.0, 60.0);
                 return Ok(Self {
                     id,
                     name,
@@ -58,14 +117,26 @@ impl ImageOverlay {
                     image: first,
                     anim_frames: frames,
                     anim_duration_secs: total_dur,
+                    is_video: false,
+                    src_width: w,
+                    src_height: h,
+                    src_fps: fps,
+                    has_audio: false,
+                    audio_enabled: false,
+                    audio_volume: 1.0,
+                    playback_speed: 1.0,
+                    loop_playback: true,
                 });
             }
         }
 
+        // 3) Static image overlay (PNG / JPG / WebP / BMP / single-frame GIF)
         let dyn_img = image::open(&path)
-            .map_err(|err| format!("Could not open image '{}': {err}", path.display()))?;
+            .map_err(|err| format!("Could not open overlay '{}': {err}", path.display()))?;
         let rgba = dyn_img.to_rgba8();
-        if rgba.width() == 0 || rgba.height() == 0 {
+        let w = rgba.width();
+        let h = rgba.height();
+        if w == 0 || h == 0 {
             return Err("Image has zero dimensions.".to_string());
         }
         Ok(Self {
@@ -83,29 +154,57 @@ impl ImageOverlay {
             image: Arc::new(rgba),
             anim_frames: Vec::new(),
             anim_duration_secs: 0.0,
+            is_video: false,
+            src_width: w,
+            src_height: h,
+            src_fps: 0.0,
+            has_audio: false,
+            audio_enabled: false,
+            audio_volume: 1.0,
+            playback_speed: 1.0,
+            loop_playback: true,
         })
     }
 
+    pub fn is_animated_image(&self) -> bool {
+        !self.is_video && self.anim_frames.len() > 1 && self.anim_duration_secs > 0.01
+    }
+
     pub fn is_animated(&self) -> bool {
-        self.anim_frames.len() > 1 && self.anim_duration_secs > 0.01
+        self.is_video || self.is_animated_image()
     }
 
     pub fn anim_fps(&self) -> f64 {
-        if !self.is_animated() {
+        if self.is_video {
+            let base = if self.src_fps.is_finite() && self.src_fps > 0.5 {
+                self.src_fps
+            } else {
+                30.0
+            };
+            return (base * self.playback_speed.clamp(0.25, 8.0)).clamp(1.0, 60.0);
+        }
+        if !self.is_animated_image() {
             return 0.0;
         }
-        (self.anim_frames.len() as f64 / self.anim_duration_secs).clamp(1.0, 60.0)
+        ((self.anim_frames.len() as f64 / self.anim_duration_secs)
+            * self.playback_speed.clamp(0.25, 8.0))
+        .clamp(1.0, 60.0)
     }
 
     pub fn frame_index_at(&self, t_secs: f64, clip_start_secs: f64) -> usize {
-        if !self.is_animated() {
+        if self.anim_frames.len() <= 1 || self.anim_duration_secs <= 0.01 {
             return 0;
         }
         let origin = self.start_secs.unwrap_or(clip_start_secs);
-        let elapsed = (t_secs - origin).max(0.0);
-        let wrapped = elapsed.rem_euclid(self.anim_duration_secs);
+        let speed = self.playback_speed.clamp(0.25, 8.0);
+        let elapsed = (t_secs - origin).max(0.0) * speed;
+        let sample_t = if self.loop_playback {
+            elapsed.rem_euclid(self.anim_duration_secs)
+        } else {
+            elapsed.min((self.anim_duration_secs - 1e-4).max(0.0))
+        };
         self.anim_frames
-            .partition_point(|f| f.start_secs <= wrapped)
+            .partition_point(|f| f.start_secs <= sample_t)
             .saturating_sub(1)
             .min(self.anim_frames.len() - 1)
     }
@@ -171,7 +270,17 @@ impl ImageOverlay {
     }
 
     pub fn aspect(&self) -> f32 {
-        self.image.width().max(1) as f32 / self.image.height().max(1) as f32
+        let w = if self.src_width > 0 {
+            self.src_width
+        } else {
+            self.image.width().max(1)
+        };
+        let h = if self.src_height > 0 {
+            self.src_height
+        } else {
+            self.image.height().max(1)
+        };
+        w as f32 / h.max(1) as f32
     }
 
     /// Compute `(left, top, width, height)` inside a canvas of `(canvas_w, canvas_h)`.
@@ -560,13 +669,18 @@ pub fn render_animated_overlay_apng(
     let is_rotated = norm_rot.abs() >= 0.05 && (360.0 - norm_rot).abs() >= 0.05;
     let rot_rad = ov.rotation_deg.to_radians();
     let opacity = ov.opacity.clamp(0.0, 1.0);
-    let speed = speed.clamp(0.25, 16.0);
+    let total_speed = (speed.clamp(0.25, 16.0) * ov.playback_speed.clamp(0.25, 8.0)).clamp(0.0625, 32.0);
 
-    // Build ordered (frame_idx, duration_secs) list starting at `phase_secs`
+    // Build ordered (frame_idx, duration_secs) list starting at `phase_secs` (scaled by overlay speed)
     let n = ov.anim_frames.len();
     let mut seq: Vec<(usize, f64)> = Vec::with_capacity(n + 1);
-    let wrapped_phase = if phase_secs > 1e-4 && ov.anim_duration_secs > 0.01 {
-        phase_secs.rem_euclid(ov.anim_duration_secs)
+    let media_phase = phase_secs * ov.playback_speed.clamp(0.25, 8.0);
+    let wrapped_phase = if media_phase > 1e-4 && ov.anim_duration_secs > 0.01 {
+        if ov.loop_playback {
+            media_phase.rem_euclid(ov.anim_duration_secs)
+        } else {
+            media_phase.min((ov.anim_duration_secs - 0.01).max(0.0))
+        }
     } else {
         0.0
     };
@@ -630,11 +744,12 @@ pub fn render_animated_overlay_apng(
             rendered_cache[frame_idx] = Some(encoded);
         }
         let (ihdr, idats) = rendered_cache[frame_idx].as_ref().unwrap().clone();
-        let delay_ms = ((dur_secs / speed) * 1000.0).round().clamp(10.0, 60000.0) as u16;
+        let delay_ms = ((dur_secs / total_speed) * 1000.0).round().clamp(10.0, 60000.0) as u16;
         apng_frames.push((ihdr, idats, delay_ms));
     }
 
-    write_apng_from_chunks(box_w, box_h, &apng_frames, out_path)?;
+    let num_plays = if ov.loop_playback { 0 } else { 1 };
+    write_apng_from_chunks(box_w, box_h, &apng_frames, num_plays, out_path)?;
     Ok((box_x, box_y))
 }
 
@@ -686,6 +801,7 @@ fn write_apng_from_chunks(
     width: u32,
     height: u32,
     frames: &[(Vec<u8>, Vec<Vec<u8>>, u16)],
+    num_plays: u32,
     out_path: &Path,
 ) -> Result<(), String> {
     if frames.is_empty() {
@@ -701,10 +817,10 @@ fn write_apng_from_chunks(
     // IHDR from frame 0
     write_png_chunk(&mut w, b"IHDR", &frames[0].0)?;
 
-    // acTL: num_frames, num_plays = 0 (infinite loop)
+    // acTL: num_frames, num_plays (0 = infinite loop, 1 = play once)
     let mut actl = [0u8; 8];
     actl[0..4].copy_from_slice(&(frames.len() as u32).to_be_bytes());
-    actl[4..8].copy_from_slice(&0u32.to_be_bytes());
+    actl[4..8].copy_from_slice(&num_plays.to_be_bytes());
     write_png_chunk(&mut w, b"acTL", &actl)?;
 
     let mut seq: u32 = 0;
@@ -755,6 +871,130 @@ fn write_png_chunk<W: Write>(w: &mut W, ctype: &[u8; 4], data: &[u8]) -> Result<
     Ok(())
 }
 
+fn load_video_overlay(id: u64, name: String, path: PathBuf) -> Result<ImageOverlay, String> {
+    let info = crate::media::probe_media(&path, None, None, false)
+        .map_err(|err| format!("Could not load video overlay '{}': {err}", path.display()))?;
+    let src_w = info.width.max(2);
+    let src_h = info.height.max(2);
+    let duration_secs = info.duration_secs.max(0.05);
+    let has_audio = !info.audio_tracks.is_empty();
+    let src_fps = if info.fps.is_finite() && info.fps > 0.5 {
+        info.fps
+    } else {
+        30.0
+    };
+
+    let frames = decode_video_preview_frames(&path, src_w, src_h, duration_secs, src_fps)?;
+    let first = Arc::clone(&frames[0].image);
+
+    Ok(ImageOverlay {
+        id,
+        name,
+        path,
+        enabled: true,
+        pos_x: 0.5,
+        pos_y: 0.5,
+        scale: 0.35,
+        rotation_deg: 0.0,
+        opacity: 1.0,
+        start_secs: None,
+        end_secs: None,
+        image: first,
+        anim_frames: frames,
+        anim_duration_secs: duration_secs,
+        is_video: true,
+        src_width: src_w,
+        src_height: src_h,
+        src_fps,
+        has_audio,
+        audio_enabled: has_audio,
+        audio_volume: 1.0,
+        playback_speed: 1.0,
+        loop_playback: true,
+    })
+}
+
+fn decode_video_preview_frames(
+    path: &Path,
+    src_w: u32,
+    src_h: u32,
+    duration_secs: f64,
+    src_fps: f64,
+) -> Result<Vec<AnimatedOverlayFrame>, String> {
+    const MAX_DIM: u32 = 360;
+    const MAX_PREVIEW_FRAMES: usize = 120;
+
+    let scale = (MAX_DIM as f64 / src_w.max(1) as f64)
+        .min(MAX_DIM as f64 / src_h.max(1) as f64)
+        .min(1.0);
+    let pw = ((src_w as f64 * scale).round() as u32).max(2) & !1;
+    let ph = ((src_h as f64 * scale).round() as u32).max(2) & !1;
+
+    let preview_fps = ((MAX_PREVIEW_FRAMES as f64) / duration_secs.max(0.05))
+        .clamp(1.0, 15.0)
+        .min(src_fps.clamp(1.0, 60.0));
+    let frame_dur = 1.0 / preview_fps;
+
+    let mut child = crate::platform::tool_command("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(path)
+        .args([
+            "-an",
+            "-sn",
+            "-vf",
+            &format!("fps={preview_fps:.4},scale={pw}:{ph}:flags=bilinear"),
+            "-frames:v",
+            &MAX_PREVIEW_FRAMES.to_string(),
+            "-pix_fmt",
+            "rgba",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed starting ffmpeg for video overlay preview: {e}"))?;
+
+    let frame_bytes = (pw as usize) * (ph as usize) * 4;
+    let mut frames = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let mut buf = vec![0u8; frame_bytes];
+        let mut idx = 0usize;
+        while idx < MAX_PREVIEW_FRAMES {
+            if stdout.read_exact(&mut buf).is_err() {
+                break;
+            }
+            if let Some(img) = RgbaImage::from_raw(pw, ph, buf.clone()) {
+                frames.push(AnimatedOverlayFrame {
+                    image: Arc::new(img),
+                    start_secs: idx as f64 * frame_dur,
+                    duration_secs: frame_dur,
+                });
+                idx += 1;
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+
+    if frames.is_empty() {
+        return Err(format!(
+            "Could not decode preview frames from video overlay '{}'.",
+            path.display()
+        ));
+    }
+
+    // Re-normalize preview frame start times across exact probed duration so scrubbing aligns 1:1
+    let step = duration_secs / frames.len() as f64;
+    for (i, f) in frames.iter_mut().enumerate() {
+        f.start_secs = i as f64 * step;
+        f.duration_secs = step;
+    }
+
+    Ok(frames)
+}
+
 fn crc32_ieee_two(a: &[u8], b: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in a.iter().chain(b.iter()) {
@@ -779,38 +1019,27 @@ mod tests {
         let red = RgbaImage::from_pixel(40, 40, Rgba([255, 0, 0, 255]));
         let blue = RgbaImage::from_pixel(40, 40, Rgba([0, 0, 255, 255]));
 
-        let ov1 = ImageOverlay {
-            id: 1,
-            name: "red.png".to_string(),
-            path: PathBuf::from("red.png"),
-            enabled: true,
-            pos_x: 0.25,
-            pos_y: 0.5,
-            scale: 0.25,
-            rotation_deg: 0.0,
-            opacity: 1.0,
-            start_secs: None,
-            end_secs: None,
-            image: Arc::new(red),
-            anim_frames: Vec::new(),
-            anim_duration_secs: 0.0,
-        };
-        let ov2 = ImageOverlay {
-            id: 2,
-            name: "blue.png".to_string(),
-            path: PathBuf::from("blue.png"),
-            enabled: true,
-            pos_x: 0.75,
-            pos_y: 0.5,
-            scale: 0.25,
-            rotation_deg: 0.0,
-            opacity: 0.5,
-            start_secs: Some(1.0),
-            end_secs: Some(3.0),
-            image: Arc::new(blue),
-            anim_frames: Vec::new(),
-            anim_duration_secs: 0.0,
-        };
+        let mut ov1 = ImageOverlay::from_rgba_image(
+            1,
+            "red.png".to_string(),
+            PathBuf::from("red.png"),
+            red,
+        );
+        ov1.pos_x = 0.25;
+        ov1.scale = 0.25;
+
+        let mut ov2 = ImageOverlay::from_rgba_image(
+            2,
+            "blue.png".to_string(),
+            PathBuf::from("blue.png"),
+            blue,
+        );
+        ov2.pos_x = 0.75;
+        ov2.scale = 0.25;
+        ov2.opacity = 0.5;
+        ov2.start_secs = Some(1.0);
+        ov2.end_secs = Some(3.0);
+
         assert!(ov1.is_visible_at(0.0));
         assert!(ov1.is_visible_at_in_clip(4.0, 5.0));
         assert!(!ov1.is_visible_at_in_clip(6.0, 5.0));
@@ -821,22 +1050,14 @@ mod tests {
 
         // Verify 90-degree rotation transforms horizontal 60x10 bar into vertical 10x60 bar
         let bar = RgbaImage::from_pixel(60, 10, Rgba([0, 255, 0, 255]));
-        let rot_ov = ImageOverlay {
-            id: 3,
-            name: "bar.png".to_string(),
-            path: PathBuf::from("bar.png"),
-            enabled: true,
-            pos_x: 0.5,
-            pos_y: 0.5,
-            scale: 0.6,
-            rotation_deg: 90.0,
-            opacity: 1.0,
-            start_secs: None,
-            end_secs: None,
-            image: Arc::new(bar),
-            anim_frames: Vec::new(),
-            anim_duration_secs: 0.0,
-        };
+        let mut rot_ov = ImageOverlay::from_rgba_image(
+            3,
+            "bar.png".to_string(),
+            PathBuf::from("bar.png"),
+            bar,
+        );
+        rot_ov.scale = 0.6;
+        rot_ov.rotation_deg = 90.0;
         let rot_frame = render_combined_overlay_frame(&[rot_ov], None, 100, 100).expect("rot");
         assert!(rot_frame.get_pixel(50, 28)[1] > 200, "top of rotated vertical bar should be green");
         assert_eq!(rot_frame.get_pixel(28, 50)[3], 0, "left side outside rotated bar should be transparent");

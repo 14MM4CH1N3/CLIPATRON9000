@@ -1972,22 +1972,13 @@ mod tests {
         items[0].custom_caption = Some(cap_a);
 
         // Item 1 (beta): inherits template `{parent}_{name}_{index}` + custom bright green image overlay (no banner -> stays 120px tall!)
-        let green_ov = ImageOverlay {
-            id: 99,
-            name: "dot.png".to_string(),
-            path: root.path().join("dot.png"),
-            enabled: true,
-            pos_x: 0.5,
-            pos_y: 0.5,
-            scale: 0.6,
-            rotation_deg: 0.0,
-            opacity: 1.0,
-            start_secs: None,
-            end_secs: None,
-            image: Arc::new(RgbaImage::from_pixel(40, 40, Rgba([20, 255, 40, 255]))),
-            anim_frames: Vec::new(),
-            anim_duration_secs: 0.0,
-        };
+        let mut green_ov = ImageOverlay::from_rgba_image(
+            99,
+            "dot.png".to_string(),
+            root.path().join("dot.png"),
+            RgbaImage::from_pixel(40, 40, Rgba([20, 255, 40, 255])),
+        );
+        green_ov.scale = 0.6;
         items[1].custom_overlays = Some((true, vec![green_ov]));
 
         let avail = AvailableEncoders::detect();
