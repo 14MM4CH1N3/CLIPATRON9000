@@ -12,12 +12,13 @@ use eframe::egui::{
 use tempfile::TempDir;
 
 use crate::anim_export::{
-    start_anim_export, AnimAdvancedSettings, AnimExportRequest, AnimFormat, LoopMode,
+    start_anim_export, AlphaCropBox, AnimAdvancedSettings, AnimExportRequest, AnimFormat, LoopMode,
 };
 use crate::batch::{
-    load_frame_thumbnail, resolve_output_path, scan_directory, start_batch_export, BatchEvent,
-    BatchExportSettings, BatchFilter, BatchHandle, BatchItem, BatchItemKind, BatchItemStatus,
-    BatchOutputMode,
+    load_frame_thumbnail, resolve_output_path, scan_directory, spawn_batch_preview_load,
+    spawn_sequence_grid_thumbs, start_batch_export, BatchEvent, BatchExportSettings, BatchFilter,
+    BatchHandle, BatchItem, BatchItemKind, BatchItemStatus, BatchOutputMode, BatchPreviewResult,
+    SequenceGridLoader,
 };
 use crate::caption::{
     compute_dynamic_font_px, render_caption_image, BuiltinFont, CaptionConfig, CaptionMode,
@@ -82,6 +83,39 @@ struct BatchRunProgress {
     current_label: String,
     current_item_progress: f32,
     current_item_msg: String,
+}
+
+struct LoadedPreviewThumb {
+    label: String,
+    subtitle: String,
+    frame_index: Option<usize>,
+    texture: TextureHandle,
+}
+
+struct LoadedBatchPreview {
+    item_id: u64,
+    width: u32,
+    height: u32,
+    duration_secs: Option<f64>,
+    fps: Option<f64>,
+    format_desc: String,
+    frame_count: Option<usize>,
+    trim_bounds: Option<AlphaCropBox>,
+    thumbs: Vec<LoadedPreviewThumb>,
+    error: Option<String>,
+}
+
+enum BatchLightboxState {
+    PreviewThumb {
+        item_id: u64,
+        thumb_index: usize,
+    },
+    SequenceFrame {
+        item_id: u64,
+        frame_index: usize,
+        loaded_frame_index: Option<usize>,
+        texture: Option<TextureHandle>,
+    },
 }
 
 pub struct ClipatronApp {
@@ -178,7 +212,13 @@ pub struct ClipatronApp {
     batch_items: Vec<BatchItem>,
     batch_inspected_id: Option<u64>,
     batch_preview_item_id: Option<u64>,
-    batch_preview_thumbs: Vec<(String, TextureHandle)>,
+    batch_preview_rx: Option<mpsc::Receiver<BatchPreviewResult>>,
+    batch_preview_data: Option<LoadedBatchPreview>,
+    batch_frame_manager_item_id: Option<u64>,
+    batch_grid_loader: Option<SequenceGridLoader>,
+    batch_grid_thumbs: HashMap<usize, TextureHandle>,
+    batch_grid_thumb_size: f32,
+    batch_lightbox: Option<BatchLightboxState>,
     batch_output_mode: BatchOutputMode,
     batch_output_dir_input: String,
     batch_mirror_subdirs: bool,
@@ -290,7 +330,13 @@ impl ClipatronApp {
             batch_items: Vec::new(),
             batch_inspected_id: None,
             batch_preview_item_id: None,
-            batch_preview_thumbs: Vec::new(),
+            batch_preview_rx: None,
+            batch_preview_data: None,
+            batch_frame_manager_item_id: None,
+            batch_grid_loader: None,
+            batch_grid_thumbs: HashMap::new(),
+            batch_grid_thumb_size: 128.0,
+            batch_lightbox: None,
             batch_output_mode: BatchOutputMode::NextToSource,
             batch_output_dir_input: String::new(),
             batch_mirror_subdirs: true,
@@ -973,19 +1019,23 @@ impl ClipatronApp {
         match scan_directory(&root) {
             Ok(items) => {
                 let vids = items.iter().filter(|i| i.is_video()).count();
+                let anims = items.iter().filter(|i| i.is_animated_image()).count();
                 let seqs = items.iter().filter(|i| i.is_sequence()).count();
                 self.batch_inspected_id = items.first().map(|i| i.id);
                 self.batch_preview_item_id = None;
-                self.batch_preview_thumbs.clear();
+                self.batch_preview_rx = None;
+                self.batch_preview_data = None;
+                self.close_sequence_frame_manager();
+                self.batch_lightbox = None;
                 self.batch_items = items;
-                if vids == 0 && seqs == 0 {
+                if vids == 0 && anims == 0 && seqs == 0 {
                     self.banner = BannerState::Error(
-                        "No videos or image sequences (2+ images in a folder) found in this directory tree."
+                        "No videos, animated images, or image sequences (2+ images in a folder) found in this directory tree."
                             .to_string(),
                     );
                 } else {
                     self.banner = BannerState::Success(format!(
-                        "Found {vids} video(s) and {seqs} image sequence(s) across subdirectories."
+                        "Found {vids} video(s), {anims} animated image(s), and {seqs} image sequence(s)."
                     ));
                 }
             }
@@ -1114,54 +1164,57 @@ impl ClipatronApp {
         }
     }
 
-    fn refresh_batch_sequence_previews(&mut self, ctx: &egui::Context) {
+    fn invalidate_batch_preview_if(&mut self, item_id: u64) {
+        if self.batch_preview_item_id == Some(item_id) {
+            self.batch_preview_item_id = None;
+            self.batch_preview_rx = None;
+        }
+    }
+
+    fn open_sequence_frame_manager(&mut self, item_id: u64, ctx: &egui::Context) {
+        if self.batch_frame_manager_item_id == Some(item_id) {
+            return;
+        }
+        self.close_sequence_frame_manager();
+        let Some(item) = self.batch_items.iter().find(|i| i.id == item_id) else {
+            return;
+        };
+        if let BatchItemKind::ImageSequence { frames, .. } = &item.kind {
+            self.batch_inspected_id = Some(item_id);
+            self.batch_frame_manager_item_id = Some(item_id);
+            self.batch_grid_thumbs.clear();
+            self.batch_grid_loader = Some(spawn_sequence_grid_thumbs(
+                item_id,
+                frames.clone(),
+                180,
+                ctx.clone(),
+            ));
+        }
+    }
+
+    fn close_sequence_frame_manager(&mut self) {
+        if let Some(loader) = self.batch_grid_loader.take() {
+            loader.cancel();
+        }
+        self.batch_frame_manager_item_id = None;
+        self.batch_grid_thumbs.clear();
+    }
+
+    fn refresh_batch_preview(&mut self, ctx: &egui::Context) {
         if self.batch_preview_item_id == self.batch_inspected_id {
             return;
         }
         self.batch_preview_item_id = self.batch_inspected_id;
-        self.batch_preview_thumbs.clear();
+        self.batch_preview_rx = None;
+        self.batch_preview_data = None;
 
         let Some(sel_id) = self.batch_inspected_id else {
             return;
         };
-        let Some(item) = self.batch_items.iter().find(|i| i.id == sel_id) else {
+        let Some(item) = self.batch_items.iter().find(|i| i.id == sel_id).cloned() else {
             return;
         };
-        if let BatchItemKind::ImageSequence { frames, .. } = &item.kind {
-            if frames.is_empty() {
-                return;
-            }
-            let n = frames.len();
-            let sample_indices: Vec<(usize, &str)> = if n == 1 {
-                vec![(0, "Frame #1")]
-            } else if n == 2 {
-                vec![(0, "First (#1)"), (1, "Last (#2)")]
-            } else {
-                vec![
-                    (0, "First"),
-                    (n / 2, "Middle"),
-                    (n - 1, "Last"),
-                ]
-            };
-
-            for (idx, tag) in sample_indices {
-                let path = &frames[idx];
-                if let Ok((w, h, rgba)) = load_frame_thumbnail(path, 160) {
-                    let color_img = ColorImage::from_rgba_unmultiplied([w, h], &rgba);
-                    let tex = ctx.load_texture(
-                        format!("batch_seq_thumb_{sel_id}_{idx}"),
-                        color_img,
-                        TextureOptions::LINEAR,
-                    );
-                    let fname = path
-                        .file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    let label = format!("{tag} (#{}): {fname}", idx + 1);
-                    self.batch_preview_thumbs.push((label, tex));
-                }
-            }
-        }
+        self.batch_preview_rx = Some(spawn_batch_preview_load(item, ctx.clone()));
     }
 
     fn refresh_caption_preview(&mut self, ctx: &egui::Context) {
@@ -1503,6 +1556,84 @@ impl ClipatronApp {
 
         if let Some(err) = self.player.take_error() {
             self.banner = BannerState::Error(err);
+        }
+
+        // Poll async batch item preview loader (Video / AnimatedImage / ImageSequence)
+        if let Some(rx) = &self.batch_preview_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.batch_preview_rx = None;
+                    if self.batch_inspected_id == Some(res.item_id) {
+                        let thumbs: Vec<LoadedPreviewThumb> = res
+                            .thumbs
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, raw)| {
+                                let color_img = ColorImage::from_rgba_unmultiplied(
+                                    [raw.width, raw.height],
+                                    &raw.rgba,
+                                );
+                                let tex = ctx.load_texture(
+                                    format!("batch_prev_{}_{i}", res.item_id),
+                                    color_img,
+                                    TextureOptions::LINEAR,
+                                );
+                                LoadedPreviewThumb {
+                                    label: raw.label,
+                                    subtitle: raw.subtitle,
+                                    frame_index: raw.frame_index,
+                                    texture: tex,
+                                }
+                            })
+                            .collect();
+                        self.batch_preview_data = Some(LoadedBatchPreview {
+                            item_id: res.item_id,
+                            width: res.width,
+                            height: res.height,
+                            duration_secs: res.duration_secs,
+                            fps: res.fps,
+                            format_desc: res.format_desc,
+                            frame_count: res.frame_count,
+                            trim_bounds: res.trim_bounds,
+                            thumbs,
+                            error: res.error,
+                        });
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.batch_preview_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // Poll progressive thumbnails for the Sequence Frame Manager modal
+        let mut grid_done = false;
+        if let Some(loader) = &self.batch_grid_loader {
+            let item_id = loader.item_id;
+            for _ in 0..16 {
+                match loader.receiver.try_recv() {
+                    Ok((idx, w, h, rgba)) => {
+                        if self.batch_frame_manager_item_id == Some(item_id) {
+                            let color_img = ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                            let tex = ctx.load_texture(
+                                format!("batch_grid_{item_id}_{idx}"),
+                                color_img,
+                                TextureOptions::LINEAR,
+                            );
+                            self.batch_grid_thumbs.insert(idx, tex);
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        grid_done = true;
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                }
+            }
+        }
+        if grid_done {
+            self.batch_grid_loader = None;
         }
 
         // Poll active batch export runner
@@ -3801,10 +3932,12 @@ impl ClipatronApp {
             let keep_fps = self.anim_advanced.fps.clamp(1.0, self.anim_format.max_fps());
             let keep_loop = self.anim_advanced.loop_mode;
             let keep_pp = self.anim_advanced.ping_pong;
+            let keep_trim = self.anim_advanced.trim_transparency;
             self.anim_advanced =
                 AnimAdvancedSettings::from_preset(self.anim_format, self.anim_quality, keep_fps);
             self.anim_advanced.loop_mode = keep_loop;
             self.anim_advanced.ping_pong = keep_pp;
+            self.anim_advanced.trim_transparency = keep_trim;
         }
 
         let preset_defaults = AnimAdvancedSettings::from_preset(
@@ -3891,6 +4024,14 @@ impl ClipatronApp {
         ui.checkbox(
             &mut self.anim_advanced.ping_pong,
             "Ping-Pong (bounce forward & reverse)",
+        );
+
+        ui.checkbox(
+            &mut self.anim_advanced.trim_transparency,
+            "Trim transparency (auto-crop empty borders)",
+        )
+        .on_hover_text(
+            "Detects transparent margins across all frames (e.g. a 1000×1000 GIF that is half transparent) and resizes output to the tight non-transparent bounding box.",
         );
 
         ui.add_space(4.0);
@@ -5789,10 +5930,25 @@ impl ClipatronApp {
             });
     }
 
-    fn render_batch_workspace(&mut self, ctx: &egui::Context) {
-        self.refresh_batch_sequence_previews(ctx);
+    fn render_batch_inspector_panel(&mut self, ctx: &egui::Context) {
+        let Some(sel_id) = self.batch_inspected_id else {
+            return;
+        };
+        if self.batch_items.is_empty() {
+            return;
+        }
+        let Some(item) = self.batch_items.iter().find(|i| i.id == sel_id).cloned() else {
+            return;
+        };
 
-        egui::CentralPanel::default()
+        let mut open_frame_manager_for: Option<u64> = None;
+        let mut clicked_lightbox: Option<BatchLightboxState> = None;
+
+        egui::TopBottomPanel::bottom("batch_inspector_panel")
+            .resizable(true)
+            .default_height(212.0)
+            .min_height(152.0)
+            .max_height(380.0)
             .frame(
                 Frame::new()
                     .fill(theme::BG_VOID)
@@ -5804,13 +5960,459 @@ impl ClipatronApp {
                     }),
             )
             .show(ctx, |ui| {
+                let panel_resp = theme::deck_frame()
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ScrollArea::vertical()
+                            .id_salt("batch_inspector_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                // Header row
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(theme::section_heading("DETECTION PREVIEW"));
+                                    ui.label(
+                                        RichText::new(&item.rel_path)
+                                            .monospace()
+                                            .strong()
+                                            .size(11.5)
+                                            .color(theme::TEXT_PRIMARY),
+                                    );
+
+                                    if let Some((active, total)) = item.sequence_frame_counts() {
+                                        let btn_lbl = if active < total {
+                                            format!("All Frames ({active}/{total})...")
+                                        } else {
+                                            format!("All Frames ({total})...")
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(btn_lbl)
+                                                        .strong()
+                                                        .size(11.0)
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(theme::CYAN_FILL)
+                                                .stroke(Stroke::new(1.0_f32, theme::CYAN)),
+                                            )
+                                            .on_hover_text(
+                                                "View every frame in this sequence and choose frames to exclude",
+                                            )
+                                            .clicked()
+                                        {
+                                            open_frame_manager_for = Some(item.id);
+                                        }
+                                    }
+
+                                    if let Ok(settings) = self.build_batch_settings() {
+                                        if let Ok(out_p) = resolve_output_path(&item, &settings) {
+                                            let out_name = out_p
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| out_p.display().to_string());
+                                            ui.label(
+                                                RichText::new(format!("→ {out_name}"))
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(theme::EMERALD_BRIGHT),
+                                            )
+                                            .on_hover_text(out_p.display().to_string());
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(4.0);
+
+                                let preview_ready = self
+                                    .batch_preview_data
+                                    .as_ref()
+                                    .filter(|p| p.item_id == sel_id);
+                                let loading_preview =
+                                    self.batch_preview_rx.is_some() && preview_ready.is_none();
+
+                                // Metadata summary line (wrapped cleanly so nothing gets cut off)
+                                match &item.kind {
+                                    BatchItemKind::ImageSequence {
+                                        dir,
+                                        frames,
+                                        excluded,
+                                        width,
+                                        height,
+                                        ..
+                                    } => {
+                                        let total = frames.len();
+                                        let active = total.saturating_sub(
+                                            excluded.iter().filter(|&&i| i < total).count(),
+                                        );
+                                        let speed = self.parsed_speed().unwrap_or(1.0);
+                                        let eff_fps = (self.anim_advanced.fps * speed)
+                                            .clamp(1.0, self.anim_format.max_fps());
+                                        let est_dur = active as f64 / eff_fps;
+                                        let pp_note = if self.anim_advanced.ping_pong {
+                                            format!(" ({:.2}s ping-pong)", est_dur * 2.0)
+                                        } else {
+                                            String::new()
+                                        };
+                                        let frame_text = if active < total {
+                                            format!("{active}/{total} frames included")
+                                        } else {
+                                            format!("{total} frames")
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!(
+                                                    "Image Sequence  •  {frame_text}  •  {width}×{height}  •  ~{est_dur:.2}s at {eff_fps:.0} fps{pp_note}  •  {}",
+                                                    dir.display()
+                                                ))
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(theme::TEXT_SECONDARY),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    BatchItemKind::AnimatedImage {
+                                        path,
+                                        file_size_bytes,
+                                        format_label,
+                                    } => {
+                                        let meta_line = if let Some(prev) = preview_ready {
+                                            let mut parts = vec![prev.format_desc.clone()];
+                                            if prev.width > 0 && prev.height > 0 {
+                                                parts.push(format!("{}×{}", prev.width, prev.height));
+                                            }
+                                            if let Some(fc) = prev.frame_count {
+                                                parts.push(format!("{fc} frames"));
+                                            }
+                                            if let Some(dur) = prev.duration_secs {
+                                                parts.push(format!("{dur:.2}s"));
+                                            }
+                                            if let Some(fps) = prev.fps {
+                                                parts.push(format!("{fps:.1} fps"));
+                                            }
+                                            parts.push(format_file_size(*file_size_bytes));
+                                            parts.push(path.display().to_string());
+                                            parts.join("  •  ")
+                                        } else {
+                                            format!(
+                                                "Animated {format_label}  •  {}  •  {}",
+                                                format_file_size(*file_size_bytes),
+                                                path.display()
+                                            )
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(meta_line)
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(theme::TEXT_SECONDARY),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    BatchItemKind::Video {
+                                        path,
+                                        file_size_bytes,
+                                    } => {
+                                        let meta_line = if let Some(prev) = preview_ready {
+                                            let mut parts = vec![prev.format_desc.clone()];
+                                            if prev.width > 0 && prev.height > 0 {
+                                                parts.push(format!("{}×{}", prev.width, prev.height));
+                                            }
+                                            if let Some(dur) = prev.duration_secs {
+                                                parts.push(format_timestamp(dur, false));
+                                            }
+                                            if let Some(fps) = prev.fps {
+                                                parts.push(format!("{fps:.1} fps"));
+                                            }
+                                            parts.push(format_file_size(*file_size_bytes));
+                                            parts.push(path.display().to_string());
+                                            parts.join("  •  ")
+                                        } else {
+                                            format!(
+                                                "Video File  •  {}  •  {}",
+                                                format_file_size(*file_size_bytes),
+                                                path.display()
+                                            )
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(meta_line)
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(theme::TEXT_SECONDARY),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                }
+
+                                // Transparency trim badge (if transparent borders detected)
+                                if let Some(crop) = preview_ready.and_then(|p| p.trim_bounds) {
+                                    ui.add_space(3.0);
+                                    let (msg, fg) = if self.anim_advanced.trim_transparency {
+                                        (
+                                            format!(
+                                                "Trim transparency active: {}×{} → {}×{} (crop at {}, {})",
+                                                crop.src_w, crop.src_h, crop.w, crop.h, crop.x, crop.y
+                                            ),
+                                            theme::EMERALD_BRIGHT,
+                                        )
+                                    } else {
+                                        (
+                                            format!(
+                                                "Transparent border detected: {}×{} → {}×{}  (enable 'Trim transparency' to auto-crop)",
+                                                crop.src_w, crop.src_h, crop.w, crop.h
+                                            ),
+                                            theme::CYAN_BRIGHT,
+                                        )
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(msg).monospace().size(10.5).color(fg),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+
+                                if let BatchItemStatus::Failed(err) = &item.status {
+                                    ui.add_space(3.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("Export Error: {err}"))
+                                                .size(11.0)
+                                                .color(theme::CRIMSON_TEXT),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+
+                                ui.add_space(6.0);
+
+                                // Preview frames strip (Videos, Animated Images, AND Image Sequences!)
+                                if loading_preview {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(
+                                            RichText::new("Loading preview frames...")
+                                                .size(11.5)
+                                                .color(theme::TEXT_SECONDARY),
+                                        );
+                                    });
+                                } else if let Some(prev) = preview_ready {
+                                    if let Some(err) = &prev.error {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("Preview unavailable: {err}"))
+                                                    .size(11.0)
+                                                    .color(theme::CRIMSON_TEXT),
+                                            )
+                                            .wrap(),
+                                        );
+                                    } else if !prev.thumbs.is_empty() {
+                                        let show_crop = self.anim_advanced.trim_transparency
+                                            .then_some(prev.trim_bounds)
+                                            .flatten();
+                                        let is_seq = item.is_sequence();
+
+                                        ScrollArea::horizontal()
+                                            .id_salt("batch_inspector_thumbs_scroll")
+                                            .auto_shrink([false, true])
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    for (t_idx, thumb) in
+                                                        prev.thumbs.iter().enumerate()
+                                                    {
+                                                        let tsz = thumb.texture.size_vec2();
+                                                        let scale = (132.0 / tsz.x.max(1.0))
+                                                            .min(82.0 / tsz.y.max(1.0))
+                                                            .min(1.0);
+                                                        let disp = Vec2::new(
+                                                            (tsz.x * scale).max(24.0),
+                                                            (tsz.y * scale).max(24.0),
+                                                        );
+
+                                                        ui.vertical(|ui| {
+                                                            let (rect, resp) = ui.allocate_exact_size(
+                                                                disp + Vec2::splat(6.0),
+                                                                Sense::click(),
+                                                            );
+                                                            let painter = ui.painter();
+                                                            let border_col = if resp.hovered() {
+                                                                theme::CYAN_BRIGHT
+                                                            } else {
+                                                                theme::BORDER_DECK
+                                                            };
+                                                            painter.rect(
+                                                                rect,
+                                                                CornerRadius::same(4),
+                                                                theme::BG_MONITOR,
+                                                                Stroke::new(
+                                                                    if resp.hovered() { 1.5_f32 } else { 1.0_f32 },
+                                                                    border_col,
+                                                                ),
+                                                                egui::StrokeKind::Inside,
+                                                            );
+                                                            let img_rect = rect.shrink(3.0);
+                                                            paint_transparency_checkerboard(
+                                                                painter, img_rect, 6.0,
+                                                            );
+                                                            painter.image(
+                                                                thumb.texture.id(),
+                                                                img_rect,
+                                                                egui::Rect::from_min_max(
+                                                                    egui::pos2(0.0, 0.0),
+                                                                    egui::pos2(1.0, 1.0),
+                                                                ),
+                                                                Color32::WHITE,
+                                                            );
+                                                            if let Some(crop) = show_crop {
+                                                                paint_trim_crop_overlay(
+                                                                    painter, img_rect, crop,
+                                                                );
+                                                            }
+
+                                                            let resp = resp
+                                                                .on_hover_cursor(
+                                                                    egui::CursorIcon::PointingHand,
+                                                                )
+                                                                .on_hover_text(
+                                                                    "Click to inspect frame larger",
+                                                                );
+                                                            if resp.clicked() {
+                                                                if is_seq {
+                                                                    if let Some(fi) =
+                                                                        thumb.frame_index
+                                                                    {
+                                                                        clicked_lightbox = Some(
+                                                                            BatchLightboxState::SequenceFrame {
+                                                                                item_id: item.id,
+                                                                                frame_index: fi,
+                                                                                loaded_frame_index: None,
+                                                                                texture: None,
+                                                                            },
+                                                                        );
+                                                                    }
+                                                                } else {
+                                                                    clicked_lightbox = Some(
+                                                                        BatchLightboxState::PreviewThumb {
+                                                                            item_id: item.id,
+                                                                            thumb_index: t_idx,
+                                                                        },
+                                                                    );
+                                                                }
+                                                            }
+
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "{}  {}",
+                                                                    thumb.label, thumb.subtitle
+                                                                ))
+                                                                .monospace()
+                                                                .size(10.0)
+                                                                .color(theme::TEXT_SECONDARY),
+                                                            );
+                                                        });
+                                                        ui.add_space(6.0);
+                                                    }
+
+                                                    // Ordered frame summary beside thumbnails for ImageSequence
+                                                    if let BatchItemKind::ImageSequence {
+                                                        frames,
+                                                        excluded,
+                                                        ..
+                                                    } = &item.kind
+                                                    {
+                                                        ui.vertical(|ui| {
+                                                            ui.label(
+                                                                RichText::new(
+                                                                    "Detected Frame Order (click any preview or 'All Frames'):",
+                                                                )
+                                                                .strong()
+                                                                .size(11.0)
+                                                                .color(theme::CYAN),
+                                                            );
+                                                            let names: Vec<String> = frames
+                                                                .iter()
+                                                                .enumerate()
+                                                                .map(|(i, p)| {
+                                                                    let n = p
+                                                                        .file_name()
+                                                                        .map(|s| {
+                                                                            s.to_string_lossy()
+                                                                                .into_owned()
+                                                                        })
+                                                                        .unwrap_or_default();
+                                                                    if excluded.contains(&i) {
+                                                                        format!("#{}: [EXCL] {n}", i + 1)
+                                                                    } else {
+                                                                        format!("#{}: {n}", i + 1)
+                                                                    }
+                                                                })
+                                                                .collect();
+                                                            let shown = if names.len() <= 6 {
+                                                                names.join("   ")
+                                                            } else {
+                                                                format!(
+                                                                    "{}   ...   {}",
+                                                                    names[..3].join("   "),
+                                                                    names[names.len() - 2..]
+                                                                        .join("   ")
+                                                                )
+                                                            };
+                                                            ui.label(
+                                                                RichText::new(shown)
+                                                                    .monospace()
+                                                                    .size(10.5)
+                                                                    .color(theme::TEXT_PRIMARY),
+                                                            );
+                                                        });
+                                                    }
+                                                });
+                                            });
+                                    }
+                                }
+                            });
+                    });
+                theme::paint_top_glow_line(
+                    ui.painter(),
+                    panel_resp.response.rect,
+                    theme::CYAN,
+                    theme::VIOLET,
+                );
+            });
+
+        if let Some(id) = open_frame_manager_for {
+            self.open_sequence_frame_manager(id, ctx);
+        }
+        if let Some(lb) = clicked_lightbox {
+            self.batch_lightbox = Some(lb);
+        }
+    }
+
+    fn render_batch_workspace(&mut self, ctx: &egui::Context) {
+        let has_inspector = self.batch_inspected_id.is_some() && !self.batch_items.is_empty();
+        let mut open_frame_manager_for: Option<u64> = None;
+
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(theme::BG_VOID)
+                    .inner_margin(Margin {
+                        left: 14,
+                        right: 10,
+                        top: 0,
+                        bottom: if has_inspector { 8 } else { 12 },
+                    }),
+            )
+            .show(ctx, |ui| {
                 let outer_resp = theme::deck_frame()
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
                         let running = self.is_batch_running();
 
                         // Top filter + bulk selection toolbar
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             for f in BatchFilter::ALL {
                                 ui.selectable_value(&mut self.batch_filter, f, f.label());
                             }
@@ -5842,8 +6444,17 @@ impl ClipatronApp {
                                     }
                                 }
                                 if ui
+                                    .small_button("Animated")
+                                    .on_hover_text("Select only GIF / WebP / APNG / AVIF files")
+                                    .clicked()
+                                {
+                                    for item in &mut self.batch_items {
+                                        item.selected = item.is_animated_image();
+                                    }
+                                }
+                                if ui
                                     .small_button("Sequences")
-                                    .on_hover_text("Select only image sequences")
+                                    .on_hover_text("Select only image sequence folders")
                                     .clicked()
                                 {
                                     for item in &mut self.batch_items {
@@ -5882,13 +6493,18 @@ impl ClipatronApp {
                             .filter(|&&i| self.batch_items[i].selected)
                             .count();
                         let total_vids = self.batch_items.iter().filter(|i| i.is_video()).count();
+                        let total_anims = self
+                            .batch_items
+                            .iter()
+                            .filter(|i| i.is_animated_image())
+                            .count();
                         let total_seqs =
                             self.batch_items.iter().filter(|i| i.is_sequence()).count();
 
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "Detected: {total_vids} video(s)  •  {total_seqs} image sequence folder(s)"
+                                    "Detected: {total_vids} video(s)  •  {total_anims} animated image(s)  •  {total_seqs} image sequence(s)"
                                 ))
                                 .size(11.5)
                                 .color(theme::TEXT_SECONDARY),
@@ -5936,21 +6552,16 @@ impl ClipatronApp {
                             painter.text(
                                 avail.center() + Vec2::new(0.0, 28.0),
                                 Align2::CENTER_CENTER,
-                                "Automatically finds video files AND self-contained image sequence folders (e.g. dir_a: 1–6.png, dir_b: 1–50.png).",
+                                "Finds videos, animated images (GIF/WebP/APNG/AVIF), and image sequence folders (e.g. dir_a: 1–6.png).",
                                 egui::FontId::proportional(12.0),
                                 theme::TEXT_SECONDARY,
                             );
                             return;
                         }
 
-                        // Split central area: scrollable detected items list + bottom verification inspector
-                        let has_inspector = self.batch_inspected_id.is_some();
-                        let inspector_h = if has_inspector { 196.0 } else { 0.0 };
-                        let list_h = (ui.available_height() - inspector_h - 10.0).max(140.0);
-
+                        // Fill 100% of remaining vertical space in CentralPanel (inspector sits cleanly below!)
                         ScrollArea::vertical()
                             .id_salt("batch_items_scroll")
-                            .max_height(list_h)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 for idx in visible_indices {
@@ -5960,11 +6571,12 @@ impl ClipatronApp {
                                     let rel_path = self.batch_items[idx].rel_path.clone();
                                     let detail = self.batch_items[idx].detail_summary();
                                     let status = self.batch_items[idx].status.clone();
-                                    let frame_count = match &self.batch_items[idx].kind {
-                                        BatchItemKind::ImageSequence { frames, .. } => {
-                                            Some(frames.len())
+                                    let seq_counts = self.batch_items[idx].sequence_frame_counts();
+                                    let anim_fmt_label = match &self.batch_items[idx].kind {
+                                        BatchItemKind::AnimatedImage { format_label, .. } => {
+                                            Some(format_label.clone())
                                         }
-                                        BatchItemKind::Video { .. } => None,
+                                        _ => None,
                                     };
 
                                     let row_fill = if is_inspected {
@@ -5992,24 +6604,45 @@ impl ClipatronApp {
                                                     ),
                                                 );
 
-                                                // Kind badge: VIDEO vs SEQ (N)
+                                                // Kind badge: VIDEO vs GIF/WEBP/APNG/AVIF vs SEQ (N)
                                                 let (badge_text, badge_bg, badge_border, badge_fg) =
-                                                    if let Some(n) = frame_count {
+                                                    if let Some((active, total)) = seq_counts {
+                                                        if active < total {
+                                                            (
+                                                                format!("SEQ ({active}/{total})"),
+                                                                Color32::from_rgba_unmultiplied(
+                                                                    255, 180, 40, 34,
+                                                                ),
+                                                                theme::AMBER,
+                                                                theme::AMBER,
+                                                            )
+                                                        } else {
+                                                            (
+                                                                format!("SEQ ({total})"),
+                                                                theme::EMERALD_FILL,
+                                                                theme::EMERALD,
+                                                                theme::EMERALD_BRIGHT,
+                                                            )
+                                                        }
+                                                    } else if let Some(fmt_lbl) = anim_fmt_label {
                                                         (
-                                                            format!("SEQ ({n})"),
-                                                            theme::EMERALD_FILL,
-                                                            theme::EMERALD,
-                                                            theme::EMERALD_BRIGHT,
+                                                            fmt_lbl,
+                                                            Color32::from_rgba_unmultiplied(
+                                                                0, 216, 255, 28,
+                                                            ),
+                                                            theme::CYAN,
+                                                            theme::CYAN_BRIGHT,
                                                         )
                                                     } else {
                                                         (
                                                             "VIDEO".to_string(),
                                                             theme::VIOLET_DIM_BG,
                                                             theme::VIOLET,
-                                                            theme::CYAN_BRIGHT,
+                                                            theme::TEXT_PRIMARY,
                                                         )
                                                     };
-                                                Frame::new()
+
+                                                let badge_resp = Frame::new()
                                                     .fill(badge_bg)
                                                     .stroke(Stroke::new(1.0_f32, badge_border))
                                                     .corner_radius(CornerRadius::same(3))
@@ -6022,9 +6655,23 @@ impl ClipatronApp {
                                                                 .size(10.5)
                                                                 .color(badge_fg),
                                                         );
-                                                    });
+                                                    })
+                                                    .response
+                                                    .interact(Sense::click());
+                                                if is_seq {
+                                                    let badge_resp = badge_resp
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                        .on_hover_text(
+                                                            "Click to view all frames & exclude unwanted ones",
+                                                        );
+                                                    if badge_resp.clicked() {
+                                                        open_frame_manager_for = Some(item_id);
+                                                    }
+                                                }
 
-                                                // Clickable path + details to inspect & verify
+                                                // Clickable path: single click inspects, double-click opens Sequence Frame Manager
                                                 let path_resp = ui.selectable_label(
                                                     is_inspected,
                                                     RichText::new(&rel_path)
@@ -6032,7 +6679,14 @@ impl ClipatronApp {
                                                         .size(12.5)
                                                         .color(theme::TEXT_PRIMARY),
                                                 );
-                                                if path_resp.clicked() {
+                                                if is_seq {
+                                                    path_resp.clone().on_hover_text(
+                                                        "Click to preview • Double-click (or click Frames) to view all frames & choose exclusions",
+                                                    );
+                                                }
+                                                if path_resp.double_clicked() && is_seq {
+                                                    open_frame_manager_for = Some(item_id);
+                                                } else if path_resp.clicked() {
                                                     self.batch_inspected_id = Some(item_id);
                                                 }
 
@@ -6049,65 +6703,94 @@ impl ClipatronApp {
 
                                                 ui.with_layout(
                                                     Layout::right_to_left(Align::Center),
-                                                    |ui| match &status {
-                                                        BatchItemStatus::Idle => {}
-                                                        BatchItemStatus::Queued => {
-                                                            ui.label(
-                                                                RichText::new("Queued")
+                                                    |ui| {
+                                                        match &status {
+                                                            BatchItemStatus::Idle => {}
+                                                            BatchItemStatus::Queued => {
+                                                                ui.label(
+                                                                    RichText::new("Queued")
+                                                                        .monospace()
+                                                                        .size(11.0)
+                                                                        .color(theme::TEXT_MUTED),
+                                                                );
+                                                            }
+                                                            BatchItemStatus::Running {
+                                                                progress,
+                                                                ..
+                                                            } => {
+                                                                ui.label(
+                                                                    RichText::new(format!(
+                                                                        "{:.0}%",
+                                                                        progress * 100.0
+                                                                    ))
                                                                     .monospace()
-                                                                    .size(11.0)
-                                                                    .color(theme::TEXT_MUTED),
-                                                            );
-                                                        }
-                                                        BatchItemStatus::Running {
-                                                            progress,
-                                                            ..
-                                                        } => {
-                                                            ui.label(
-                                                                RichText::new(format!(
-                                                                    "{:.0}%",
-                                                                    progress * 100.0
-                                                                ))
-                                                                .monospace()
-                                                                .strong()
-                                                                .size(11.0)
-                                                                .color(theme::AMBER),
-                                                            );
-                                                            ui.spinner();
-                                                        }
-                                                        BatchItemStatus::Done {
-                                                            output_path,
-                                                            size_bytes,
-                                                        } => {
-                                                            ui.label(
-                                                                RichText::new(format!(
-                                                                    "✓ {}",
-                                                                    format_file_size(*size_bytes)
-                                                                ))
-                                                                .monospace()
-                                                                .strong()
-                                                                .size(11.0)
-                                                                .color(theme::EMERALD),
-                                                            )
-                                                            .on_hover_text(
-                                                                output_path.display().to_string(),
-                                                            );
-                                                        }
-                                                        BatchItemStatus::Failed(err) => {
-                                                            ui.label(
-                                                                RichText::new("✗ Failed")
                                                                     .strong()
                                                                     .size(11.0)
-                                                                    .color(theme::CRIMSON),
-                                                            )
-                                                            .on_hover_text(err);
-                                                        }
-                                                        BatchItemStatus::Cancelled => {
-                                                            ui.label(
-                                                                RichText::new("Cancelled")
+                                                                    .color(theme::AMBER),
+                                                                );
+                                                                ui.spinner();
+                                                            }
+                                                            BatchItemStatus::Done {
+                                                                output_path,
+                                                                size_bytes,
+                                                            } => {
+                                                                ui.label(
+                                                                    RichText::new(format!(
+                                                                        "✓ {}",
+                                                                        format_file_size(
+                                                                            *size_bytes
+                                                                        )
+                                                                    ))
+                                                                    .monospace()
+                                                                    .strong()
                                                                     .size(11.0)
-                                                                    .color(theme::TEXT_MUTED),
-                                                            );
+                                                                    .color(theme::EMERALD),
+                                                                )
+                                                                .on_hover_text(
+                                                                    output_path
+                                                                        .display()
+                                                                        .to_string(),
+                                                                );
+                                                            }
+                                                            BatchItemStatus::Failed(err) => {
+                                                                ui.label(
+                                                                    RichText::new("✗ Failed")
+                                                                        .strong()
+                                                                        .size(11.0)
+                                                                        .color(theme::CRIMSON),
+                                                                )
+                                                                .on_hover_text(err);
+                                                            }
+                                                            BatchItemStatus::Cancelled => {
+                                                                ui.label(
+                                                                    RichText::new("Cancelled")
+                                                                        .size(11.0)
+                                                                        .color(theme::TEXT_MUTED),
+                                                                );
+                                                            }
+                                                        }
+
+                                                        if is_seq {
+                                                            if ui
+                                                                .add_enabled(
+                                                                    !running,
+                                                                    egui::Button::new(
+                                                                        RichText::new("Frames...")
+                                                                            .size(10.5)
+                                                                            .color(
+                                                                                theme::CYAN_BRIGHT,
+                                                                            ),
+                                                                    )
+                                                                    .small(),
+                                                                )
+                                                                .on_hover_text(
+                                                                    "View all frames in this sequence and exclude any unwanted ones",
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                open_frame_manager_for =
+                                                                    Some(item_id);
+                                                            }
                                                         }
                                                     },
                                                 );
@@ -6116,179 +6799,6 @@ impl ClipatronApp {
                                     ui.add_space(3.0);
                                 }
                             });
-
-                        // ---- DETECTION VERIFICATION INSPECTOR ----
-                        if let Some(sel_id) = self.batch_inspected_id {
-                            if let Some(item) = self.batch_items.iter().find(|i| i.id == sel_id).cloned() {
-                                ui.add_space(6.0);
-                                ui.separator();
-                                ui.add_space(6.0);
-
-                                theme::well_frame().show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(theme::section_heading("DETECTION PREVIEW"));
-                                        ui.label(
-                                            RichText::new(&item.rel_path)
-                                                .monospace()
-                                                .strong()
-                                                .size(11.5)
-                                                .color(theme::TEXT_PRIMARY),
-                                        );
-                                        if let Ok(settings) = self.build_batch_settings() {
-                                            if let Ok(out_p) = resolve_output_path(&item, &settings) {
-                                                ui.with_layout(
-                                                    Layout::right_to_left(Align::Center),
-                                                    |ui| {
-                                                        let out_name = out_p
-                                                            .file_name()
-                                                            .map(|n| n.to_string_lossy().into_owned())
-                                                            .unwrap_or_else(|| out_p.display().to_string());
-                                                        ui.label(
-                                                            RichText::new(format!("→ {out_name}"))
-                                                                .monospace()
-                                                                .size(11.0)
-                                                                .color(theme::EMERALD_BRIGHT),
-                                                        )
-                                                        .on_hover_text(out_p.display().to_string());
-                                                    },
-                                                );
-                                            }
-                                        }
-                                    });
-
-                                    ui.add_space(4.0);
-
-                                    match &item.kind {
-                                        BatchItemKind::ImageSequence {
-                                            dir,
-                                            frames,
-                                            width,
-                                            height,
-                                            ..
-                                        } => {
-                                            let speed = self.parsed_speed().unwrap_or(1.0);
-                                            let eff_fps = (self.anim_advanced.fps * speed)
-                                                .clamp(1.0, self.anim_format.max_fps());
-                                            let est_dur = frames.len() as f64 / eff_fps;
-                                            let pp_note = if self.anim_advanced.ping_pong {
-                                                format!(" ({:.2}s ping-pong)", est_dur * 2.0)
-                                            } else {
-                                                String::new()
-                                            };
-
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} frames  •  {}×{}  •  ~{:.2}s at {:.0} fps{pp_note}  •  {}",
-                                                    frames.len(),
-                                                    width,
-                                                    height,
-                                                    est_dur,
-                                                    eff_fps,
-                                                    dir.display()
-                                                ))
-                                                .monospace()
-                                                .size(11.0)
-                                                .color(theme::TEXT_SECONDARY),
-                                            );
-
-                                            ui.add_space(6.0);
-
-                                            // Visual First / Middle / Last frame thumbnails so user can verify sequence
-                                            ui.horizontal(|ui| {
-                                                for (label, tex) in &self.batch_preview_thumbs {
-                                                    let tsz = tex.size_vec2();
-                                                    let scale = (118.0 / tsz.x.max(1.0))
-                                                        .min(76.0 / tsz.y.max(1.0))
-                                                        .min(1.0);
-                                                    let disp = tsz * scale;
-                                                    ui.vertical(|ui| {
-                                                        Frame::new()
-                                                            .fill(theme::BG_MONITOR)
-                                                            .stroke(Stroke::new(
-                                                                1.0_f32,
-                                                                theme::BORDER_DECK,
-                                                            ))
-                                                            .corner_radius(CornerRadius::same(4))
-                                                            .inner_margin(Margin::same(3))
-                                                            .show(ui, |ui| {
-                                                                ui.image((tex.id(), disp));
-                                                            });
-                                                        ui.label(
-                                                            RichText::new(label)
-                                                                .monospace()
-                                                                .size(10.0)
-                                                                .color(theme::TEXT_SECONDARY),
-                                                        );
-                                                    });
-                                                    ui.add_space(6.0);
-                                                }
-
-                                                // Ordered frame list preview
-                                                ui.vertical(|ui| {
-                                                    ui.label(
-                                                        RichText::new("Detected Frame Order:")
-                                                            .strong()
-                                                            .size(11.0)
-                                                            .color(theme::CYAN),
-                                                    );
-                                                    let names: Vec<String> = frames
-                                                        .iter()
-                                                        .enumerate()
-                                                        .map(|(i, p)| {
-                                                            let n = p
-                                                                .file_name()
-                                                                .map(|s| {
-                                                                    s.to_string_lossy().into_owned()
-                                                                })
-                                                                .unwrap_or_default();
-                                                            format!("#{}: {n}", i + 1)
-                                                        })
-                                                        .collect();
-                                                    let shown = if names.len() <= 6 {
-                                                        names.join("   ")
-                                                    } else {
-                                                        format!(
-                                                            "{}   ...   {}",
-                                                            names[..3].join("   "),
-                                                            names[names.len() - 2..].join("   ")
-                                                        )
-                                                    };
-                                                    ui.label(
-                                                        RichText::new(shown)
-                                                            .monospace()
-                                                            .size(10.5)
-                                                            .color(theme::TEXT_PRIMARY),
-                                                    );
-                                                });
-                                            });
-                                        }
-                                        BatchItemKind::Video {
-                                            path,
-                                            file_size_bytes,
-                                        } => {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "Video File  •  {}  •  {}",
-                                                    format_file_size(*file_size_bytes),
-                                                    path.display()
-                                                ))
-                                                .monospace()
-                                                .size(11.0)
-                                                .color(theme::TEXT_SECONDARY),
-                                            );
-                                            if let BatchItemStatus::Failed(err) = &item.status {
-                                                ui.add_space(4.0);
-                                                ui.label(
-                                                    RichText::new(format!("Error: {err}"))
-                                                        .size(11.5)
-                                                        .color(theme::CRIMSON_TEXT),
-                                                );
-                                            }
-                                        }
-                                    }
-                                });
-                            }
-                        }
                     });
                 theme::paint_top_glow_line(
                     ui.painter(),
@@ -6297,6 +6807,765 @@ impl ClipatronApp {
                     theme::VIOLET,
                 );
             });
+
+        if let Some(id) = open_frame_manager_for {
+            self.open_sequence_frame_manager(id, ctx);
+        }
+    }
+
+    fn render_batch_frame_manager(&mut self, ctx: &egui::Context) {
+        let Some(item_id) = self.batch_frame_manager_item_id else {
+            return;
+        };
+        let Some(item_idx) = self.batch_items.iter().position(|i| i.id == item_id) else {
+            self.close_sequence_frame_manager();
+            return;
+        };
+
+        let (title, total_frames, frames_snapshot, excluded_snapshot) =
+            match &self.batch_items[item_idx].kind {
+                BatchItemKind::ImageSequence {
+                    frames, excluded, ..
+                } => (
+                    self.batch_items[item_idx].rel_path.clone(),
+                    frames.len(),
+                    frames.clone(),
+                    excluded.clone(),
+                ),
+                _ => {
+                    self.close_sequence_frame_manager();
+                    return;
+                }
+            };
+
+        let active_count = total_frames
+            .saturating_sub(excluded_snapshot.iter().filter(|&&i| i < total_frames).count());
+        let running = self.is_batch_running();
+        let show_crop = self
+            .anim_advanced
+            .trim_transparency
+            .then(|| {
+                self.batch_preview_data
+                    .as_ref()
+                    .filter(|p| p.item_id == item_id)
+                    .and_then(|p| p.trim_bounds)
+            })
+            .flatten();
+
+        let screen = ctx.screen_rect();
+        let default_size = Vec2::new(
+            (screen.width() * 0.82).clamp(520.0, 1180.0),
+            (screen.height() * 0.78).clamp(380.0, 780.0),
+        );
+
+        let mut open = true;
+        let mut exclusions_changed = false;
+        let mut toggle_indices: Vec<usize> = Vec::new();
+        let mut bulk_action: Option<u8> = None; // 1=all, 2=none, 3=invert, 4=every 2nd
+        let mut open_lightbox_frame: Option<usize> = None;
+
+        egui::Window::new(format!("Sequence Frames — {title}"))
+            .id(Id::new("batch_sequence_frame_manager"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size(default_size)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(theme::deck_frame().inner_margin(Margin::same(12)))
+            .show(ctx, |ui| {
+                // Toolbar
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Included: {active_count} / {total_frames} frames"
+                        ))
+                        .monospace()
+                        .strong()
+                        .size(12.0)
+                        .color(if active_count == 0 {
+                            theme::CRIMSON
+                        } else if active_count < total_frames {
+                            theme::AMBER
+                        } else {
+                            theme::EMERALD_BRIGHT
+                        }),
+                    );
+
+                    ui.separator();
+
+                    ui.add_enabled_ui(!running, |ui| {
+                        if ui.small_button("Include All").clicked() {
+                            bulk_action = Some(1);
+                        }
+                        if ui.small_button("Exclude All").clicked() {
+                            bulk_action = Some(2);
+                        }
+                        if ui.small_button("Invert").clicked() {
+                            bulk_action = Some(3);
+                        }
+                        if ui
+                            .small_button("Keep Every 2nd")
+                            .on_hover_text("Keep odd-numbered frames (#1, #3, #5...) and exclude even ones")
+                            .clicked()
+                        {
+                            bulk_action = Some(4);
+                        }
+                    });
+
+                    ui.separator();
+                    ui.label(
+                        RichText::new("Zoom")
+                            .size(11.0)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut self.batch_grid_thumb_size, 84.0..=210.0)
+                            .show_value(false),
+                    );
+
+                    if self.batch_grid_loader.is_some() {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(format!(
+                                "Loading {}/{total_frames}...",
+                                self.batch_grid_thumbs.len()
+                            ))
+                            .size(10.5)
+                            .color(theme::TEXT_MUTED),
+                        );
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Click any thumbnail to inspect large • Toggle checkboxes (or right-click a frame) to exclude frames from the exported GIF",
+                    )
+                    .size(11.0)
+                    .color(theme::TEXT_SECONDARY),
+                );
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // Responsive scrollable thumbnail grid
+                let thumb_dim = self.batch_grid_thumb_size;
+                let card_w = thumb_dim + 16.0;
+                let cols = ((ui.available_width() / (card_w + 8.0)).floor() as usize).max(1);
+
+                ScrollArea::vertical()
+                    .id_salt("batch_frame_manager_grid_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for row_start in (0..total_frames).step_by(cols) {
+                            let row_end = (row_start + cols).min(total_frames);
+                            ui.horizontal(|ui| {
+                                for f_idx in row_start..row_end {
+                                    let is_excluded = excluded_snapshot.contains(&f_idx);
+                                    let fname = frames_snapshot[f_idx]
+                                        .file_name()
+                                        .map(|s| s.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| format!("frame_{}", f_idx + 1));
+
+                                    let card_fill = if is_excluded {
+                                        Color32::from_rgba_unmultiplied(45, 16, 24, 180)
+                                    } else {
+                                        theme::BG_WELL
+                                    };
+                                    let card_stroke = if is_excluded {
+                                        theme::CRIMSON
+                                    } else {
+                                        theme::BORDER_WELL
+                                    };
+
+                                    Frame::new()
+                                        .fill(card_fill)
+                                        .stroke(Stroke::new(1.0_f32, card_stroke))
+                                        .corner_radius(CornerRadius::same(5))
+                                        .inner_margin(Margin::same(6))
+                                        .show(ui, |ui| {
+                                            ui.set_width(thumb_dim + 4.0);
+                                            ui.vertical(|ui| {
+                                                // Clickable thumbnail area
+                                                let box_size = Vec2::new(thumb_dim, thumb_dim * 0.78);
+                                                let (rect, resp) = ui.allocate_exact_size(
+                                                    box_size,
+                                                    Sense::click(),
+                                                );
+                                                let painter = ui.painter();
+                                                painter.rect_filled(
+                                                    rect,
+                                                    CornerRadius::same(3),
+                                                    theme::BG_MONITOR,
+                                                );
+
+                                                if let Some(tex) =
+                                                    self.batch_grid_thumbs.get(&f_idx)
+                                                {
+                                                    let tsz = tex.size_vec2();
+                                                    let s = (rect.width() / tsz.x.max(1.0))
+                                                        .min(rect.height() / tsz.y.max(1.0));
+                                                    let draw_sz = tsz * s;
+                                                    let img_rect = egui::Rect::from_center_size(
+                                                        rect.center(),
+                                                        draw_sz,
+                                                    );
+                                                    paint_transparency_checkerboard(
+                                                        painter, img_rect, 6.0,
+                                                    );
+                                                    let tint = if is_excluded {
+                                                        Color32::from_rgba_unmultiplied(
+                                                            160, 120, 120, 135,
+                                                        )
+                                                    } else {
+                                                        Color32::WHITE
+                                                    };
+                                                    painter.image(
+                                                        tex.id(),
+                                                        img_rect,
+                                                        egui::Rect::from_min_max(
+                                                            egui::pos2(0.0, 0.0),
+                                                            egui::pos2(1.0, 1.0),
+                                                        ),
+                                                        tint,
+                                                    );
+                                                    if let Some(crop) = show_crop {
+                                                        paint_trim_crop_overlay(
+                                                            painter, img_rect, crop,
+                                                        );
+                                                    }
+                                                } else {
+                                                    painter.text(
+                                                        rect.center(),
+                                                        Align2::CENTER_CENTER,
+                                                        "...",
+                                                        egui::FontId::monospace(12.0),
+                                                        theme::TEXT_MUTED,
+                                                    );
+                                                }
+
+                                                if is_excluded {
+                                                    painter.rect_filled(
+                                                        egui::Rect::from_min_size(
+                                                            rect.min + Vec2::new(4.0, 4.0),
+                                                            Vec2::new(62.0, 16.0),
+                                                        ),
+                                                        CornerRadius::same(3),
+                                                        Color32::from_rgba_unmultiplied(
+                                                            180, 30, 50, 220,
+                                                        ),
+                                                    );
+                                                    painter.text(
+                                                        rect.min + Vec2::new(35.0, 12.0),
+                                                        Align2::CENTER_CENTER,
+                                                        "EXCLUDED",
+                                                        egui::FontId::monospace(9.5),
+                                                        Color32::WHITE,
+                                                    );
+                                                } else if resp.hovered() {
+                                                    painter.rect_stroke(
+                                                        rect,
+                                                        CornerRadius::same(3),
+                                                        Stroke::new(1.5_f32, theme::CYAN_BRIGHT),
+                                                        egui::StrokeKind::Inside,
+                                                    );
+                                                }
+
+                                                let resp = resp
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .on_hover_text(
+                                                        "Left-click: view large • Right-click: toggle include/exclude",
+                                                    );
+                                                if resp.clicked() {
+                                                    open_lightbox_frame = Some(f_idx);
+                                                } else if resp.secondary_clicked() && !running {
+                                                    toggle_indices.push(f_idx);
+                                                }
+
+                                                ui.add_space(4.0);
+
+                                                // Include checkbox + frame number & filename
+                                                let mut included = !is_excluded;
+                                                ui.horizontal(|ui| {
+                                                    let cb = ui.add_enabled(
+                                                        !running,
+                                                        egui::Checkbox::without_text(&mut included),
+                                                    );
+                                                    if cb.changed() {
+                                                        toggle_indices.push(f_idx);
+                                                    }
+                                                    let short_name = truncate_middle(&fname, 16);
+                                                    let lbl = RichText::new(format!(
+                                                        "#{} {short_name}",
+                                                        f_idx + 1
+                                                    ))
+                                                    .monospace()
+                                                    .size(10.0)
+                                                    .color(if is_excluded {
+                                                        theme::TEXT_MUTED
+                                                    } else {
+                                                        theme::TEXT_PRIMARY
+                                                    });
+                                                    let lbl = if is_excluded {
+                                                        lbl.strikethrough()
+                                                    } else {
+                                                        lbl
+                                                    };
+                                                    ui.label(lbl).on_hover_text(&fname);
+                                                });
+                                            });
+                                        });
+                                    ui.add_space(4.0);
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+                    });
+            });
+
+        if !toggle_indices.is_empty() || bulk_action.is_some() {
+            if let Some(BatchItemKind::ImageSequence {
+                frames, excluded, ..
+            }) = self.batch_items.get_mut(item_idx).map(|i| &mut i.kind)
+            {
+                let total = frames.len();
+                match bulk_action {
+                    Some(1) => excluded.clear(),
+                    Some(2) => {
+                        excluded.clear();
+                        for i in 0..total {
+                            excluded.insert(i);
+                        }
+                    }
+                    Some(3) => {
+                        let next: std::collections::BTreeSet<usize> =
+                            (0..total).filter(|i| !excluded.contains(i)).collect();
+                        *excluded = next;
+                    }
+                    Some(4) => {
+                        excluded.clear();
+                        for i in (1..total).step_by(2) {
+                            excluded.insert(i);
+                        }
+                    }
+                    _ => {}
+                }
+                for idx in toggle_indices {
+                    if !excluded.remove(&idx) {
+                        excluded.insert(idx);
+                    }
+                }
+                exclusions_changed = true;
+            }
+        }
+
+        if exclusions_changed {
+            self.invalidate_batch_preview_if(item_id);
+        }
+
+        if let Some(f_idx) = open_lightbox_frame {
+            self.batch_lightbox = Some(BatchLightboxState::SequenceFrame {
+                item_id,
+                frame_index: f_idx,
+                loaded_frame_index: None,
+                texture: None,
+            });
+        }
+
+        if !open {
+            self.close_sequence_frame_manager();
+        }
+    }
+
+    fn render_batch_lightbox(&mut self, ctx: &egui::Context) {
+        if self.batch_lightbox.is_none() {
+            return;
+        }
+
+        // Escape closes lightbox
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.batch_lightbox = None;
+            return;
+        }
+
+        let left_pressed = ctx.input(|i| i.key_pressed(Key::ArrowLeft));
+        let right_pressed = ctx.input(|i| i.key_pressed(Key::ArrowRight));
+        let space_pressed = ctx.input(|i| i.key_pressed(Key::Space));
+
+        let mut close_lightbox = false;
+        let mut toggle_seq_frame: Option<(u64, usize)> = None;
+        let mut open_all_frames_for: Option<u64> = None;
+
+        // First, if SequenceFrame needs to load high-res texture for current frame_index, do it now
+        if let Some(BatchLightboxState::SequenceFrame {
+            item_id,
+            frame_index,
+            loaded_frame_index,
+            texture,
+        }) = &mut self.batch_lightbox
+        {
+            if let Some(item) = self.batch_items.iter().find(|i| i.id == *item_id) {
+                if let BatchItemKind::ImageSequence { frames, .. } = &item.kind {
+                    if frames.is_empty() {
+                        close_lightbox = true;
+                    } else {
+                        if left_pressed && *frame_index > 0 {
+                            *frame_index -= 1;
+                        }
+                        if right_pressed && *frame_index + 1 < frames.len() {
+                            *frame_index += 1;
+                        }
+                        *frame_index = (*frame_index).min(frames.len() - 1);
+                        if *loaded_frame_index != Some(*frame_index) {
+                            let path = &frames[*frame_index];
+                            if let Ok((w, h, rgba)) = load_frame_thumbnail(path, 960) {
+                                let img = ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                                let tex = ctx.load_texture(
+                                    format!("batch_lightbox_seq_{item_id}_{frame_index}"),
+                                    img,
+                                    TextureOptions::LINEAR,
+                                );
+                                *texture = Some(tex);
+                                *loaded_frame_index = Some(*frame_index);
+                            }
+                        }
+                    }
+                } else {
+                    close_lightbox = true;
+                }
+            } else {
+                close_lightbox = true;
+            }
+        } else if let Some(BatchLightboxState::PreviewThumb {
+            item_id,
+            thumb_index,
+        }) = &mut self.batch_lightbox
+        {
+            let count = self
+                .batch_preview_data
+                .as_ref()
+                .filter(|p| p.item_id == *item_id)
+                .map(|p| p.thumbs.len())
+                .unwrap_or(0);
+            if count == 0 {
+                close_lightbox = true;
+            } else {
+                if left_pressed && *thumb_index > 0 {
+                    *thumb_index -= 1;
+                }
+                if right_pressed && *thumb_index + 1 < count {
+                    *thumb_index += 1;
+                }
+                *thumb_index = (*thumb_index).min(count - 1);
+            }
+        }
+
+        if close_lightbox {
+            self.batch_lightbox = None;
+            return;
+        }
+
+        let screen = ctx.screen_rect();
+        let max_img_w = (screen.width() * 0.72).clamp(320.0, 960.0);
+        let max_img_h = (screen.height() * 0.64).clamp(240.0, 680.0);
+
+        let mut open = true;
+        let running = self.is_batch_running();
+        let trim_on = self.anim_advanced.trim_transparency;
+
+        egui::Window::new("Frame Preview")
+            .id(Id::new("batch_frame_lightbox"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Foreground)
+            .frame(theme::deck_frame().inner_margin(Margin::same(12)))
+            .show(ctx, |ui| match &mut self.batch_lightbox {
+                Some(BatchLightboxState::PreviewThumb {
+                    item_id,
+                    thumb_index,
+                }) => {
+                    let Some(prev) = self
+                        .batch_preview_data
+                        .as_ref()
+                        .filter(|p| p.item_id == *item_id)
+                    else {
+                        return;
+                    };
+                    let total = prev.thumbs.len();
+                    let cur = (*thumb_index).min(total.saturating_sub(1));
+                    let thumb = &prev.thumbs[cur];
+                    let show_crop = trim_on.then_some(prev.trim_bounds).flatten();
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{}  •  {}  ({} / {})",
+                                thumb.label,
+                                thumb.subtitle,
+                                cur + 1,
+                                total
+                            ))
+                            .monospace()
+                            .strong()
+                            .size(12.0)
+                            .color(theme::CYAN_BRIGHT),
+                        );
+                        if prev.width > 0 && prev.height > 0 {
+                            ui.label(
+                                RichText::new(format!("{}×{}", prev.width, prev.height))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                        }
+                        if let Some(crop) = show_crop {
+                            ui.label(
+                                RichText::new(format!("→ Trim {}×{}", crop.w, crop.h))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(theme::EMERALD_BRIGHT),
+                            );
+                        }
+                    });
+                    ui.add_space(6.0);
+
+                    let tsz = thumb.texture.size_vec2();
+                    let scale = (max_img_w / tsz.x.max(1.0))
+                        .min(max_img_h / tsz.y.max(1.0))
+                        .min(2.0);
+                    let disp = tsz * scale;
+                    let (rect, _) = ui.allocate_exact_size(disp, Sense::hover());
+                    let painter = ui.painter();
+                    paint_transparency_checkerboard(painter, rect, 10.0);
+                    painter.image(
+                        thumb.texture.id(),
+                        rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    if let Some(crop) = show_crop {
+                        paint_trim_crop_overlay(painter, rect, crop);
+                    }
+                    painter.rect_stroke(
+                        rect,
+                        CornerRadius::same(3),
+                        Stroke::new(1.0_f32, theme::BORDER_DECK),
+                        egui::StrokeKind::Inside,
+                    );
+
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(cur > 0, egui::Button::new("◀ Prev"))
+                            .clicked()
+                        {
+                            *thumb_index = cur - 1;
+                        }
+                        if ui
+                            .add_enabled(cur + 1 < total, egui::Button::new("Next ▶"))
+                            .clicked()
+                        {
+                            *thumb_index = cur + 1;
+                        }
+                        ui.label(
+                            RichText::new("←/→ to navigate  •  Esc to close")
+                                .size(10.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    });
+                }
+                Some(BatchLightboxState::SequenceFrame {
+                    item_id,
+                    frame_index,
+                    texture,
+                    ..
+                }) => {
+                    let id = *item_id;
+                    let Some(item) = self.batch_items.iter().find(|i| i.id == id) else {
+                        return;
+                    };
+                    let BatchItemKind::ImageSequence {
+                        frames,
+                        excluded,
+                        width,
+                        height,
+                        ..
+                    } = &item.kind
+                    else {
+                        return;
+                    };
+                    let total = frames.len();
+                    let cur = (*frame_index).min(total.saturating_sub(1));
+                    let is_excluded = excluded.contains(&cur);
+                    let fname = frames[cur]
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let show_crop = trim_on
+                        .then(|| {
+                            self.batch_preview_data
+                                .as_ref()
+                                .filter(|p| p.item_id == id)
+                                .and_then(|p| p.trim_bounds)
+                        })
+                        .flatten();
+
+                    if space_pressed && !running {
+                        toggle_seq_frame = Some((id, cur));
+                    }
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("Frame #{} / {total}  •  {fname}", cur + 1))
+                                .monospace()
+                                .strong()
+                                .size(12.0)
+                                .color(theme::CYAN_BRIGHT),
+                        );
+                        if *width > 0 && *height > 0 {
+                            ui.label(
+                                RichText::new(format!("{width}×{height}"))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                        }
+                        if let Some(crop) = show_crop {
+                            ui.label(
+                                RichText::new(format!("→ Trim {}×{}", crop.w, crop.h))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(theme::EMERALD_BRIGHT),
+                            );
+                        }
+                    });
+                    ui.add_space(6.0);
+
+                    if let Some(tex) = texture.as_ref() {
+                        let tsz = tex.size_vec2();
+                        let scale = (max_img_w / tsz.x.max(1.0))
+                            .min(max_img_h / tsz.y.max(1.0))
+                            .min(2.0);
+                        let disp = tsz * scale;
+                        let (rect, _) = ui.allocate_exact_size(disp, Sense::hover());
+                        let painter = ui.painter();
+                        paint_transparency_checkerboard(painter, rect, 10.0);
+                        let tint = if is_excluded {
+                            Color32::from_rgba_unmultiplied(180, 130, 130, 165)
+                        } else {
+                            Color32::WHITE
+                        };
+                        painter.image(
+                            tex.id(),
+                            rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            tint,
+                        );
+                        if let Some(crop) = show_crop {
+                            paint_trim_crop_overlay(painter, rect, crop);
+                        }
+                        painter.rect_stroke(
+                            rect,
+                            CornerRadius::same(3),
+                            Stroke::new(
+                                1.5_f32,
+                                if is_excluded {
+                                    theme::CRIMSON
+                                } else {
+                                    theme::BORDER_DECK
+                                },
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                        if is_excluded {
+                            painter.rect_filled(
+                                egui::Rect::from_min_size(
+                                    rect.min + Vec2::new(8.0, 8.0),
+                                    Vec2::new(92.0, 22.0),
+                                ),
+                                CornerRadius::same(4),
+                                Color32::from_rgba_unmultiplied(180, 30, 50, 230),
+                            );
+                            painter.text(
+                                rect.min + Vec2::new(54.0, 19.0),
+                                Align2::CENTER_CENTER,
+                                "EXCLUDED",
+                                egui::FontId::monospace(11.0),
+                                Color32::WHITE,
+                            );
+                        }
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Loading frame...");
+                        });
+                    }
+
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(cur > 0, egui::Button::new("◀ Prev"))
+                            .clicked()
+                        {
+                            *frame_index = cur - 1;
+                        }
+                        if ui
+                            .add_enabled(cur + 1 < total, egui::Button::new("Next ▶"))
+                            .clicked()
+                        {
+                            *frame_index = cur + 1;
+                        }
+
+                        ui.separator();
+
+                        let mut included = !is_excluded;
+                        if ui
+                            .add_enabled(
+                                !running,
+                                egui::Checkbox::new(&mut included, "Include this frame in export"),
+                            )
+                            .changed()
+                        {
+                            toggle_seq_frame = Some((id, cur));
+                        }
+
+                        if self.batch_frame_manager_item_id != Some(id) {
+                            ui.separator();
+                            if ui.button("Open All Frames Grid...").clicked() {
+                                open_all_frames_for = Some(id);
+                            }
+                        }
+
+                        ui.label(
+                            RichText::new("←/→ step  •  Space toggle  •  Esc close")
+                                .size(10.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    });
+                }
+                None => {}
+            });
+
+        if let Some((id, f_idx)) = toggle_seq_frame {
+            if let Some(item) = self.batch_items.iter_mut().find(|i| i.id == id) {
+                if let BatchItemKind::ImageSequence { excluded, .. } = &mut item.kind {
+                    if !excluded.remove(&f_idx) {
+                        excluded.insert(f_idx);
+                    }
+                }
+            }
+            self.invalidate_batch_preview_if(id);
+        }
+
+        if let Some(id) = open_all_frames_for {
+            self.open_sequence_frame_manager(id, ctx);
+        }
+
+        if !open {
+            self.batch_lightbox = None;
+        }
     }
 }
 
@@ -6316,8 +7585,12 @@ impl eframe::App for ClipatronApp {
                 self.render_viewport(ctx);
             }
             AppMode::BatchCrawler => {
+                self.refresh_batch_preview(ctx);
                 self.render_batch_panel(ctx);
+                self.render_batch_inspector_panel(ctx);
                 self.render_batch_workspace(ctx);
+                self.render_batch_frame_manager(ctx);
+                self.render_batch_lightbox(ctx);
             }
         }
     }
@@ -6332,9 +7605,68 @@ impl eframe::App for ClipatronApp {
         if let Some(handle) = &self.active_batch {
             handle.cancel();
         }
+        if let Some(loader) = &self.batch_grid_loader {
+            loader.cancel();
+        }
         self.player.unload();
         self.temp_dir.take();
     }
+}
+
+fn paint_transparency_checkerboard(painter: &egui::Painter, rect: egui::Rect, cell: f32) {
+    let dark = Color32::from_rgb(20, 24, 34);
+    let light = Color32::from_rgb(36, 42, 56);
+    painter.rect_filled(rect, CornerRadius::ZERO, dark);
+    let cols = (rect.width() / cell).ceil() as usize;
+    let rows = (rect.height() / cell).ceil() as usize;
+    for r in 0..rows {
+        for c in 0..cols {
+            if (r + c) % 2 == 1 {
+                let x0 = rect.min.x + c as f32 * cell;
+                let y0 = rect.min.y + r as f32 * cell;
+                let x1 = (x0 + cell).min(rect.max.x);
+                let y1 = (y0 + cell).min(rect.max.y);
+                painter.rect_filled(
+                    egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1)),
+                    CornerRadius::ZERO,
+                    light,
+                );
+            }
+        }
+    }
+}
+
+fn paint_trim_crop_overlay(painter: &egui::Painter, img_rect: egui::Rect, crop: AlphaCropBox) {
+    if crop.src_w == 0 || crop.src_h == 0 || !crop.is_trimmed() {
+        return;
+    }
+    let sx = img_rect.width() / crop.src_w as f32;
+    let sy = img_rect.height() / crop.src_h as f32;
+    let crop_rect = egui::Rect::from_min_size(
+        egui::pos2(
+            img_rect.min.x + crop.x as f32 * sx,
+            img_rect.min.y + crop.y as f32 * sy,
+        ),
+        Vec2::new(crop.w as f32 * sx, crop.h as f32 * sy),
+    );
+    painter.rect_stroke(
+        crop_rect,
+        CornerRadius::ZERO,
+        Stroke::new(1.5_f32, theme::EMERALD_BRIGHT),
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn truncate_middle(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars || max_chars < 6 {
+        return s.to_string();
+    }
+    let keep_head = (max_chars - 1) / 2;
+    let keep_tail = max_chars - 1 - keep_head;
+    let head: String = s.chars().take(keep_head).collect();
+    let tail: String = s.chars().skip(count - keep_tail).collect();
+    format!("{head}…{tail}")
 }
 
 fn run_file_dialog<T, F>(ctx: &egui::Context, f: F) -> mpsc::Receiver<T>

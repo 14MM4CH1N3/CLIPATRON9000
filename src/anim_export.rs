@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{BufWriter, Read};
+use std::io::{BufReader, BufWriter, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,6 +8,7 @@ use std::thread;
 
 use eframe::egui;
 use gifski::progress::ProgressReporter;
+use image::AnimationDecoder;
 use imgref::ImgVec;
 use rgb::RGBA8;
 
@@ -99,11 +100,28 @@ impl LoopMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlphaCropBox {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+}
+
+impl AlphaCropBox {
+    pub fn is_trimmed(&self) -> bool {
+        self.x > 0 || self.y > 0 || self.w < self.src_w || self.h < self.src_h
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnimAdvancedSettings {
     pub fps: f64,
     pub loop_mode: LoopMode,
     pub ping_pong: bool,
+    pub trim_transparency: bool,
 
     // GIF (gifski)
     pub gif_quality: u8,
@@ -167,6 +185,7 @@ impl AnimAdvancedSettings {
             fps: clamped_fps,
             loop_mode: LoopMode::Infinite,
             ping_pong: false,
+            trim_transparency: false,
             gif_quality: gif_q,
             gif_motion_quality: gif_mq,
             gif_lossy_quality: gif_lq,
@@ -243,6 +262,9 @@ impl AnimAdvancedSettings {
         parts.push(format!("{:.0} fps", self.fps));
         if self.ping_pong {
             parts.push("ping-pong".to_string());
+        }
+        if self.trim_transparency {
+            parts.push("trim alpha".to_string());
         }
         parts.join(" • ")
     }
@@ -342,9 +364,26 @@ pub(crate) fn run_anim_export_sync(
         base_out_duration
     };
 
+    let alpha_crop = if req.advanced.trim_transparency {
+        send(ExportEvent::Status(
+            "Detecting transparency bounds...".to_string(),
+        ));
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(ExportError::Cancelled);
+        }
+        detect_alpha_crop_for_media(&req.media, req.start_secs, req.end_secs, Some(cancel_flag))
+            .filter(|b| b.is_trimmed())
+    } else {
+        None
+    };
+
+    let (eff_src_w, eff_src_h) = alpha_crop
+        .map(|b| (b.w, b.h))
+        .unwrap_or((req.media.width, req.media.height));
+
     let (out_w, out_h) = compute_target_video_size(
-        req.media.width,
-        req.media.height,
+        eff_src_w,
+        eff_src_h,
         req.resolution,
         req.aspect_ratio,
         req.custom_aspect,
@@ -361,6 +400,7 @@ pub(crate) fn run_anim_export_sync(
             speed,
             fps,
             total_out_duration,
+            alpha_crop,
             &layers,
             cancel_flag,
             send,
@@ -372,6 +412,7 @@ pub(crate) fn run_anim_export_sync(
                 clip_duration,
                 speed,
                 fps,
+                alpha_crop,
                 &layers,
             )?;
             let label = format!("Encoding {}", req.format.short_name());
@@ -395,12 +436,14 @@ pub(crate) fn run_anim_export_sync(
     Ok((req.output_path.clone(), size_bytes))
 }
 
-/// Build the shared video filter_complex that handles subtitles, speed, fps, exact scale/aspect,
-/// optional image/text overlays, optional top banner, and optional ping-pong bounce -> `[vpre]`.
+/// Build the shared video filter_complex that handles subtitles, speed, fps, optional alpha trim
+/// crop, exact scale/aspect, optional image/text overlays, optional top banner, and optional
+/// ping-pong bounce -> `[vpre]`.
 fn build_anim_video_graph(
     req: &AnimExportRequest,
     speed: f64,
     fps: f64,
+    alpha_crop: Option<AlphaCropBox>,
     layers: &PreparedVisualLayers,
     banner_idx: Option<usize>,
     overlay_idx: Option<usize>,
@@ -413,6 +456,11 @@ fn build_anim_video_graph(
         req.aspect_fit,
         true,
     );
+    let crop_then_resize = if let Some(c) = alpha_crop {
+        format!("crop={}:{}:{}:{},{resize_filter}", c.w, c.h, c.x, c.y)
+    } else {
+        resize_filter
+    };
     let selected_sub = req
         .subtitle_track
         .and_then(|idx| req.media.subtitle_tracks.get(idx));
@@ -423,7 +471,7 @@ fn build_anim_video_graph(
             if speed_changed {
                 c.push_str(&format!(",setpts=(PTS-STARTPTS)/{speed:.6}"));
             }
-            c.push_str(&format!(",fps={fps:.4},{resize_filter}[vbase]"));
+            c.push_str(&format!(",fps={fps:.4},{crop_then_resize}[vbase]"));
             c
         }
         Some(track) => {
@@ -440,7 +488,7 @@ fn build_anim_video_graph(
                 f.push("setpts=PTS-STARTPTS".to_string());
             }
             f.push(format!("fps={fps:.4}"));
-            f.push(resize_filter);
+            f.push(crop_then_resize);
             format!("[0:v:0]{}[vbase]", f.join(","))
         }
         None => {
@@ -457,7 +505,7 @@ fn build_anim_video_graph(
                 f.push(format!("setpts=(PTS-STARTPTS)/{speed:.6}"));
             }
             f.push(format!("fps={fps:.4}"));
-            f.push(resize_filter);
+            f.push(crop_then_resize);
             format!("[0:v:0]{}[vbase]", f.join(","))
         }
     };
@@ -554,6 +602,7 @@ fn run_gifski_export(
     speed: f64,
     fps: f64,
     total_out_duration: f64,
+    alpha_crop: Option<AlphaCropBox>,
     layers: &PreparedVisualLayers,
     cancel_flag: &Arc<AtomicBool>,
     send: &(impl Fn(ExportEvent) + Sync),
@@ -595,7 +644,15 @@ fn run_gifski_export(
     cmd.arg("-i").arg(&req.media.path);
 
     let (banner_idx, overlay_idx) = attach_visual_layer_inputs(&mut cmd, layers);
-    let graph = build_anim_video_graph(req, speed, fps, layers, banner_idx, overlay_idx);
+    let graph = build_anim_video_graph(
+        req,
+        speed,
+        fps,
+        alpha_crop,
+        layers,
+        banner_idx,
+        overlay_idx,
+    );
     cmd.args([
         "-filter_complex",
         &graph,
@@ -764,6 +821,7 @@ fn build_ffmpeg_anim_command(
     clip_duration: f64,
     speed: f64,
     fps: f64,
+    alpha_crop: Option<AlphaCropBox>,
     layers: &PreparedVisualLayers,
 ) -> Result<Command, ExportError> {
     let mut cmd = crate::platform::tool_command("ffmpeg");
@@ -777,7 +835,15 @@ fn build_ffmpeg_anim_command(
     cmd.arg("-i").arg(&req.media.path);
 
     let (banner_idx, overlay_idx) = attach_visual_layer_inputs(&mut cmd, layers);
-    let base_graph = build_anim_video_graph(req, speed, fps, layers, banner_idx, overlay_idx);
+    let base_graph = build_anim_video_graph(
+        req,
+        speed,
+        fps,
+        alpha_crop,
+        layers,
+        banner_idx,
+        overlay_idx,
+    );
     let adv = &req.advanced;
 
     match req.format {
@@ -856,7 +922,7 @@ fn build_ffmpeg_anim_command(
         AnimFormat::Apng => {
             if adv.apng_lossless_rgb24 {
                 cmd.args(["-filter_complex", &base_graph, "-map", "[vpre]", "-an"]);
-                cmd.args(["-pix_fmt", "rgb24"]);
+                cmd.args(["-pix_fmt", "rgba"]);
             } else {
                 let colors = adv.apng_palette_colors.clamp(16, 256);
                 let dither = if adv.apng_dither.trim().is_empty() {
@@ -895,6 +961,426 @@ fn build_ffmpeg_anim_command(
     }
 
     Ok(cmd)
+}
+
+/// Alpha threshold (`> 2` out of 255) used to distinguish visible pixels from transparent margin.
+const ALPHA_VISIBLE_THRESHOLD: u8 = 2;
+
+/// Update running union bounding box from one RGBA frame. Returns `true` if the bounding box now
+/// covers the full frame (allowing immediate early exit!).
+pub(crate) fn update_alpha_bounds(
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    min_x: &mut u32,
+    min_y: &mut u32,
+    max_x: &mut u32,
+    max_y: &mut u32,
+    found_any: &mut bool,
+) -> bool {
+    let w_usize = w as usize;
+    let h_usize = h as usize;
+    if w == 0 || h == 0 || rgba.len() < w_usize * h_usize * 4 {
+        return false;
+    }
+
+    for y in 0..h_usize {
+        let row = &rgba[y * w_usize * 4..(y + 1) * w_usize * 4];
+        let y32 = y as u32;
+        let row_inside_y = *found_any && y32 >= *min_y && y32 <= *max_y;
+
+        if !row_inside_y {
+            // Find leftmost and rightmost visible pixel in this row
+            let mut left = None;
+            for x in 0..w_usize {
+                if row[x * 4 + 3] > ALPHA_VISIBLE_THRESHOLD {
+                    left = Some(x as u32);
+                    break;
+                }
+            }
+            if let Some(lx) = left {
+                let mut rx = lx;
+                for x in (lx as usize..w_usize).rev() {
+                    if row[x * 4 + 3] > ALPHA_VISIBLE_THRESHOLD {
+                        rx = x as u32;
+                        break;
+                    }
+                }
+                if !*found_any {
+                    *found_any = true;
+                    *min_x = lx;
+                    *max_x = rx;
+                    *min_y = y32;
+                    *max_y = y32;
+                } else {
+                    if lx < *min_x {
+                        *min_x = lx;
+                    }
+                    if rx > *max_x {
+                        *max_x = rx;
+                    }
+                    if y32 < *min_y {
+                        *min_y = y32;
+                    }
+                    if y32 > *max_y {
+                        *max_y = y32;
+                    }
+                }
+            }
+        } else {
+            // Only need to expand horizontally outside [*min_x, *max_x]
+            if *min_x > 0 {
+                for x in 0..(*min_x as usize) {
+                    if row[x * 4 + 3] > ALPHA_VISIBLE_THRESHOLD {
+                        *min_x = x as u32;
+                        break;
+                    }
+                }
+            }
+            if *max_x + 1 < w {
+                for x in ((*max_x as usize + 1)..w_usize).rev() {
+                    if row[x * 4 + 3] > ALPHA_VISIBLE_THRESHOLD {
+                        *max_x = x as u32;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if *found_any && *min_x == 0 && *min_y == 0 && *max_x + 1 == w && *max_y + 1 == h {
+            return true;
+        }
+    }
+
+    *found_any && *min_x == 0 && *min_y == 0 && *max_x + 1 == w && *max_y + 1 == h
+}
+
+pub(crate) fn finalize_alpha_crop_box(
+    found_any: bool,
+    min_x: u32,
+    min_y: u32,
+    max_x: u32,
+    max_y: u32,
+    src_w: u32,
+    src_h: u32,
+) -> Option<AlphaCropBox> {
+    if !found_any || src_w < 2 || src_h < 2 || max_x < min_x || max_y < min_y {
+        return None;
+    }
+    let mut x = min_x;
+    let mut y = min_y;
+    let mut w = (max_x - min_x + 1).max(2).min(src_w);
+    let mut h = (max_y - min_y + 1).max(2).min(src_h);
+    if x + w > src_w {
+        x = src_w - w;
+    }
+    if y + h > src_h {
+        y = src_h - h;
+    }
+    // Align odd crop dimensions to even within source bounds so codecs like AVIF / scale stay crisp.
+    if w % 2 == 1 && w < src_w {
+        if x + w < src_w {
+            w += 1;
+        } else if x > 0 {
+            x -= 1;
+            w += 1;
+        }
+    }
+    if h % 2 == 1 && h < src_h {
+        if y + h < src_h {
+            h += 1;
+        } else if y > 0 {
+            y -= 1;
+            h += 1;
+        }
+    }
+    Some(AlphaCropBox {
+        x,
+        y,
+        w,
+        h,
+        src_w,
+        src_h,
+    })
+}
+
+/// Detect the union non-transparent crop box across a list of image files.
+/// Pass `max_samples: None` to scan every frame (used during export), or `Some(n)` for fast UI preview.
+pub fn detect_alpha_crop_for_image_files(
+    frames: &[PathBuf],
+    max_samples: Option<usize>,
+) -> Option<AlphaCropBox> {
+    if frames.is_empty() {
+        return None;
+    }
+
+    let indices: Vec<usize> = match max_samples {
+        Some(limit) if frames.len() > limit && limit >= 2 => (0..limit)
+            .map(|i| i * (frames.len() - 1) / (limit - 1))
+            .collect(),
+        _ => (0..frames.len()).collect(),
+    };
+
+    let mut src_w = 0u32;
+    let mut src_h = 0u32;
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut found_any = false;
+
+    for idx in indices {
+        let Ok(img) = image::open(&frames[idx]) else {
+            continue;
+        };
+        if !img.color().has_alpha() {
+            // An opaque frame fills the entire canvas -> no transparent border to trim.
+            return None;
+        }
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        if src_w == 0 {
+            src_w = w;
+            src_h = h;
+        } else if w != src_w || h != src_h {
+            // Mixed frame dimensions: skip auto-crop to avoid mismatched coordinates.
+            return None;
+        }
+        if update_alpha_bounds(
+            rgba.as_raw(),
+            w,
+            h,
+            &mut min_x,
+            &mut min_y,
+            &mut max_x,
+            &mut max_y,
+            &mut found_any,
+        ) {
+            return None;
+        }
+    }
+
+    finalize_alpha_crop_box(found_any, min_x, min_y, max_x, max_y, src_w, src_h)
+}
+
+/// Pure-Rust union alpha bounding box detector for animated GIF or WebP files.
+pub fn detect_alpha_crop_for_gif_or_webp(path: &Path) -> Option<AlphaCropBox> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let file = File::open(path).ok()?;
+    let reader = BufReader::new(file);
+
+    let mut src_w = 0u32;
+    let mut src_h = 0u32;
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut found_any = false;
+
+    let mut scan_frames = |frames: image::Frames<'_>| -> Option<bool> {
+        for frame in frames {
+            let frame = frame.ok()?;
+            let buf = frame.into_buffer();
+            let (w, h) = buf.dimensions();
+            if src_w == 0 {
+                src_w = w;
+                src_h = h;
+            }
+            if update_alpha_bounds(
+                buf.as_raw(),
+                w,
+                h,
+                &mut min_x,
+                &mut min_y,
+                &mut max_x,
+                &mut max_y,
+                &mut found_any,
+            ) {
+                return Some(true);
+            }
+        }
+        Some(false)
+    };
+
+    let hit_full = match ext.as_str() {
+        "gif" => {
+            let decoder = image::codecs::gif::GifDecoder::new(reader).ok()?;
+            scan_frames(decoder.into_frames())?
+        }
+        "webp" => {
+            let decoder = image::codecs::webp::WebPDecoder::new(reader).ok()?;
+            if !decoder.has_animation() {
+                drop(decoder);
+                return detect_alpha_crop_for_image_files(&[path.to_path_buf()], None);
+            }
+            scan_frames(decoder.into_frames())?
+        }
+        _ => return None,
+    };
+
+    if hit_full {
+        return None;
+    }
+    finalize_alpha_crop_box(found_any, min_x, min_y, max_x, max_y, src_w, src_h)
+}
+
+fn pix_fmt_has_alpha(pix_fmt: &str) -> bool {
+    let p = pix_fmt.trim().to_ascii_lowercase();
+    if p.is_empty() {
+        return true;
+    }
+    p == "pal8"
+        || p.starts_with("rgba")
+        || p.starts_with("bgra")
+        || p.starts_with("argb")
+        || p.starts_with("abgr")
+        || p.starts_with("yuva")
+        || p.starts_with("gbra")
+        || p.starts_with("ayuv")
+        || p.starts_with("ya")
+        || p.contains("alpha")
+}
+
+fn ffprobe_pix_fmt(path: &Path) -> Option<String> {
+    let output = crate::platform::tool_command("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=pix_fmt",
+            "-of",
+            "default=nw=1:nk=1",
+        ])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn parse_concat_manifest_paths(manifest_path: &Path) -> Vec<PathBuf> {
+    let Ok(text) = fs::read_to_string(manifest_path) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("file '").and_then(|s| s.strip_suffix('\'')) {
+            let unescaped = rest.replace("'\\''", "'");
+            paths.push(PathBuf::from(unescaped));
+        }
+    }
+    // Concat manifests repeat the last frame once; remove the duplicate tail entry.
+    if paths.len() >= 2 && paths.last() == paths.get(paths.len() - 2) {
+        paths.pop();
+    }
+    paths
+}
+
+/// Detect the union non-transparent crop box for any `MediaInfo` (image sequence, GIF, WebP,
+/// APNG, AVIF, or alpha video) over `[start_secs, end_secs]`.
+pub fn detect_alpha_crop_for_media(
+    media: &MediaInfo,
+    start_secs: f64,
+    end_secs: f64,
+    cancel_flag: Option<&AtomicBool>,
+) -> Option<AlphaCropBox> {
+    if media.width < 2 || media.height < 2 {
+        return None;
+    }
+
+    if media.video_codec == "image_sequence" {
+        let paths = parse_concat_manifest_paths(&media.path);
+        return detect_alpha_crop_for_image_files(&paths, None);
+    }
+
+    let full_range = start_secs <= 0.01 && end_secs >= media.duration_secs - 0.05;
+    if full_range && matches!(media.video_codec.as_str(), "gif" | "webp") {
+        if let Some(crop) = detect_alpha_crop_for_gif_or_webp(&media.path) {
+            return Some(crop);
+        }
+        // If pure-Rust decoded cleanly and found no trim needed, skip FFmpeg fallback for gif/webp.
+        return None;
+    }
+
+    // Fast path: skip opaque codecs like h264/yuv420p without decoding a single frame.
+    if let Some(pix_fmt) = ffprobe_pix_fmt(&media.path) {
+        if !pix_fmt_has_alpha(&pix_fmt) {
+            return None;
+        }
+    }
+
+    let clip_duration = (end_secs - start_secs).max(0.05);
+    let mut cmd = crate::platform::tool_command("ffmpeg");
+    cmd.args(["-v", "error", "-nostdin"]);
+    if !crate::media::is_animated_image_codec(&media.video_codec) {
+        cmd.args(["-ss", &format!("{start_secs:.6}")])
+            .args(["-t", &format!("{clip_duration:.6}")]);
+    }
+    cmd.arg("-i").arg(&media.path);
+    if crate::media::is_animated_image_codec(&media.video_codec) && !full_range {
+        cmd.args([
+            "-vf",
+            &format!("trim=start={start_secs:.6}:duration={clip_duration:.6},setpts=PTS-STARTPTS"),
+        ]);
+    }
+    cmd.args(["-an", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+
+    let frame_bytes = (media.width as usize) * (media.height as usize) * 4;
+    let mut buf = vec![0u8; frame_bytes];
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut found_any = false;
+    let mut hit_full = false;
+
+    while read_full_frame(&mut stdout, &mut buf) {
+        if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        if update_alpha_bounds(
+            &buf,
+            media.width,
+            media.height,
+            &mut min_x,
+            &mut min_y,
+            &mut max_x,
+            &mut max_y,
+            &mut found_any,
+        ) {
+            hit_full = true;
+            let _ = child.kill();
+            break;
+        }
+    }
+    let _ = child.wait();
+
+    if hit_full {
+        return None;
+    }
+    finalize_alpha_crop_box(found_any, min_x, min_y, max_x, max_y, media.width, media.height)
 }
 
 #[cfg(test)]

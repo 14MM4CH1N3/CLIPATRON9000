@@ -1,25 +1,31 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 
 use eframe::egui;
+use image::{AnimationDecoder, DynamicImage};
 
-use crate::anim_export::{run_anim_export_sync, AnimAdvancedSettings, AnimExportRequest, AnimFormat};
+use crate::anim_export::{
+    detect_alpha_crop_for_image_files, detect_alpha_crop_for_media, finalize_alpha_crop_box,
+    run_anim_export_sync, update_alpha_bounds, AlphaCropBox, AnimAdvancedSettings,
+    AnimExportRequest, AnimFormat,
+};
 use crate::caption::CaptionConfig;
 use crate::export::{
     AspectFitMode, AspectRatioMode, AvailableEncoders, ExportError, ExportEvent, ResolutionPreset,
 };
-use crate::media::{probe_media, MediaInfo};
+use crate::media::{format_timestamp, probe_media, MediaInfo};
 use crate::overlay::ImageOverlay;
 
 const BATCH_VIDEO_EXTS: &[&str] = &[
-    "mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "ts", "gif", "apng", "avif",
+    "mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "ts",
 ];
+const BATCH_ANIM_IMAGE_EXTS: &[&str] = &["gif", "apng", "avif"];
 const BATCH_SEQ_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
 const MAX_SCAN_DEPTH: usize = 24;
 
@@ -27,21 +33,24 @@ const MAX_SCAN_DEPTH: usize = 24;
 pub enum BatchFilter {
     All,
     VideosOnly,
+    AnimatedOnly,
     SequencesOnly,
 }
 
 impl BatchFilter {
-    pub const ALL: [BatchFilter; 3] = [
+    pub const ALL: [BatchFilter; 4] = [
         BatchFilter::All,
         BatchFilter::VideosOnly,
+        BatchFilter::AnimatedOnly,
         BatchFilter::SequencesOnly,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             BatchFilter::All => "All",
-            BatchFilter::VideosOnly => "Videos Only",
-            BatchFilter::SequencesOnly => "Image Sequences Only",
+            BatchFilter::VideosOnly => "Videos",
+            BatchFilter::AnimatedOnly => "Animated Images",
+            BatchFilter::SequencesOnly => "Image Sequences",
         }
     }
 }
@@ -58,9 +67,15 @@ pub enum BatchItemKind {
         path: PathBuf,
         file_size_bytes: u64,
     },
+    AnimatedImage {
+        path: PathBuf,
+        file_size_bytes: u64,
+        format_label: String,
+    },
     ImageSequence {
         dir: PathBuf,
         frames: Vec<PathBuf>,
+        excluded: BTreeSet<usize>,
         width: u32,
         height: u32,
         ext_summary: String,
@@ -92,6 +107,10 @@ impl BatchItem {
         matches!(self.kind, BatchItemKind::Video { .. })
     }
 
+    pub fn is_animated_image(&self) -> bool {
+        matches!(self.kind, BatchItemKind::AnimatedImage { .. })
+    }
+
     pub fn is_sequence(&self) -> bool {
         matches!(self.kind, BatchItemKind::ImageSequence { .. })
     }
@@ -100,30 +119,59 @@ impl BatchItem {
         match filter {
             BatchFilter::All => true,
             BatchFilter::VideosOnly => self.is_video(),
+            BatchFilter::AnimatedOnly => self.is_animated_image(),
             BatchFilter::SequencesOnly => self.is_sequence(),
+        }
+    }
+
+    /// Returns `(included_count, total_count)` for an `ImageSequence`.
+    pub fn sequence_frame_counts(&self) -> Option<(usize, usize)> {
+        match &self.kind {
+            BatchItemKind::ImageSequence {
+                frames, excluded, ..
+            } => {
+                let total = frames.len();
+                let excl = excluded.iter().filter(|&&i| i < total).count();
+                Some((total.saturating_sub(excl), total))
+            }
+            _ => None,
         }
     }
 
     pub fn detail_summary(&self) -> String {
         match &self.kind {
-            BatchItemKind::Video { file_size_bytes, .. } => {
-                crate::export::format_file_size(*file_size_bytes)
+            BatchItemKind::Video {
+                file_size_bytes, ..
             }
+            | BatchItemKind::AnimatedImage {
+                file_size_bytes, ..
+            } => crate::export::format_file_size(*file_size_bytes),
             BatchItemKind::ImageSequence {
                 frames,
+                excluded,
                 width,
                 height,
                 ext_summary,
                 ..
             } => {
+                let total = frames.len();
+                let excl = excluded.iter().filter(|&&i| i < total).count();
+                let active = total.saturating_sub(excl);
                 let first = frames
-                    .first()
-                    .and_then(|p| p.file_name())
+                    .iter()
+                    .enumerate()
+                    .find(|(i, _)| !excluded.contains(i))
+                    .or_else(|| frames.first().map(|p| (0, p)))
+                    .and_then(|(_, p)| p.file_name())
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let last = frames
-                    .last()
-                    .and_then(|p| p.file_name())
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(i, _)| !excluded.contains(i))
+                    .or_else(|| frames.last().map(|p| (total.saturating_sub(1), p)))
+                    .and_then(|(_, p)| p.file_name())
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let dims = if *width > 0 && *height > 0 {
@@ -131,10 +179,25 @@ impl BatchItem {
                 } else {
                     String::new()
                 };
-                format!("{dims}{} {ext_summary} ({first} → {last})", frames.len())
+                if excl > 0 {
+                    format!("{dims}{active}/{total} {ext_summary} ({first} → {last})")
+                } else {
+                    format!("{dims}{total} {ext_summary} ({first} → {last})")
+                }
             }
         }
     }
+}
+
+/// Fast pure-Rust header check to distinguish animated WebP from static WebP images.
+fn is_animated_webp(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let Ok(decoder) = image::codecs::webp::WebPDecoder::new(BufReader::new(file)) else {
+        return false;
+    };
+    decoder.has_animation()
 }
 
 /// Natural numeric string comparison (`"2.png" < "10.png"`, `"frame_1.png" < "frame_50.png"`).
@@ -230,6 +293,7 @@ fn crawl_dir(
 
     let mut subdirs: Vec<PathBuf> = Vec::new();
     let mut videos: Vec<(PathBuf, u64)> = Vec::new();
+    let mut anim_images: Vec<(PathBuf, u64, String)> = Vec::new();
     let mut images: Vec<PathBuf> = Vec::new();
 
     for entry in read_dir.flatten() {
@@ -254,6 +318,10 @@ fn crawl_dir(
                 .unwrap_or_default();
             if BATCH_VIDEO_EXTS.contains(&ext.as_str()) {
                 videos.push((path, meta.len()));
+            } else if BATCH_ANIM_IMAGE_EXTS.contains(&ext.as_str()) {
+                anim_images.push((path, meta.len(), ext.to_ascii_uppercase()));
+            } else if ext == "webp" && is_animated_webp(&path) {
+                anim_images.push((path, meta.len(), "WEBP".to_string()));
             } else if BATCH_SEQ_IMAGE_EXTS.contains(&ext.as_str()) {
                 images.push(path);
             }
@@ -286,6 +354,38 @@ fn crawl_dir(
             kind: BatchItemKind::Video {
                 path,
                 file_size_bytes: size,
+            },
+            status: BatchItemStatus::Idle,
+        });
+    }
+
+    // Animated images (GIF / animated WebP / APNG / AVIF) in this directory
+    anim_images.sort_by(|(a, _, _), (b, _, _)| {
+        let an = a.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+        let bn = b.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+        natural_cmp(&an, &bn)
+    });
+    for (path, size, format_label) in anim_images {
+        let display_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "animation".to_string());
+        let rel_path = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        let id = *next_id;
+        *next_id += 1;
+        out.push(BatchItem {
+            id,
+            selected: true,
+            display_name,
+            rel_path,
+            kind: BatchItemKind::AnimatedImage {
+                path,
+                file_size_bytes: size,
+                format_label,
             },
             status: BatchItemStatus::Idle,
         });
@@ -336,6 +436,7 @@ fn crawl_dir(
             kind: BatchItemKind::ImageSequence {
                 dir: dir.to_path_buf(),
                 frames: images,
+                excluded: BTreeSet::new(),
                 width,
                 height,
                 ext_summary,
@@ -566,14 +667,19 @@ fn export_single_batch_item(
     }
 
     let (media, end_secs) = match &item.kind {
-        BatchItemKind::Video { path, .. } => {
-            send(ExportEvent::Status("Probing video...".to_string()));
+        BatchItemKind::Video { path, .. } | BatchItemKind::AnimatedImage { path, .. } => {
+            let label = if item.is_animated_image() {
+                "Probing animated image..."
+            } else {
+                "Probing video..."
+            };
+            send(ExportEvent::Status(label.to_string()));
             let info = probe_media(path, None, None, false)
                 .map_err(ExportError::Message)?;
             let dur = info.duration_secs;
             if dur <= 0.05 {
                 return Err(ExportError::Message(
-                    "Video has zero or unknown duration.".to_string(),
+                    "Media has zero or unknown duration.".to_string(),
                 ));
             }
             (info, dur)
@@ -581,33 +687,42 @@ fn export_single_batch_item(
         BatchItemKind::ImageSequence {
             dir,
             frames,
+            excluded,
             width,
             height,
             ..
         } => {
-            if frames.is_empty() {
-                return Err(ExportError::Message("Image sequence is empty.".to_string()));
+            let active_frames: Vec<PathBuf> = frames
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !excluded.contains(i))
+                .map(|(_, p)| p.clone())
+                .collect();
+            if active_frames.is_empty() {
+                return Err(ExportError::Message(
+                    "All frames in this image sequence are excluded.".to_string(),
+                ));
             }
             send(ExportEvent::Status(format!(
                 "Preparing {} frames...",
-                frames.len()
+                active_frames.len()
             )));
-            let (w, h) = if *width > 0 && *height > 0 {
-                (*width, *height)
-            } else {
-                image::image_dimensions(&frames[0]).map_err(|e| {
-                    ExportError::Message(format!("Could not read first image frame: {e}"))
-                })?
-            };
+            let (w, h) = image::image_dimensions(&active_frames[0])
+                .ok()
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .or_else(|| (*width > 0 && *height > 0).then_some((*width, *height)))
+                .ok_or_else(|| {
+                    ExportError::Message("Could not read first image frame dimensions.".to_string())
+                })?;
 
             let speed = settings.speed.clamp(0.25, 16.0);
             let effective_fps =
                 (settings.advanced.fps * speed).clamp(1.0, settings.format.max_fps());
             let frame_dur = 1.0 / effective_fps;
-            let total_dur = (frames.len() as f64) * frame_dur;
+            let total_dur = (active_frames.len() as f64) * frame_dur;
 
             let concat_path = work_dir.join("frames.txt");
-            write_concat_manifest(frames, frame_dur, &concat_path)?;
+            write_concat_manifest(&active_frames, frame_dur, &concat_path)?;
 
             let info = MediaInfo {
                 path: concat_path,
@@ -696,7 +811,8 @@ pub fn resolve_output_path(
         (BatchOutputMode::SingleFolder, Some(out_dir)) => {
             if settings.mirror_subdirs {
                 match &item.kind {
-                    BatchItemKind::Video { path, .. } => {
+                    BatchItemKind::Video { path, .. }
+                    | BatchItemKind::AnimatedImage { path, .. } => {
                         let rel = path.strip_prefix(&settings.root_dir).unwrap_or(path);
                         let mut p = out_dir.join(rel);
                         p.set_extension(ext);
@@ -716,7 +832,8 @@ pub fn resolve_output_path(
                 }
             } else {
                 let flat_stem = match &item.kind {
-                    BatchItemKind::Video { path, .. } => {
+                    BatchItemKind::Video { path, .. }
+                    | BatchItemKind::AnimatedImage { path, .. } => {
                         let rel = path.strip_prefix(&settings.root_dir).unwrap_or(path);
                         let mut p = rel.to_path_buf();
                         p.set_extension("");
@@ -738,10 +855,10 @@ pub fn resolve_output_path(
             return Err("Choose an output folder first (or switch to 'Next to source').".to_string());
         }
         (BatchOutputMode::NextToSource, _) => match &item.kind {
-            BatchItemKind::Video { path, .. } => {
+            BatchItemKind::Video { path, .. } | BatchItemKind::AnimatedImage { path, .. } => {
                 let mut candidate = path.clone();
                 candidate.set_extension(ext);
-                // Never overwrite the source video itself (e.g. GIF -> GIF in place)
+                // Never overwrite the source file itself (e.g. GIF -> GIF in place)
                 if candidate == *path {
                     let stem = path
                         .file_stem()
@@ -813,7 +930,33 @@ fn sanitize_rel_stem(rel: &Path) -> String {
     }
 }
 
-/// Load a resized RGBA thumbnail for previewing an image sequence frame in the verification strip.
+/// A single decoded RGBA preview thumbnail ready to upload as an egui texture.
+#[derive(Debug, Clone)]
+pub struct RawThumb {
+    pub label: String,
+    pub subtitle: String,
+    pub frame_index: Option<usize>,
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+}
+
+/// Complete preview & metadata snapshot produced asynchronously for the inspected batch item.
+#[derive(Debug, Clone)]
+pub struct BatchPreviewResult {
+    pub item_id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub duration_secs: Option<f64>,
+    pub fps: Option<f64>,
+    pub format_desc: String,
+    pub frame_count: Option<usize>,
+    pub trim_bounds: Option<AlphaCropBox>,
+    pub thumbs: Vec<RawThumb>,
+    pub error: Option<String>,
+}
+
+/// Load a resized RGBA thumbnail for previewing an image frame.
 pub fn load_frame_thumbnail(path: &Path, max_dim: u32) -> Result<(usize, usize, Vec<u8>), String> {
     let img = image::open(path)
         .map_err(|e| format!("Failed opening {}: {e}", path.display()))?;
@@ -821,6 +964,508 @@ pub fn load_frame_thumbnail(path: &Path, max_dim: u32) -> Result<(usize, usize, 
     let w = thumb.width() as usize;
     let h = thumb.height() as usize;
     Ok((w, h, thumb.into_raw()))
+}
+
+fn dynamic_to_raw_thumb(
+    img: &DynamicImage,
+    max_dim: u32,
+    label: String,
+    subtitle: String,
+    frame_index: Option<usize>,
+) -> RawThumb {
+    let thumb = img.thumbnail(max_dim, max_dim).to_rgba8();
+    let w = thumb.width() as usize;
+    let h = thumb.height() as usize;
+    RawThumb {
+        label,
+        subtitle,
+        frame_index,
+        width: w,
+        height: h,
+        rgba: thumb.into_raw(),
+    }
+}
+
+/// Extract a single PNG frame from `path` at `time_secs` using FFmpeg, preserving alpha.
+fn extract_ffmpeg_frame(
+    path: &Path,
+    time_secs: f64,
+    is_animated_img: bool,
+    max_dim: u32,
+) -> Option<DynamicImage> {
+    let mut cmd = crate::platform::tool_command("ffmpeg");
+    cmd.args(["-v", "error", "-nostdin"]);
+    if !is_animated_img && time_secs > 0.01 {
+        cmd.args(["-ss", &format!("{time_secs:.3}")]);
+    }
+    cmd.arg("-i").arg(path);
+    let scale = format!("scale={max_dim}:{max_dim}:force_original_aspect_ratio=decrease");
+    let vf = if is_animated_img && time_secs > 0.01 {
+        format!("trim=start={time_secs:.3},setpts=PTS-STARTPTS,{scale}")
+    } else {
+        scale
+    };
+    cmd.args([
+        "-vf",
+        &vf,
+        "-frames:v",
+        "1",
+        "-c:v",
+        "png",
+        "-f",
+        "image2pipe",
+        "pipe:1",
+    ]);
+    let out = cmd.output().ok()?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return None;
+    }
+    image::load_from_memory(&out.stdout).ok()
+}
+
+fn extract_ffmpeg_preview_thumbs(
+    path: &Path,
+    duration_secs: f64,
+    is_animated_img: bool,
+    max_dim: u32,
+) -> Vec<RawThumb> {
+    let samples: Vec<(&str, f64)> = if duration_secs <= 0.15 {
+        vec![("Frame", 0.0)]
+    } else if duration_secs <= 0.5 {
+        vec![("Start", 0.0), ("End", (duration_secs * 0.85).max(0.05))]
+    } else {
+        vec![
+            ("Start", (duration_secs * 0.05).min(0.5)),
+            ("Middle", duration_secs * 0.5),
+            ("End", (duration_secs * 0.92).max(duration_secs - 0.5)),
+        ]
+    };
+
+    let mut thumbs = Vec::new();
+    for (tag, ts) in samples {
+        if let Some(img) = extract_ffmpeg_frame(path, ts, is_animated_img, max_dim) {
+            thumbs.push(dynamic_to_raw_thumb(
+                &img,
+                max_dim,
+                tag.to_string(),
+                format_timestamp(ts, false),
+                None,
+            ));
+        }
+    }
+    if thumbs.is_empty() {
+        if let Some(img) = extract_ffmpeg_frame(path, 0.0, is_animated_img, max_dim) {
+            thumbs.push(dynamic_to_raw_thumb(
+                &img,
+                max_dim,
+                "Frame #1".to_string(),
+                "00:00".to_string(),
+                None,
+            ));
+        }
+    }
+    thumbs
+}
+
+/// Single-pass pure-Rust preview + union alpha-bounds extractor for GIF and animated WebP.
+fn decode_gif_or_webp_preview(
+    path: &Path,
+    format_label: &str,
+    max_dim: u32,
+) -> Option<(u32, u32, usize, Option<AlphaCropBox>, Vec<RawThumb>)> {
+    let file = File::open(path).ok()?;
+    let reader = BufReader::new(file);
+
+    let scan = |frames: image::Frames<'_>| -> Option<(u32, u32, usize, Option<AlphaCropBox>, Vec<RawThumb>)> {
+        let mut src_w = 0u32;
+        let mut src_h = 0u32;
+        let mut min_x = u32::MAX;
+        let mut min_y = u32::MAX;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+        let mut found_any = false;
+        let mut hit_full = false;
+        let mut total_frames = 0usize;
+
+        // Keep sampled downscaled thumbnails so memory stays small even for huge GIFs.
+        let mut stride: usize = 1;
+        let mut sampled: Vec<(usize, DynamicImage)> = Vec::new();
+        let mut last_frame: Option<(usize, DynamicImage)> = None;
+
+        for frame_res in frames {
+            let frame = frame_res.ok()?;
+            let rgba = frame.into_buffer();
+            let (w, h) = rgba.dimensions();
+            if src_w == 0 {
+                src_w = w;
+                src_h = h;
+            }
+            if !hit_full {
+                if update_alpha_bounds(
+                    rgba.as_raw(),
+                    w,
+                    h,
+                    &mut min_x,
+                    &mut min_y,
+                    &mut max_x,
+                    &mut max_y,
+                    &mut found_any,
+                ) {
+                    hit_full = true;
+                }
+            }
+
+            let idx = total_frames;
+            total_frames += 1;
+
+            let keep_sample = idx == 0 || (idx % stride == 0);
+            if keep_sample {
+                let thumb = DynamicImage::ImageRgba8(rgba).thumbnail(max_dim, max_dim);
+                last_frame = Some((idx, thumb.clone()));
+                sampled.push((idx, thumb));
+                if sampled.len() > 64 {
+                    stride *= 2;
+                    let mut thinned = Vec::with_capacity(34);
+                    for (k, item) in sampled.into_iter().enumerate() {
+                        if k == 0 || item.0 % stride == 0 {
+                            thinned.push(item);
+                        }
+                    }
+                    sampled = thinned;
+                }
+            } else {
+                // Only update last_frame when we finish? Keep cheap last copy only for small images or overwrite.
+                let thumb = DynamicImage::ImageRgba8(rgba).thumbnail(max_dim, max_dim);
+                last_frame = Some((idx, thumb));
+            }
+        }
+
+        if total_frames == 0 {
+            return None;
+        }
+
+        let trim_bounds = if hit_full {
+            None
+        } else {
+            finalize_alpha_crop_box(found_any, min_x, min_y, max_x, max_y, src_w, src_h)
+                .filter(|b| b.is_trimmed())
+        };
+
+        let mut thumbs = Vec::new();
+        if total_frames == 1 {
+            if let Some((idx, img)) = sampled.first() {
+                thumbs.push(dynamic_to_raw_thumb(
+                    img,
+                    max_dim,
+                    "Frame #1".to_string(),
+                    format!("#{}", idx + 1),
+                    Some(*idx),
+                ));
+            }
+        } else if total_frames == 2 {
+            if let Some((idx, img)) = sampled.first() {
+                thumbs.push(dynamic_to_raw_thumb(
+                    img,
+                    max_dim,
+                    "First".to_string(),
+                    format!("#{}", idx + 1),
+                    Some(*idx),
+                ));
+            }
+            if let Some((idx, img)) = last_frame.as_ref() {
+                thumbs.push(dynamic_to_raw_thumb(
+                    img,
+                    max_dim,
+                    "Last".to_string(),
+                    format!("#{}", idx + 1),
+                    Some(*idx),
+                ));
+            }
+        } else {
+            if let Some((idx, img)) = sampled.first() {
+                thumbs.push(dynamic_to_raw_thumb(
+                    img,
+                    max_dim,
+                    "First".to_string(),
+                    format!("#{}", idx + 1),
+                    Some(*idx),
+                ));
+            }
+            let target_mid = total_frames / 2;
+            if let Some((idx, img)) = sampled
+                .iter()
+                .min_by_key(|(i, _)| i.abs_diff(target_mid))
+            {
+                thumbs.push(dynamic_to_raw_thumb(
+                    img,
+                    max_dim,
+                    "Middle".to_string(),
+                    format!("#{}", idx + 1),
+                    Some(*idx),
+                ));
+            }
+            if let Some((idx, img)) = last_frame.as_ref() {
+                thumbs.push(dynamic_to_raw_thumb(
+                    img,
+                    max_dim,
+                    "Last".to_string(),
+                    format!("#{}", idx + 1),
+                    Some(*idx),
+                ));
+            }
+        }
+
+        Some((src_w, src_h, total_frames, trim_bounds, thumbs))
+    };
+
+    match format_label {
+        "GIF" => {
+            let dec = image::codecs::gif::GifDecoder::new(reader).ok()?;
+            scan(dec.into_frames())
+        }
+        "WEBP" => {
+            let dec = image::codecs::webp::WebPDecoder::new(reader).ok()?;
+            if !dec.has_animation() {
+                return None;
+            }
+            scan(dec.into_frames())
+        }
+        _ => None,
+    }
+}
+
+/// Synchronously build preview thumbnails + metadata + trim bounds for any `BatchItem`.
+pub fn load_batch_preview(item: &BatchItem) -> BatchPreviewResult {
+    const PREVIEW_MAX_DIM: u32 = 480;
+    match &item.kind {
+        BatchItemKind::ImageSequence {
+            frames,
+            excluded,
+            width,
+            height,
+            ext_summary,
+            ..
+        } => {
+            let active: Vec<(usize, &PathBuf)> = frames
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !excluded.contains(i))
+                .collect();
+            let pool: Vec<(usize, &PathBuf)> = if active.is_empty() {
+                frames.iter().enumerate().collect()
+            } else {
+                active
+            };
+
+            let n = pool.len();
+            let picks: Vec<(&str, usize, &PathBuf)> = if n == 0 {
+                Vec::new()
+            } else if n == 1 {
+                vec![("Frame", pool[0].0, pool[0].1)]
+            } else if n == 2 {
+                vec![
+                    ("First", pool[0].0, pool[0].1),
+                    ("Last", pool[1].0, pool[1].1),
+                ]
+            } else {
+                vec![
+                    ("First", pool[0].0, pool[0].1),
+                    ("Middle", pool[n / 2].0, pool[n / 2].1),
+                    ("Last", pool[n - 1].0, pool[n - 1].1),
+                ]
+            };
+
+            let mut thumbs = Vec::new();
+            for (tag, orig_idx, path) in picks {
+                if let Ok((w, h, rgba)) = load_frame_thumbnail(path, PREVIEW_MAX_DIM) {
+                    let fname = path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    thumbs.push(RawThumb {
+                        label: format!("{tag} (#{})", orig_idx + 1),
+                        subtitle: fname,
+                        frame_index: Some(orig_idx),
+                        width: w,
+                        height: h,
+                        rgba,
+                    });
+                }
+            }
+
+            let active_paths: Vec<PathBuf> = pool.iter().map(|(_, p)| (*p).clone()).collect();
+            let trim_bounds = detect_alpha_crop_for_image_files(&active_paths, Some(24))
+                .filter(|b| b.is_trimmed());
+
+            BatchPreviewResult {
+                item_id: item.id,
+                width: *width,
+                height: *height,
+                duration_secs: None,
+                fps: None,
+                format_desc: format!("Image Sequence ({ext_summary})"),
+                frame_count: Some(frames.len()),
+                trim_bounds,
+                thumbs,
+                error: None,
+            }
+        }
+        BatchItemKind::AnimatedImage {
+            path, format_label, ..
+        } => {
+            let probed = probe_media(path, None, None, false).ok();
+            let mut width = probed.as_ref().map(|m| m.width).unwrap_or(0);
+            let mut height = probed.as_ref().map(|m| m.height).unwrap_or(0);
+            let duration_secs = probed.as_ref().map(|m| m.duration_secs);
+            let fps = probed.as_ref().map(|m| m.fps).filter(|&f| f > 0.0);
+
+            if let Some((dw, dh, fcount, trim, thumbs)) =
+                decode_gif_or_webp_preview(path, format_label, PREVIEW_MAX_DIM)
+            {
+                if width == 0 {
+                    width = dw;
+                }
+                if height == 0 {
+                    height = dh;
+                }
+                return BatchPreviewResult {
+                    item_id: item.id,
+                    width,
+                    height,
+                    duration_secs,
+                    fps,
+                    format_desc: format!("Animated {format_label}"),
+                    frame_count: Some(fcount),
+                    trim_bounds: trim,
+                    thumbs,
+                    error: None,
+                };
+            }
+
+            let dur = duration_secs.unwrap_or(0.0);
+            let thumbs = extract_ffmpeg_preview_thumbs(path, dur, true, PREVIEW_MAX_DIM);
+            let trim_bounds = probed
+                .as_ref()
+                .and_then(|m| detect_alpha_crop_for_media(m, 0.0, m.duration_secs, None))
+                .filter(|b| b.is_trimmed());
+
+            let err = if probed.is_none() && thumbs.is_empty() {
+                Some("Could not decode animated image preview.".to_string())
+            } else {
+                None
+            };
+            BatchPreviewResult {
+                item_id: item.id,
+                width,
+                height,
+                duration_secs,
+                fps,
+                format_desc: format!("Animated {format_label}"),
+                frame_count: None,
+                trim_bounds,
+                thumbs,
+                error: err,
+            }
+        }
+        BatchItemKind::Video { path, .. } => match probe_media(path, None, None, false) {
+            Ok(info) => {
+                let thumbs =
+                    extract_ffmpeg_preview_thumbs(path, info.duration_secs, false, PREVIEW_MAX_DIM);
+                let trim_bounds = detect_alpha_crop_for_media(&info, 0.0, info.duration_secs, None)
+                    .filter(|b| b.is_trimmed());
+                let codec_up = if info.video_codec.is_empty() {
+                    "Video".to_string()
+                } else {
+                    format!("Video ({})", info.video_codec.to_uppercase())
+                };
+                BatchPreviewResult {
+                    item_id: item.id,
+                    width: info.width,
+                    height: info.height,
+                    duration_secs: Some(info.duration_secs),
+                    fps: (info.fps > 0.0).then_some(info.fps),
+                    format_desc: codec_up,
+                    frame_count: None,
+                    trim_bounds,
+                    thumbs,
+                    error: None,
+                }
+            }
+            Err(err) => BatchPreviewResult {
+                item_id: item.id,
+                width: 0,
+                height: 0,
+                duration_secs: None,
+                fps: None,
+                format_desc: "Video".to_string(),
+                frame_count: None,
+                trim_bounds: None,
+                thumbs: Vec::new(),
+                error: Some(err),
+            },
+        },
+    }
+}
+
+/// Spawn a background worker to load preview thumbnails + metadata for one inspected `BatchItem`.
+pub fn spawn_batch_preview_load(
+    item: BatchItem,
+    ctx: egui::Context,
+) -> mpsc::Receiver<BatchPreviewResult> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let res = load_batch_preview(&item);
+        let _ = tx.send(res);
+        ctx.request_repaint();
+    });
+    rx
+}
+
+/// Progressive background loader for all frames in an `ImageSequence` frame-picker modal.
+pub struct SequenceGridLoader {
+    pub item_id: u64,
+    cancel: Arc<AtomicBool>,
+    pub receiver: mpsc::Receiver<(usize, usize, usize, Vec<u8>)>,
+}
+
+impl SequenceGridLoader {
+    pub fn cancel(&self) {
+        self.cancel.store(true, AtomicOrdering::Relaxed);
+    }
+}
+
+pub fn spawn_sequence_grid_thumbs(
+    item_id: u64,
+    frames: Vec<PathBuf>,
+    max_dim: u32,
+    ctx: egui::Context,
+) -> SequenceGridLoader {
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = Arc::clone(&cancel);
+
+    thread::spawn(move || {
+        for (idx, path) in frames.iter().enumerate() {
+            if worker_cancel.load(AtomicOrdering::Relaxed) {
+                break;
+            }
+            if let Ok((w, h, rgba)) = load_frame_thumbnail(path, max_dim) {
+                if tx.send((idx, w, h, rgba)).is_err() {
+                    break;
+                }
+                if idx % 4 == 0 || idx + 1 == frames.len() {
+                    ctx.request_repaint();
+                }
+            }
+        }
+        ctx.request_repaint();
+    });
+
+    SequenceGridLoader {
+        item_id,
+        cancel,
+        receiver: rx,
+    }
 }
 
 #[cfg(test)]
@@ -981,5 +1626,179 @@ mod tests {
             assert_eq!(probed.video_codec, "gif");
             assert!(probed.duration_secs > 0.3);
         }
+    }
+
+    #[test]
+    fn classifies_animated_images_previews_all_kinds_exclusions_and_trim_transparency() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let seq_dir = root.path().join("sprites");
+        let anims_dir = root.path().join("anims");
+        let vids_dir = root.path().join("vids");
+        let out_dir = root.path().join("out");
+        fs::create_dir_all(&seq_dir).unwrap();
+        fs::create_dir_all(&anims_dir).unwrap();
+        fs::create_dir_all(&vids_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        // 1) 6 transparent 200x200 PNGs where visible pixels span union x=[40..140), y=[50..130) => 100x80
+        for i in 0..6u32 {
+            let mut img = RgbaImage::from_pixel(200, 200, Rgba([0, 0, 0, 0]));
+            let x_start = if i < 3 { 40 } else { 60 };
+            for y in 50..130 {
+                for x in x_start..(x_start + 80) {
+                    img.put_pixel(x, y, Rgba([20 + (i as u8) * 35, 220, 255, 255]));
+                }
+            }
+            img.save(seq_dir.join(format!("{}.png", i + 1))).unwrap();
+        }
+
+        // 2) Create a 200x200 transparent animated GIF whose visible content is 100x100 centered at (50,50)
+        let gif_path = anims_dir.join("sticker.gif");
+        {
+            let mut frames_vec = Vec::new();
+            for i in 0..4u8 {
+                let mut img = RgbaImage::from_pixel(200, 200, Rgba([0, 0, 0, 0]));
+                for y in 50..150 {
+                    for x in 50..150 {
+                        img.put_pixel(x, y, Rgba([255, i * 60, 80, 255]));
+                    }
+                }
+                frames_vec.push(image::Frame::from_parts(
+                    img,
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(100, 1),
+                ));
+            }
+            let f = File::create(&gif_path).unwrap();
+            let mut enc = image::codecs::gif::GifEncoder::new(f);
+            enc.encode_frames(frames_vec.into_iter()).unwrap();
+        }
+
+        // 3) Create a 1s opaque MP4 video
+        let vid_path = vids_dir.join("clip.mp4");
+        let st = crate::platform::tool_command("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1:size=160x120:rate=12",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&vid_path)
+            .status()
+            .expect("generate video");
+        assert!(st.success());
+
+        // Scan and verify proper classification (Video vs AnimatedImage vs ImageSequence)
+        let mut items = scan_directory(root.path()).expect("scan");
+        assert_eq!(items.len(), 3);
+        let gif_item = items
+            .iter()
+            .find(|i| i.display_name == "sticker.gif")
+            .expect("sticker.gif");
+        assert!(gif_item.is_animated_image(), "GIF must be classified as AnimatedImage, not Video");
+        assert!(!gif_item.is_video());
+
+        let vid_item = items
+            .iter()
+            .find(|i| i.display_name == "clip.mp4")
+            .expect("clip.mp4");
+        assert!(vid_item.is_video());
+
+        let seq_item = items
+            .iter()
+            .find(|i| i.display_name == "sprites")
+            .expect("sprites");
+        assert!(seq_item.is_sequence());
+
+        // Verify previews work for ALL three kinds + trim bounds detected on transparent GIF & PNG sequence
+        let vid_prev = load_batch_preview(vid_item);
+        assert!(vid_prev.error.is_none());
+        assert!(!vid_prev.thumbs.is_empty(), "video preview should return frames");
+        assert_eq!((vid_prev.width, vid_prev.height), (160, 120));
+        assert!(vid_prev.trim_bounds.is_none(), "opaque video should not report trim bounds");
+
+        let gif_prev = load_batch_preview(gif_item);
+        assert!(gif_prev.error.is_none());
+        assert!(!gif_prev.thumbs.is_empty(), "GIF preview should return frames");
+        assert_eq!((gif_prev.width, gif_prev.height), (200, 200));
+        let gif_crop = gif_prev.trim_bounds.expect("transparent GIF should detect trim bounds");
+        assert_eq!((gif_crop.x, gif_crop.y, gif_crop.w, gif_crop.h), (50, 50, 100, 100));
+
+        let seq_prev = load_batch_preview(seq_item);
+        assert!(seq_prev.error.is_none());
+        assert_eq!(seq_prev.thumbs.len(), 3);
+        let seq_crop = seq_prev.trim_bounds.expect("transparent PNG sequence should detect trim bounds");
+        assert_eq!((seq_crop.x, seq_crop.y, seq_crop.w, seq_crop.h), (40, 50, 100, 80));
+
+        // Exclude frames 3, 4, 5 (the shifted frames at x=60..140) so only frames 0, 1, 2 (x=40..120 -> 80x80) remain!
+        if let Some(seq_mut) = items.iter_mut().find(|i| i.display_name == "sprites") {
+            if let BatchItemKind::ImageSequence { excluded, .. } = &mut seq_mut.kind {
+                excluded.insert(3);
+                excluded.insert(4);
+                excluded.insert(5);
+            }
+            assert_eq!(seq_mut.sequence_frame_counts(), Some((3, 6)));
+        }
+
+        // Batch export all 3 with trim_transparency = true
+        let avail = AvailableEncoders::detect();
+        let mut adv =
+            AnimAdvancedSettings::from_preset(AnimFormat::Gif, QualityPreset::Medium, 10.0);
+        adv.trim_transparency = true;
+        let settings = BatchExportSettings {
+            root_dir: root.path().to_path_buf(),
+            output_mode: BatchOutputMode::SingleFolder,
+            output_dir: Some(out_dir.clone()),
+            mirror_subdirs: false,
+            overwrite_existing: true,
+            speed: 1.0,
+            format: AnimFormat::Gif,
+            advanced: adv,
+            resolution: ResolutionPreset::Original,
+            aspect_ratio: AspectRatioMode::Original,
+            custom_aspect: None,
+            aspect_fit: AspectFitMode::Crop,
+            custom_width: None,
+            custom_height: None,
+            caption: CaptionConfig::default(),
+            overlays: Vec::new(),
+        };
+
+        let work_dir = root.path().join("_work");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done_count = std::sync::Mutex::new((0usize, 0usize));
+        run_batch_sync(&items, &settings, &avail, &work_dir, &cancel, &|ev| {
+            if let BatchEvent::AllDone {
+                succeeded, failed, ..
+            } = ev
+            {
+                *done_count.lock().unwrap() = (succeeded, failed);
+            }
+        });
+
+        let (ok, err) = *done_count.lock().unwrap();
+        assert_eq!(err, 0, "expected 0 failures");
+        assert_eq!(ok, 3, "expected all 3 items to export cleanly");
+
+        // Verify trimmed dimensions!
+        let trimmed_gif = probe_media(&out_dir.join("anims__sticker.gif"), None, None, false)
+            .expect("probe trimmed sticker.gif");
+        assert_eq!((trimmed_gif.width, trimmed_gif.height), (100, 100));
+
+        // Only frames 0..3 remained (all 80x80 at x=40..120, y=50..130), proving BOTH frame exclusion AND alpha trim!
+        let trimmed_seq = probe_media(&out_dir.join("sprites.gif"), None, None, false)
+            .expect("probe trimmed sprites.gif");
+        assert_eq!((trimmed_seq.width, trimmed_seq.height), (80, 80));
+
+        // Opaque video stayed 160x120
+        let opaque_vid = probe_media(&out_dir.join("vids__clip.gif"), None, None, false)
+            .expect("probe opaque clip.gif");
+        assert_eq!((opaque_vid.width, opaque_vid.height), (160, 120));
     }
 }
