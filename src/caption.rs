@@ -88,6 +88,7 @@ impl FontChoice {
 #[derive(Debug, Clone)]
 pub struct CaptionConfig {
     pub mode: CaptionMode,
+    pub last_active_mode: CaptionMode,
     pub caption_text: String,
     pub top_text: String,
     pub bottom_text: String,
@@ -110,6 +111,7 @@ impl Default for CaptionConfig {
     fn default() -> Self {
         Self {
             mode: CaptionMode::Off,
+            last_active_mode: CaptionMode::AboveContent,
             caption_text: String::new(),
             top_text: String::new(),
             bottom_text: String::new(),
@@ -141,6 +143,7 @@ impl CaptionConfig {
 
         match new_mode {
             CaptionMode::AboveContent => {
+                self.last_active_mode = CaptionMode::AboveContent;
                 if prev == CaptionMode::OnContent && self.caption_text.trim().is_empty() {
                     let carried = if self.free_position {
                         self.free_text.trim().to_string()
@@ -162,6 +165,7 @@ impl CaptionConfig {
                 self.uppercase = false;
             }
             CaptionMode::OnContent => {
+                self.last_active_mode = CaptionMode::OnContent;
                 if prev == CaptionMode::AboveContent && !self.caption_text.trim().is_empty() {
                     if self.free_position && self.free_text.trim().is_empty() {
                         self.free_text = self.caption_text.clone();
@@ -180,6 +184,24 @@ impl CaptionConfig {
                 self.uppercase = true;
             }
             CaptionMode::Off => {}
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.mode != CaptionMode::Off
+    }
+
+    /// Toggle text overlay ON / OFF without wiping existing text or settings.
+    pub fn toggle_enabled(&mut self) {
+        if self.mode == CaptionMode::Off {
+            let restore = match self.last_active_mode {
+                CaptionMode::Off => CaptionMode::AboveContent,
+                other => other,
+            };
+            self.mode = restore;
+        } else {
+            self.last_active_mode = self.mode;
+            self.mode = CaptionMode::Off;
         }
     }
 

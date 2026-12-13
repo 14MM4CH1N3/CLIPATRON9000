@@ -1141,16 +1141,13 @@ impl ClipatronApp {
                             ui.separator();
                             ui.add_space(6.0);
 
-                            // ---- MODE TABS: EXPORT | TEXT ----
+                            // ---- MODE TABS: EXPORT | TEXT [ON/OFF] ----
                             ui.horizontal(|ui| {
-                                let tab_w = (ui.available_width() - 6.0) * 0.5;
+                                let toggle_w = 46.0;
+                                let tab_w = ((ui.available_width() - toggle_w - 14.0) * 0.5).max(70.0);
                                 let export_selected = self.side_tab == SideTab::Export;
                                 let text_selected = self.side_tab == SideTab::Text;
-                                let text_label = if self.caption.is_active() {
-                                    "Text  •"
-                                } else {
-                                    "Text"
-                                };
+                                let text_on = self.caption.is_enabled();
 
                                 if ui
                                     .add(
@@ -1176,7 +1173,7 @@ impl ClipatronApp {
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new(text_label).strong().color(if text_selected {
+                                            RichText::new("Text").strong().color(if text_selected {
                                                 Color32::WHITE
                                             } else {
                                                 Color32::from_rgb(165, 174, 190)
@@ -1192,6 +1189,32 @@ impl ClipatronApp {
                                     .clicked()
                                 {
                                     self.side_tab = SideTab::Text;
+                                }
+
+                                let toggle_btn = ui.add_enabled(
+                                    !exporting,
+                                    egui::Button::new(
+                                        RichText::new(if text_on { "ON" } else { "OFF" })
+                                            .strong()
+                                            .size(11.5)
+                                            .color(if text_on {
+                                                Color32::WHITE
+                                            } else {
+                                                Color32::from_rgb(150, 158, 174)
+                                            }),
+                                    )
+                                    .fill(if text_on {
+                                        Color32::from_rgb(38, 138, 82)
+                                    } else {
+                                        Color32::from_rgb(38, 42, 52)
+                                    })
+                                    .min_size(Vec2::new(toggle_w, 28.0)),
+                                );
+                                if toggle_btn
+                                    .on_hover_text("Toggle text overlay ON / OFF")
+                                    .clicked()
+                                {
+                                    self.caption.toggle_enabled();
                                 }
                             });
 
