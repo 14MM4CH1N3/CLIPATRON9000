@@ -134,6 +134,8 @@ impl QualityPreset {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolutionPreset {
     Original,
+    P2160,
+    P1440,
     P1080,
     P720,
     P480,
@@ -142,8 +144,10 @@ pub enum ResolutionPreset {
 }
 
 impl ResolutionPreset {
-    pub const ALL: [ResolutionPreset; 6] = [
+    pub const ALL: [ResolutionPreset; 8] = [
         ResolutionPreset::Original,
+        ResolutionPreset::P2160,
+        ResolutionPreset::P1440,
         ResolutionPreset::P1080,
         ResolutionPreset::P720,
         ResolutionPreset::P480,
@@ -154,11 +158,71 @@ impl ResolutionPreset {
     pub fn label(self) -> &'static str {
         match self {
             ResolutionPreset::Original => "Original",
+            ResolutionPreset::P2160 => "4K (2160p)",
+            ResolutionPreset::P1440 => "1440p",
             ResolutionPreset::P1080 => "1080p",
             ResolutionPreset::P720 => "720p",
             ResolutionPreset::P480 => "480p",
             ResolutionPreset::P360 => "360p",
             ResolutionPreset::Custom => "Custom",
+        }
+    }
+
+    pub fn preset_height(self) -> Option<u32> {
+        match self {
+            ResolutionPreset::P2160 => Some(2160),
+            ResolutionPreset::P1440 => Some(1440),
+            ResolutionPreset::P1080 => Some(1080),
+            ResolutionPreset::P720 => Some(720),
+            ResolutionPreset::P480 => Some(480),
+            ResolutionPreset::P360 => Some(360),
+            ResolutionPreset::Original | ResolutionPreset::Custom => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AspectRatioMode {
+    Original,
+    Ratio16x9,
+    Ratio4x3,
+}
+
+impl AspectRatioMode {
+    pub const ALL: [AspectRatioMode; 3] = [
+        AspectRatioMode::Original,
+        AspectRatioMode::Ratio16x9,
+        AspectRatioMode::Ratio4x3,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AspectRatioMode::Original => "Original",
+            AspectRatioMode::Ratio16x9 => "16:9",
+            AspectRatioMode::Ratio4x3 => "4:3",
+        }
+    }
+
+    pub fn ratio(self) -> Option<f64> {
+        match self {
+            AspectRatioMode::Original => None,
+            AspectRatioMode::Ratio16x9 => Some(16.0 / 9.0),
+            AspectRatioMode::Ratio4x3 => Some(4.0 / 3.0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AspectFitMode {
+    Crop,
+    Pad,
+}
+
+impl AspectFitMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            AspectFitMode::Crop => "Crop to fill",
+            AspectFitMode::Pad => "Pad (bars)",
         }
     }
 }
@@ -568,6 +632,8 @@ pub struct ExportRequest {
     pub codec: CodecPreset,
     pub advanced: AdvancedExportSettings,
     pub resolution: ResolutionPreset,
+    pub aspect_ratio: AspectRatioMode,
+    pub aspect_fit: AspectFitMode,
     pub custom_width: Option<u32>,
     pub custom_height: Option<u32>,
     pub audio_track: Option<usize>,
@@ -582,19 +648,27 @@ pub fn compute_target_video_size(
     src_w: u32,
     src_h: u32,
     preset: ResolutionPreset,
+    aspect_ratio: AspectRatioMode,
     custom_w: Option<u32>,
     custom_h: Option<u32>,
 ) -> (u32, u32) {
     let sw = src_w.max(2) as f64;
     let sh = src_h.max(2) as f64;
     let even = |v: f64| -> u32 { ((v.round() as u32).max(2)) & !1 };
+    let target_ar = aspect_ratio.ratio().unwrap_or(sw / sh);
+
+    if let Some(h) = preset.preset_height() {
+        return (even(h as f64 * target_ar), h);
+    }
 
     match preset {
-        ResolutionPreset::Original => (even(sw), even(sh)),
-        ResolutionPreset::P1080 => (even(sw * (1080.0 / sh)), 1080),
-        ResolutionPreset::P720 => (even(sw * (720.0 / sh)), 720),
-        ResolutionPreset::P480 => (even(sw * (480.0 / sh)), 480),
-        ResolutionPreset::P360 => (even(sw * (360.0 / sh)), 360),
+        ResolutionPreset::Original => {
+            if let Some(ar) = aspect_ratio.ratio() {
+                (even(sh * ar), even(sh))
+            } else {
+                (even(sw), even(sh))
+            }
+        }
         ResolutionPreset::Custom => match (
             custom_w.filter(|&w| w >= 2),
             custom_h.filter(|&h| h >= 2),
@@ -602,14 +676,44 @@ pub fn compute_target_video_size(
             (Some(w), Some(h)) => (w & !1, h & !1),
             (Some(w), None) => {
                 let ew = w & !1;
-                (ew, even(sh * (ew as f64 / sw)))
+                (ew, even(ew as f64 / target_ar))
             }
             (None, Some(h)) => {
                 let eh = h & !1;
-                (even(sw * (eh as f64 / sh)), eh)
+                (even(eh as f64 * target_ar), eh)
             }
-            (None, None) => (even(sw), even(sh)),
+            (None, None) => {
+                if let Some(ar) = aspect_ratio.ratio() {
+                    (even(sh * ar), even(sh))
+                } else {
+                    (even(sw), even(sh))
+                }
+            }
         },
+        _ => (even(sw), even(sh)),
+    }
+}
+
+/// Build the FFmpeg scale (+ optional crop/pad for 16:9 / 4:3) video filter expression.
+pub fn build_resize_filter(
+    out_w: u32,
+    out_h: u32,
+    aspect_ratio: AspectRatioMode,
+    aspect_fit: AspectFitMode,
+    lanczos: bool,
+) -> String {
+    let flags = if lanczos { ":flags=lanczos" } else { "" };
+    if aspect_ratio == AspectRatioMode::Original {
+        format!("scale={out_w}:{out_h}{flags}")
+    } else {
+        match aspect_fit {
+            AspectFitMode::Crop => format!(
+                "scale={out_w}:{out_h}:force_original_aspect_ratio=increase{flags},crop={out_w}:{out_h}"
+            ),
+            AspectFitMode::Pad => format!(
+                "scale={out_w}:{out_h}:force_original_aspect_ratio=decrease{flags},pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:black"
+            ),
+        }
     }
 }
 
@@ -666,12 +770,11 @@ pub fn build_scale_filter(
     custom_width: Option<u32>,
     custom_height: Option<u32>,
 ) -> Option<String> {
+    if let Some(h) = preset.preset_height() {
+        return Some(format!("scale=-2:{h}"));
+    }
     match preset {
         ResolutionPreset::Original => None,
-        ResolutionPreset::P1080 => Some("scale=-2:1080".to_string()),
-        ResolutionPreset::P720 => Some("scale=-2:720".to_string()),
-        ResolutionPreset::P480 => Some("scale=-2:480".to_string()),
-        ResolutionPreset::P360 => Some("scale=-2:360".to_string()),
         ResolutionPreset::Custom => match (
             custom_width.filter(|&w| w >= 2),
             custom_height.filter(|&h| h >= 2),
@@ -681,6 +784,7 @@ pub fn build_scale_filter(
             (None, Some(h)) => Some(format!("scale=-2:{}", h & !1)),
             (None, None) => None,
         },
+        _ => None,
     }
 }
 
@@ -791,16 +895,18 @@ fn run_export_sync(
 
     let supports_two_pass = matches!(video_encoder, "libx264" | "libvpx-vp9" | "libx265");
 
+    let (out_w, out_h) = compute_target_video_size(
+        req.media.width,
+        req.media.height,
+        req.resolution,
+        req.aspect_ratio,
+        req.custom_width,
+        req.custom_height,
+    );
+
     // Pre-render pure-Rust caption banner or transparent meme overlay PNG once if active
     let caption_asset: Option<(PathBuf, CaptionMode, u32, u32)> = if req.caption.is_active() {
         let _ = fs::create_dir_all(pass_log_dir);
-        let (out_w, out_h) = compute_target_video_size(
-            req.media.width,
-            req.media.height,
-            req.resolution,
-            req.custom_width,
-            req.custom_height,
-        );
         let font = load_font_choice(&req.caption.font)
             .or_else(|| load_font_choice(&FontChoice::Builtin(BuiltinFont::CondensedBold)))
             .ok_or_else(|| ExportError::Message("Failed to load caption font.".to_string()))?;
@@ -924,7 +1030,29 @@ fn build_ffmpeg_command(
 
     let speed_changed = (speed - 1.0).abs() > 0.001;
     let scale_opt = if let Some((_, _, ow, oh)) = caption {
-        Some(format!("scale={ow}:{oh}"))
+        Some(build_resize_filter(
+            ow,
+            oh,
+            req.aspect_ratio,
+            req.aspect_fit,
+            false,
+        ))
+    } else if req.aspect_ratio != AspectRatioMode::Original {
+        let (ow, oh) = compute_target_video_size(
+            req.media.width,
+            req.media.height,
+            req.resolution,
+            req.aspect_ratio,
+            req.custom_width,
+            req.custom_height,
+        );
+        Some(build_resize_filter(
+            ow,
+            oh,
+            req.aspect_ratio,
+            req.aspect_fit,
+            false,
+        ))
     } else {
         build_scale_filter(req.resolution, req.custom_width, req.custom_height)
     };
@@ -1496,6 +1624,14 @@ mod tests {
     fn builds_even_scale_filters() {
         assert_eq!(build_scale_filter(ResolutionPreset::Original, None, None), None);
         assert_eq!(
+            build_scale_filter(ResolutionPreset::P2160, None, None),
+            Some("scale=-2:2160".to_string())
+        );
+        assert_eq!(
+            build_scale_filter(ResolutionPreset::P1440, None, None),
+            Some("scale=-2:1440".to_string())
+        );
+        assert_eq!(
             build_scale_filter(ResolutionPreset::P720, None, None),
             Some("scale=-2:720".to_string())
         );
@@ -1506,6 +1642,24 @@ mod tests {
         assert_eq!(
             build_scale_filter(ResolutionPreset::Custom, Some(640), None),
             Some("scale=640:-2".to_string())
+        );
+
+        // 4K & 1080p aspect ratio math
+        assert_eq!(
+            compute_target_video_size(1920, 1080, ResolutionPreset::P2160, AspectRatioMode::Ratio16x9, None, None),
+            (3840, 2160)
+        );
+        assert_eq!(
+            compute_target_video_size(1920, 1080, ResolutionPreset::P2160, AspectRatioMode::Ratio4x3, None, None),
+            (2880, 2160)
+        );
+        assert_eq!(
+            compute_target_video_size(1920, 1080, ResolutionPreset::P1080, AspectRatioMode::Ratio4x3, None, None),
+            (1440, 1080)
+        );
+        assert_eq!(
+            compute_target_video_size(1080, 1920, ResolutionPreset::P720, AspectRatioMode::Ratio16x9, None, None),
+            (1280, 720)
         );
     }
 
@@ -1562,6 +1716,8 @@ mod tests {
                 &avail,
             ),
             resolution: ResolutionPreset::P480,
+            aspect_ratio: AspectRatioMode::Ratio4x3,
+            aspect_fit: AspectFitMode::Crop,
             custom_width: None,
             custom_height: None,
             audio_track: Some(1),
@@ -1579,6 +1735,7 @@ mod tests {
             run_export_sync(&req1, &avail, dir.path(), &cancel, &noop).expect("h264 export");
         assert!(bytes1 > 0);
         let probed1 = probe_media(&path1, None, None, false).expect("probe h264 out");
+        assert_eq!(probed1.width, 640, "480p @ 4:3 should be 640px wide");
         assert!(
             probed1.height > 480 && probed1.height % 2 == 0,
             "AboveContent caption banner should increase total output height evenly, got {}",
@@ -1602,6 +1759,8 @@ mod tests {
                 &avail,
             ),
             resolution: ResolutionPreset::P360,
+            aspect_ratio: AspectRatioMode::Original,
+            aspect_fit: AspectFitMode::Crop,
             custom_width: None,
             custom_height: None,
             audio_track: Some(0),
@@ -1639,6 +1798,8 @@ mod tests {
                 codec: CodecPreset::Av1,
                 advanced: custom_av1,
                 resolution: ResolutionPreset::P360,
+                aspect_ratio: AspectRatioMode::Original,
+                aspect_fit: AspectFitMode::Crop,
                 custom_width: None,
                 custom_height: None,
                 audio_track: Some(0),
@@ -1667,6 +1828,8 @@ mod tests {
                     &avail,
                 ),
                 resolution: ResolutionPreset::P360,
+                aspect_ratio: AspectRatioMode::Original,
+                aspect_fit: AspectFitMode::Crop,
                 custom_width: None,
                 custom_height: None,
                 audio_track: None,

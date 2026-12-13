@@ -17,10 +17,10 @@ use crate::caption::{
     FontCatalog, FontChoice,
 };
 use crate::export::{
-    compute_bitrate_budget, encoder_crf_max, encoder_supports_crf, encoder_supports_lossless,
-    format_file_size, preset_choices_for_encoder, preset_short_label, start_export,
-    AdvancedExportSettings, AvailableEncoders, CodecPreset, ExportEvent, ExportHandle,
-    ExportRequest, QualityPreset, ResolutionPreset,
+    compute_bitrate_budget, compute_target_video_size, encoder_crf_max, encoder_supports_crf,
+    encoder_supports_lossless, format_file_size, preset_choices_for_encoder, preset_short_label,
+    start_export, AdvancedExportSettings, AspectFitMode, AspectRatioMode, AvailableEncoders,
+    CodecPreset, ExportEvent, ExportHandle, ExportRequest, QualityPreset, ResolutionPreset,
 };
 use crate::loader::{start_load, LoadEvent, LoadHandle};
 use crate::media::{format_timestamp, parse_timestamp};
@@ -107,6 +107,8 @@ pub struct ClipatronApp {
     anim_advanced: AnimAdvancedSettings,
     export_speed_input: String,
     export_resolution: ResolutionPreset,
+    export_aspect_ratio: AspectRatioMode,
+    export_aspect_fit: AspectFitMode,
     export_custom_w_input: String,
     export_custom_h_input: String,
     export_web_optimize: bool,
@@ -186,6 +188,8 @@ impl ClipatronApp {
             anim_advanced: default_anim_advanced,
             export_speed_input: "1.0".to_string(),
             export_resolution: ResolutionPreset::Original,
+            export_aspect_ratio: AspectRatioMode::Original,
+            export_aspect_fit: AspectFitMode::Crop,
             export_custom_w_input: String::new(),
             export_custom_h_input: String::new(),
             export_web_optimize: false,
@@ -511,6 +515,8 @@ impl ClipatronApp {
                     codec: self.export_codec,
                     advanced: self.export_advanced.clone(),
                     resolution: self.export_resolution,
+                    aspect_ratio: self.export_aspect_ratio,
+                    aspect_fit: self.export_aspect_fit,
                     custom_width,
                     custom_height,
                     audio_track: self.player.selected_audio_track(),
@@ -536,6 +542,8 @@ impl ClipatronApp {
                     format: self.anim_format,
                     advanced: self.anim_advanced.clone(),
                     resolution: self.export_resolution,
+                    aspect_ratio: self.export_aspect_ratio,
+                    aspect_fit: self.export_aspect_fit,
                     custom_width,
                     custom_height,
                     subtitle_track: self.player.selected_subtitle_track(),
@@ -1678,7 +1686,7 @@ impl ClipatronApp {
 
                                 ui.add_space(6.0);
 
-                                // Resolution selector
+                                // Resolution selector (up to 4K)
                                 ui.horizontal(|ui| {
                                     ui.add_sized([74.0, 22.0], egui::Label::new("Resolution"));
                                     egui::ComboBox::from_id_salt("export_res_combo")
@@ -1715,6 +1723,56 @@ impl ClipatronApp {
                                             .hint_text("H (auto)"),
                                         );
                                     });
+                                }
+
+                                ui.add_space(4.0);
+
+                                // Aspect ratio selector (Original / 16:9 / 4:3)
+                                ui.horizontal(|ui| {
+                                    ui.add_sized([74.0, 20.0], egui::Label::new("Aspect"));
+                                    for ar in AspectRatioMode::ALL {
+                                        ui.selectable_value(
+                                            &mut self.export_aspect_ratio,
+                                            ar,
+                                            ar.label(),
+                                        );
+                                    }
+                                });
+
+                                if self.export_aspect_ratio != AspectRatioMode::Original {
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized([74.0, 20.0], egui::Label::new("Fit"));
+                                        ui.selectable_value(
+                                            &mut self.export_aspect_fit,
+                                            AspectFitMode::Crop,
+                                            AspectFitMode::Crop.label(),
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.export_aspect_fit,
+                                            AspectFitMode::Pad,
+                                            AspectFitMode::Pad.label(),
+                                        );
+                                    });
+                                }
+
+                                // Live computed output dimensions readout
+                                if let Some(info) = self.player.media_info() {
+                                    let cw = self.export_custom_w_input.trim().parse::<u32>().ok();
+                                    let ch = self.export_custom_h_input.trim().parse::<u32>().ok();
+                                    let (ow, oh) = compute_target_video_size(
+                                        info.width,
+                                        info.height,
+                                        self.export_resolution,
+                                        self.export_aspect_ratio,
+                                        cw,
+                                        ch,
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("Output frame: {ow} × {oh}"))
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(132, 142, 160)),
+                                    );
                                 }
 
                                 if self.export_kind == ExportKind::Video {

@@ -15,9 +15,9 @@ use crate::caption::{
     load_font_choice, render_caption_image, BuiltinFont, CaptionConfig, CaptionMode, FontChoice,
 };
 use crate::export::{
-    compute_target_video_size, extract_meaningful_ffmpeg_error, format_file_size,
-    run_ffmpeg_with_progress, split_extra_args, AvailableEncoders, ExportError, ExportEvent,
-    ExportHandle, QualityPreset, ResolutionPreset,
+    build_resize_filter, compute_target_video_size, extract_meaningful_ffmpeg_error,
+    format_file_size, run_ffmpeg_with_progress, split_extra_args, AspectFitMode, AspectRatioMode,
+    AvailableEncoders, ExportError, ExportEvent, ExportHandle, QualityPreset, ResolutionPreset,
 };
 use crate::media::MediaInfo;
 use crate::player::escape_ffmpeg_filter_path;
@@ -258,6 +258,8 @@ pub struct AnimExportRequest {
     pub format: AnimFormat,
     pub advanced: AnimAdvancedSettings,
     pub resolution: ResolutionPreset,
+    pub aspect_ratio: AspectRatioMode,
+    pub aspect_fit: AspectFitMode,
     pub custom_width: Option<u32>,
     pub custom_height: Option<u32>,
     pub subtitle_track: Option<usize>,
@@ -333,6 +335,7 @@ fn run_anim_export_sync(
         req.media.width,
         req.media.height,
         req.resolution,
+        req.aspect_ratio,
         req.custom_width,
         req.custom_height,
     );
@@ -419,6 +422,7 @@ fn build_anim_video_graph(
     caption: Option<CaptionMode>,
 ) -> String {
     let speed_changed = (speed - 1.0).abs() > 0.001;
+    let resize_filter = build_resize_filter(out_w, out_h, req.aspect_ratio, req.aspect_fit, true);
     let selected_sub = req
         .subtitle_track
         .and_then(|idx| req.media.subtitle_tracks.get(idx));
@@ -429,7 +433,7 @@ fn build_anim_video_graph(
             if speed_changed {
                 c.push_str(&format!(",setpts=(PTS-STARTPTS)/{speed:.6}"));
             }
-            c.push_str(&format!(",fps={fps:.4},scale={out_w}:{out_h}:flags=lanczos[vbase]"));
+            c.push_str(&format!(",fps={fps:.4},{resize_filter}[vbase]"));
             c
         }
         Some(track) => {
@@ -446,7 +450,7 @@ fn build_anim_video_graph(
                 f.push("setpts=PTS-STARTPTS".to_string());
             }
             f.push(format!("fps={fps:.4}"));
-            f.push(format!("scale={out_w}:{out_h}:flags=lanczos"));
+            f.push(resize_filter);
             format!("[0:v:0]{}[vbase]", f.join(","))
         }
         None => {
@@ -455,7 +459,7 @@ fn build_anim_video_graph(
                 f.push(format!("setpts=(PTS-STARTPTS)/{speed:.6}"));
             }
             f.push(format!("fps={fps:.4}"));
-            f.push(format!("scale={out_w}:{out_h}:flags=lanczos"));
+            f.push(resize_filter);
             format!("[0:v:0]{}[vbase]", f.join(","))
         }
     };
@@ -932,6 +936,8 @@ mod tests {
             format: AnimFormat::Gif,
             advanced: AnimAdvancedSettings::from_preset(AnimFormat::Gif, QualityPreset::High, 15.0),
             resolution: ResolutionPreset::Original,
+            aspect_ratio: AspectRatioMode::Original,
+            aspect_fit: AspectFitMode::Crop,
             custom_width: None,
             custom_height: None,
             subtitle_track: None,
@@ -962,6 +968,8 @@ mod tests {
                 format: AnimFormat::WebP,
                 advanced: adv,
                 resolution: ResolutionPreset::Original,
+                aspect_ratio: AspectRatioMode::Original,
+                aspect_fit: AspectFitMode::Crop,
                 custom_width: None,
                 custom_height: None,
                 subtitle_track: None,
@@ -991,6 +999,8 @@ mod tests {
                     15.0,
                 ),
                 resolution: ResolutionPreset::Original,
+                aspect_ratio: AspectRatioMode::Original,
+                aspect_fit: AspectFitMode::Crop,
                 custom_width: None,
                 custom_height: None,
                 subtitle_track: None,
@@ -1017,6 +1027,8 @@ mod tests {
                     format: AnimFormat::Apng,
                     advanced: AnimAdvancedSettings::from_preset(AnimFormat::Apng, q, 12.0),
                     resolution: ResolutionPreset::Original,
+                    aspect_ratio: AspectRatioMode::Original,
+                    aspect_fit: AspectFitMode::Crop,
                     custom_width: None,
                     custom_height: None,
                     subtitle_track: None,
