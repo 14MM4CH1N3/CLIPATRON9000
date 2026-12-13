@@ -1,5 +1,5 @@
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -92,11 +92,14 @@ struct PlaybackSession {
 }
 
 impl PlaybackSession {
+    #[allow(clippy::too_many_arguments)]
     fn start(
         info: &MediaInfo,
         preview_w: u32,
         preview_h: u32,
         start_secs: f64,
+        audio_track: Option<usize>,
+        subtitle_track: Option<usize>,
         stream_handle: Option<&OutputStreamHandle>,
         effective_volume: f32,
     ) -> Result<Self, String> {
@@ -107,24 +110,23 @@ impl PlaybackSession {
         let fps = effective_fps(info.fps);
         let (video_tx, video_rx) = mpsc::sync_channel::<DecodedFrame>(4);
 
-        let vf = format!("fps={fps:.4},scale={preview_w}:{preview_h}");
         let mut v_cmd = Command::new("ffmpeg");
         v_cmd
             .args(["-v", "error", "-nostdin"])
-            .args(["-ss", &format!("{start_secs:.4}")])
+            .args(["-ss", &format!("{start_secs:.6}")])
             .arg("-i")
-            .arg(&info.path)
-            .args([
-                "-an",
-                "-sn",
-                "-vf",
-                &vf,
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgba",
-                "pipe:1",
-            ])
+            .arg(&info.path);
+        append_video_filter_args(
+            &mut v_cmd,
+            info,
+            subtitle_track,
+            start_secs,
+            preview_w,
+            preview_h,
+            Some(fps),
+        );
+        v_cmd
+            .args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
 
@@ -172,21 +174,23 @@ impl PlaybackSession {
             }
         });
 
-        // Optional audio stream when video has audio tracks and an audio output device exists
+        // Optional audio stream when a valid audio track is selected and an output device exists
         let mut sink_opt = None;
         let mut audio_thread = None;
 
-        if !info.audio_tracks.is_empty() {
+        if let Some(track_idx) = audio_track.filter(|&i| i < info.audio_tracks.len()) {
             if let Some(handle) = stream_handle {
                 if let Ok(sink) = Sink::try_new(handle) {
                     sink.set_volume(effective_volume);
                     let mut a_cmd = Command::new("ffmpeg");
                     a_cmd
                         .args(["-v", "error", "-nostdin"])
-                        .args(["-ss", &format!("{start_secs:.4}")])
+                        .args(["-ss", &format!("{start_secs:.6}")])
                         .arg("-i")
                         .arg(&info.path)
                         .args([
+                            "-map",
+                            &format!("0:a:{track_idx}"),
                             "-vn",
                             "-sn",
                             "-f",
@@ -318,6 +322,9 @@ pub struct VideoPlayer {
     preview_w: u32,
     preview_h: u32,
 
+    selected_audio_track: Option<usize>,
+    selected_subtitle_track: Option<usize>,
+
     texture: Option<TextureHandle>,
     session: Option<PlaybackSession>,
 
@@ -351,6 +358,8 @@ impl VideoPlayer {
             info: None,
             preview_w: 0,
             preview_h: 0,
+            selected_audio_track: None,
+            selected_subtitle_track: None,
             texture: None,
             session: None,
             _audio_stream: audio_stream,
@@ -380,12 +389,31 @@ impl VideoPlayer {
         self.playing
     }
 
+    pub fn fps(&self) -> f64 {
+        self.info
+            .as_ref()
+            .map(|m| effective_fps(m.fps))
+            .unwrap_or(30.0)
+    }
+
     pub fn position_secs(&self) -> f64 {
         self.current_pos_secs
     }
 
+    pub fn current_frame(&self) -> u64 {
+        (self.current_pos_secs * self.fps()).round().max(0.0) as u64
+    }
+
     pub fn duration_secs(&self) -> f64 {
         self.info.as_ref().map(|m| m.duration_secs).unwrap_or(0.0)
+    }
+
+    pub fn selected_audio_track(&self) -> Option<usize> {
+        self.selected_audio_track
+    }
+
+    pub fn selected_subtitle_track(&self) -> Option<usize> {
+        self.selected_subtitle_track
     }
 
     pub fn volume(&self) -> f32 {
@@ -417,6 +445,12 @@ impl VideoPlayer {
         let (pw, ph) = compute_preview_size(info.width, info.height);
         self.preview_w = pw;
         self.preview_h = ph;
+        self.selected_audio_track = if info.audio_tracks.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
+        self.selected_subtitle_track = None;
         self.info = Some(info);
         self.current_pos_secs = 0.0;
         self.clock_base_secs = 0.0;
@@ -427,12 +461,47 @@ impl VideoPlayer {
     pub fn unload(&mut self) {
         self.session = None;
         self.info = None;
+        self.selected_audio_track = None;
+        self.selected_subtitle_track = None;
         self.texture = None;
         self.playing = false;
         self.clock_origin = None;
         self.clock_base_secs = 0.0;
         self.current_pos_secs = 0.0;
         self.scrub_generation = self.scrub_generation.wrapping_add(1);
+    }
+
+    pub fn set_audio_track(&mut self, track: Option<usize>, ctx: &egui::Context) {
+        if self.selected_audio_track == track {
+            return;
+        }
+        self.selected_audio_track = track;
+        if !self.has_media() {
+            return;
+        }
+        if self.playing {
+            let pos = self.current_pos_secs;
+            self.start_playback_at(pos, ctx);
+        } else {
+            self.session = None;
+        }
+    }
+
+    pub fn set_subtitle_track(&mut self, track: Option<usize>, ctx: &egui::Context) {
+        if self.selected_subtitle_track == track {
+            return;
+        }
+        self.selected_subtitle_track = track;
+        if !self.has_media() {
+            return;
+        }
+        let pos = self.current_pos_secs;
+        if self.playing {
+            self.start_playback_at(pos, ctx);
+        } else {
+            self.session = None;
+            self.request_preview_frame(pos, ctx);
+        }
     }
 
     pub fn toggle_play_pause(&mut self, ctx: &egui::Context) {
@@ -483,6 +552,37 @@ impl VideoPlayer {
         }
     }
 
+    pub fn step_frames(&mut self, delta_frames: i64, ctx: &egui::Context) {
+        if !self.has_media() {
+            return;
+        }
+        if self.playing {
+            self.pause();
+        }
+        let fps = self.fps();
+        let duration = self.duration_secs();
+        let current_idx = (self.current_pos_secs * fps).round() as i64;
+        let max_idx = if duration > 0.0 {
+            ((duration * fps).floor() as i64 - 1).max(0)
+        } else {
+            i64::MAX / 2
+        };
+        let target_idx = (current_idx + delta_frames).clamp(0, max_idx);
+        // Aim slightly past the frame boundary (5% of frame duration) so FFmpeg
+        // deterministically selects frame `target_idx` without rounding backward.
+        let frame_ts = (target_idx as f64) / fps;
+        let decode_ts = if duration > 0.0 {
+            (frame_ts + 0.05 / fps).min((duration - 0.001).max(0.0))
+        } else {
+            frame_ts + 0.05 / fps
+        };
+
+        self.current_pos_secs = frame_ts;
+        self.clock_base_secs = frame_ts;
+        self.session = None;
+        self.request_preview_frame(decode_ts, ctx);
+    }
+
     pub fn seek_to(&mut self, target_secs: f64, ctx: &egui::Context) {
         if !self.has_media() {
             return;
@@ -500,7 +600,12 @@ impl VideoPlayer {
             self.start_playback_at(clamped, ctx);
         } else {
             self.session = None;
-            self.request_preview_frame(clamped, ctx);
+            let decode_ts = if duration > 0.0 {
+                clamped.min((duration - 0.01).max(0.0))
+            } else {
+                clamped
+            };
+            self.request_preview_frame(decode_ts, ctx);
         }
     }
 
@@ -540,6 +645,8 @@ impl VideoPlayer {
             self.preview_w,
             self.preview_h,
             start_secs,
+            self.selected_audio_track,
+            self.selected_subtitle_track,
             self.audio_handle.as_ref(),
             self.effective_volume(),
         ) {
@@ -566,11 +673,12 @@ impl VideoPlayer {
         let generation = self.scrub_generation;
         let pw = self.preview_w;
         let ph = self.preview_h;
+        let subtitle_track = self.selected_subtitle_track;
         let tx = self.scrub_tx.clone();
         let ctx_clone = ctx.clone();
 
         thread::spawn(move || {
-            if let Some(frame) = extract_single_frame(&info.path, ts_secs, pw, ph) {
+            if let Some(frame) = extract_single_frame(&info, ts_secs, pw, ph, subtitle_track) {
                 let _ = tx.send(ScrubResult { generation, frame });
                 ctx_clone.request_repaint();
             }
@@ -578,7 +686,7 @@ impl VideoPlayer {
     }
 
     pub fn tick(&mut self, ctx: &egui::Context) {
-        // Apply any finished single-frame scrub previews
+        // Apply any finished single-frame scrub or frame-step previews
         let mut latest_scrub: Option<DecodedFrame> = None;
         while let Ok(res) = self.scrub_rx.try_recv() {
             if res.generation == self.scrub_generation {
@@ -621,7 +729,9 @@ impl VideoPlayer {
                     loop {
                         match rx.try_recv() {
                             Ok(frame) => {
-                                if frame.pts_secs <= target_pos + 0.004 || frame_to_display.is_none() && self.texture.is_none() {
+                                if frame.pts_secs <= target_pos + 0.004
+                                    || (frame_to_display.is_none() && self.texture.is_none())
+                                {
                                     frame_to_display = Some(frame);
                                 } else {
                                     session.pending_frame = Some(frame);
@@ -677,6 +787,75 @@ impl VideoPlayer {
     }
 }
 
+fn escape_ffmpeg_filter_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            ':' => out.push_str("\\:"),
+            '\'' => out.push_str("\\'"),
+            '[' => out.push_str("\\["),
+            ']' => out.push_str("\\]"),
+            ',' => out.push_str("\\,"),
+            ';' => out.push_str("\\;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn append_video_filter_args(
+    cmd: &mut Command,
+    info: &MediaInfo,
+    subtitle_track: Option<usize>,
+    start_secs: f64,
+    preview_w: u32,
+    preview_h: u32,
+    fps: Option<f64>,
+) {
+    let scale = format!("scale={preview_w}:{preview_h}");
+    let selected_sub = subtitle_track.and_then(|idx| info.subtitle_tracks.get(idx));
+
+    match selected_sub {
+        Some(track) if track.is_bitmap_subtitle() => {
+            let mut chain = format!(
+                "[0:v:0][0:s:{}]overlay=eof_action=pass",
+                track.track_index
+            );
+            if let Some(f) = fps {
+                chain.push_str(&format!(",fps={f:.4}"));
+            }
+            chain.push_str(&format!(",{scale}[vout]"));
+            cmd.args(["-filter_complex", &chain, "-map", "[vout]", "-an"]);
+        }
+        Some(track) => {
+            let escaped = escape_ffmpeg_filter_path(&info.path);
+            let sub_filter = format!("subtitles=filename='{escaped}':si={}", track.track_index);
+            let mut filters = Vec::new();
+            if start_secs > 0.0001 {
+                filters.push(format!("setpts=PTS+{start_secs:.6}/TB"));
+            }
+            filters.push(sub_filter);
+            if start_secs > 0.0001 && fps.is_some() {
+                filters.push("setpts=PTS-STARTPTS".to_string());
+            }
+            if let Some(f) = fps {
+                filters.push(format!("fps={f:.4}"));
+            }
+            filters.push(scale);
+            cmd.args(["-an", "-sn", "-vf", &filters.join(",")]);
+        }
+        None => {
+            let vf = match fps {
+                Some(f) => format!("fps={f:.4},{scale}"),
+                None => scale,
+            };
+            cmd.args(["-an", "-sn", "-vf", &vf]);
+        }
+    }
+}
+
 fn effective_fps(raw_fps: f64) -> f64 {
     if raw_fps.is_finite() && raw_fps >= 1.0 && raw_fps <= 120.0 {
         raw_fps
@@ -714,28 +893,28 @@ fn read_exact_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> Result<(), ()> {
 }
 
 fn extract_single_frame(
-    path: &PathBuf,
+    info: &MediaInfo,
     ts_secs: f64,
     preview_w: u32,
     preview_h: u32,
+    subtitle_track: Option<usize>,
 ) -> Option<DecodedFrame> {
-    let scale = format!("scale={preview_w}:{preview_h}");
-    let output = Command::new("ffmpeg")
-        .args(["-v", "error", "-nostdin"])
-        .args(["-ss", &format!("{ts_secs:.4}")])
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-v", "error", "-nostdin"])
+        .args(["-ss", &format!("{ts_secs:.6}")])
         .arg("-i")
-        .arg(path)
-        .args([
-            "-frames:v",
-            "1",
-            "-vf",
-            &scale,
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgba",
-            "pipe:1",
-        ])
+        .arg(&info.path);
+    append_video_filter_args(
+        &mut cmd,
+        info,
+        subtitle_track,
+        ts_secs,
+        preview_w,
+        preview_h,
+        None,
+    );
+    let output = cmd
+        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
         .output()
         .ok()?;
 
@@ -758,6 +937,7 @@ fn extract_single_frame(
 mod tests {
     use super::*;
     use crate::media::probe_media;
+    use std::fs;
 
     #[test]
     fn computes_even_aspect_preserving_preview_sizes() {
@@ -770,33 +950,102 @@ mod tests {
     }
 
     #[test]
-    fn probes_and_decodes_frame_from_generated_video() {
+    fn escapes_special_chars_for_ffmpeg_subtitles_filter() {
+        let escaped = escape_ffmpeg_filter_path(Path::new("/tmp/a'b:c[1],d.mkv"));
+        assert_eq!(escaped, "/tmp/a\\'b\\:c\\[1\\]\\,d.mkv");
+    }
+
+    #[test]
+    fn probes_steps_frames_and_renders_subtitles_and_multi_audio() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let sample = dir.path().join("sample.mp4");
+        let srt_path = dir.path().join("subs.srt");
+        fs::write(
+            &srt_path,
+            "1\n00:00:00,000 --> 00:00:02,000\nCLIPATRON SUBTITLE TEST\n",
+        )
+        .expect("write srt");
+
+        let sample = dir.path().join("multi.mkv");
         let status = Command::new("ffmpeg")
             .args([
-                "-y", "-v", "error",
-                "-f", "lavfi", "-i", "testsrc=duration=1:size=320x180:rate=30",
-                "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
-                "-c:v", "mpeg4", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=2:size=320x180:rate=30",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=880:duration=2",
+                "-i",
+            ])
+            .arg(&srt_path)
+            .args([
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-map",
+                "2:a:0",
+                "-map",
+                "3:s:0",
+                "-metadata:s:a:0",
+                "language=jpn",
+                "-metadata:s:a:1",
+                "language=eng",
+                "-metadata:s:s:0",
+                "language=eng",
+                "-c:v",
+                "mpeg4",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-c:s",
+                "srt",
             ])
             .arg(&sample)
             .status();
 
         let Ok(st) = status else {
-            return; // ffmpeg unavailable in test env
+            return; // ffmpeg unavailable
         };
-        assert!(st.success(), "ffmpeg sample generation failed");
+        assert!(st.success(), "ffmpeg multi-track mkv generation failed");
 
         let info = probe_media(&sample, None, None, false).expect("probe_media");
         assert_eq!(info.width, 320);
         assert_eq!(info.height, 180);
-        assert_eq!(info.audio_tracks.len(), 1);
+        assert_eq!(info.audio_tracks.len(), 2);
+        assert_eq!(info.subtitle_tracks.len(), 1);
+        assert_eq!(info.audio_tracks[0].language, "jpn");
+        assert_eq!(info.audio_tracks[1].language, "eng");
 
         let (pw, ph) = compute_preview_size(info.width, info.height);
-        let frame = extract_single_frame(&info.path, 0.25, pw, ph).expect("decoded RGBA frame");
-        assert_eq!(frame.width, 320);
-        assert_eq!(frame.height, 180);
-        assert_eq!(frame.rgba.len(), 320 * 180 * 4);
+        let fps = effective_fps(info.fps);
+
+        // Frame-by-frame step check: frames 10 and 11 should decode distinct frames
+        let ts10 = 10.0 / fps + 0.05 / fps;
+        let ts11 = 11.0 / fps + 0.05 / fps;
+        let f10 = extract_single_frame(&info, ts10, pw, ph, None).expect("frame 10");
+        let f11 = extract_single_frame(&info, ts11, pw, ph, None).expect("frame 11");
+        assert_ne!(
+            f10.rgba, f11.rgba,
+            "consecutive frames should produce distinct RGBA output"
+        );
+
+        // Subtitle burn-in check at t = 1.0s (tests seek PTS offset + subtitles filter)
+        let f_no_sub = extract_single_frame(&info, 1.0, pw, ph, None).expect("frame without sub");
+        let f_with_sub =
+            extract_single_frame(&info, 1.0, pw, ph, Some(0)).expect("frame with sub");
+        assert_ne!(
+            f_no_sub.rgba, f_with_sub.rgba,
+            "enabling subtitle track should render visible subtitle pixels onto the frame"
+        );
     }
 }

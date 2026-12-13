@@ -14,7 +14,6 @@ pub struct TrackInfo {
 }
 
 impl TrackInfo {
-    #[allow(dead_code)]
     pub fn label(&self) -> String {
         let mut parts = vec![format!("#{}", self.track_index)];
         if !self.language.is_empty() {
@@ -27,6 +26,13 @@ impl TrackInfo {
             parts.push(format!("({})", self.codec));
         }
         parts.join(" ")
+    }
+
+    pub fn is_bitmap_subtitle(&self) -> bool {
+        matches!(
+            self.codec.to_ascii_lowercase().as_str(),
+            "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle" | "xsub" | "pgssub" | "vobsub"
+        )
     }
 }
 

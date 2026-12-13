@@ -260,6 +260,12 @@ impl ClipatronApp {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
                 self.player.toggle_play_pause(ctx);
             }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Comma)) {
+                self.player.step_frames(-1, ctx);
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Period)) {
+                self.player.step_frames(1, ctx);
+            }
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
                 self.player.seek_relative(-5.0, ctx);
             }
@@ -439,11 +445,20 @@ impl ClipatronApp {
                             } else {
                                 self.player.position_secs()
                             };
+                            let displayed_frame = if self.scrubbing {
+                                (self.scrub_value * self.player.fps()).round().max(0.0) as u64
+                            } else {
+                                self.player.current_frame()
+                            };
 
-                            ui.monospace(format_timestamp(displayed_pos, true));
+                            ui.monospace(format!(
+                                "{}  f{}",
+                                format_timestamp(displayed_pos, true),
+                                displayed_frame
+                            ));
 
                             let mut slider_val = displayed_pos;
-                            let slider_width = (ui.available_width() - 92.0).max(120.0);
+                            let slider_width = (ui.available_width() - 96.0).max(120.0);
                             ui.spacing_mut().slider_width = slider_width;
 
                             let slider_resp = ui.add_enabled(
@@ -472,17 +487,42 @@ impl ClipatronApp {
 
                         ui.add_space(6.0);
 
-                        // Buttons + volume row
+                        // Buttons + track selectors + volume row
+                        let audio_tracks = self
+                            .player
+                            .media_info()
+                            .map(|m| m.audio_tracks.clone())
+                            .unwrap_or_default();
+                        let subtitle_tracks = self
+                            .player
+                            .media_info()
+                            .map(|m| m.subtitle_tracks.clone())
+                            .unwrap_or_default();
+
+                        let mut next_audio = self.player.selected_audio_track();
+                        let mut next_subtitle = self.player.selected_subtitle_track();
+
                         ui.horizontal(|ui| {
                             if ui
                                 .add_enabled(
                                     has_media,
-                                    egui::Button::new("-5s").min_size(Vec2::new(48.0, 28.0)),
+                                    egui::Button::new("-5s").min_size(Vec2::new(42.0, 28.0)),
                                 )
                                 .on_hover_text("Seek backward 5s (Left Arrow)")
                                 .clicked()
                             {
                                 self.player.seek_relative(-5.0, ctx);
+                            }
+
+                            if ui
+                                .add_enabled(
+                                    has_media,
+                                    egui::Button::new("-1f").min_size(Vec2::new(40.0, 28.0)),
+                                )
+                                .on_hover_text("Previous frame (,)")
+                                .clicked()
+                            {
+                                self.player.step_frames(-1, ctx);
                             }
 
                             let play_label = if self.player.is_playing() {
@@ -494,7 +534,7 @@ impl ClipatronApp {
                                 .add_enabled(
                                     has_media,
                                     egui::Button::new(RichText::new(play_label).strong())
-                                        .min_size(Vec2::new(68.0, 28.0)),
+                                        .min_size(Vec2::new(62.0, 28.0)),
                                 )
                                 .on_hover_text("Play / Pause (Space)")
                                 .clicked()
@@ -505,7 +545,18 @@ impl ClipatronApp {
                             if ui
                                 .add_enabled(
                                     has_media,
-                                    egui::Button::new("+5s").min_size(Vec2::new(48.0, 28.0)),
+                                    egui::Button::new("+1f").min_size(Vec2::new(40.0, 28.0)),
+                                )
+                                .on_hover_text("Next frame (.)")
+                                .clicked()
+                            {
+                                self.player.step_frames(1, ctx);
+                            }
+
+                            if ui
+                                .add_enabled(
+                                    has_media,
+                                    egui::Button::new("+5s").min_size(Vec2::new(42.0, 28.0)),
                                 )
                                 .on_hover_text("Seek forward 5s (Right Arrow)")
                                 .clicked()
@@ -513,9 +564,71 @@ impl ClipatronApp {
                                 self.player.seek_relative(5.0, ctx);
                             }
 
+                            ui.separator();
+
+                            // Audio track selector
+                            ui.label(
+                                RichText::new("Audio")
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(154, 163, 178)),
+                            );
+                            let audio_selected_label = match next_audio {
+                                Some(idx) => audio_tracks
+                                    .get(idx)
+                                    .map(|t| t.label())
+                                    .unwrap_or_else(|| "None".to_string()),
+                                None => "None".to_string(),
+                            };
+                            ui.add_enabled_ui(has_media && !audio_tracks.is_empty(), |ui| {
+                                egui::ComboBox::from_id_salt("audio_track_combo")
+                                    .width(120.0)
+                                    .selected_text(audio_selected_label)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut next_audio, None, "None");
+                                        for track in &audio_tracks {
+                                            ui.selectable_value(
+                                                &mut next_audio,
+                                                Some(track.track_index),
+                                                track.label(),
+                                            );
+                                        }
+                                    });
+                            });
+
+                            ui.add_space(4.0);
+
+                            // Subtitle track selector
+                            ui.label(
+                                RichText::new("Subs")
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(154, 163, 178)),
+                            );
+                            let sub_selected_label = match next_subtitle {
+                                Some(idx) => subtitle_tracks
+                                    .get(idx)
+                                    .map(|t| t.label())
+                                    .unwrap_or_else(|| "Off".to_string()),
+                                None => "Off".to_string(),
+                            };
+                            ui.add_enabled_ui(has_media && !subtitle_tracks.is_empty(), |ui| {
+                                egui::ComboBox::from_id_salt("subtitle_track_combo")
+                                    .width(120.0)
+                                    .selected_text(sub_selected_label)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut next_subtitle, None, "Off");
+                                        for track in &subtitle_tracks {
+                                            ui.selectable_value(
+                                                &mut next_subtitle,
+                                                Some(track.track_index),
+                                                track.label(),
+                                            );
+                                        }
+                                    });
+                            });
+
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let mut vol = self.player.volume() * 100.0;
-                                ui.spacing_mut().slider_width = 100.0;
+                                ui.spacing_mut().slider_width = 90.0;
                                 if ui
                                     .add(
                                         egui::Slider::new(&mut vol, 0.0..=100.0)
@@ -527,15 +640,16 @@ impl ClipatronApp {
                                     self.player.set_volume(vol / 100.0);
                                 }
 
-                                let mute_label = if self.player.is_muted() || self.player.volume() == 0.0 {
-                                    "Unmute"
-                                } else {
-                                    "Mute"
-                                };
+                                let mute_label =
+                                    if self.player.is_muted() || self.player.volume() == 0.0 {
+                                        "Unmute"
+                                    } else {
+                                        "Mute"
+                                    };
                                 if ui
                                     .add(
                                         egui::Button::new(mute_label)
-                                            .min_size(Vec2::new(62.0, 28.0)),
+                                            .min_size(Vec2::new(58.0, 28.0)),
                                     )
                                     .on_hover_text("Mute / Unmute (M)")
                                     .clicked()
@@ -544,6 +658,13 @@ impl ClipatronApp {
                                 }
                             });
                         });
+
+                        if next_audio != self.player.selected_audio_track() {
+                            self.player.set_audio_track(next_audio, ctx);
+                        }
+                        if next_subtitle != self.player.selected_subtitle_track() {
+                            self.player.set_subtitle_track(next_subtitle, ctx);
+                        }
                     });
 
                 ui.add_space(8.0);
@@ -572,7 +693,7 @@ impl ClipatronApp {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(
                                         RichText::new(
-                                            "Space: Play/Pause  •  Left/Right: Seek  •  Ctrl+O: Open",
+                                            "Space: Play/Pause  •  , / .: ±1 Frame  •  Left/Right: ±5s  •  Ctrl+O: Open",
                                         )
                                         .size(12.0)
                                         .color(Color32::from_rgb(130, 138, 154)),
