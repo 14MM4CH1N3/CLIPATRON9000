@@ -92,6 +92,8 @@ pub struct ClipatronApp {
     external_audio: Option<ExternalAudioConfig>,
     ext_audio_offset_input: String,
     ext_audio_offset_valid: bool,
+    ext_audio_play_at_input: String,
+    ext_audio_play_at_valid: bool,
 
     // Multi-image overlays & live drag state
     images_enabled: bool,
@@ -197,6 +199,8 @@ impl ClipatronApp {
             external_audio: None,
             ext_audio_offset_input: "00:00.000".to_string(),
             ext_audio_offset_valid: true,
+            ext_audio_play_at_input: String::new(),
+            ext_audio_play_at_valid: true,
             images_enabled: true,
             overlays: Vec::new(),
             overlay_textures: HashMap::new(),
@@ -314,6 +318,91 @@ impl ClipatronApp {
             Err(_) => {
                 self.ext_audio_offset_valid = false;
             }
+        }
+    }
+
+    fn set_ext_audio_play_at(&mut self, secs: Option<f64>, ctx: &egui::Context) {
+        let duration = self.player.duration_secs().max(0.0);
+        let clamped = secs.map(|s| {
+            if duration > 0.0 {
+                s.clamp(0.0, duration)
+            } else {
+                s.max(0.0)
+            }
+        });
+        self.ext_audio_play_at_valid = true;
+        self.ext_audio_play_at_input = match clamped {
+            Some(v) => format_timestamp(v, true),
+            None => String::new(),
+        };
+        if let Some(ext) = &mut self.external_audio {
+            if ext.play_at_secs != clamped {
+                ext.play_at_secs = clamped;
+                let cloned = self.external_audio.clone();
+                self.player.set_external_audio(cloned, ctx);
+            }
+        }
+    }
+
+    fn sync_ext_audio_play_at_from_text(&mut self, reformat: bool, ctx: &egui::Context) {
+        let trimmed = self.ext_audio_play_at_input.trim();
+        if trimmed.is_empty() {
+            self.ext_audio_play_at_valid = true;
+            if let Some(ext) = &mut self.external_audio {
+                if ext.play_at_secs.is_some() {
+                    ext.play_at_secs = None;
+                    let cloned = self.external_audio.clone();
+                    self.player.set_external_audio(cloned, ctx);
+                }
+            }
+            return;
+        }
+        let duration = self.player.duration_secs().max(0.0);
+        match parse_timestamp(trimmed) {
+            Ok(val) => {
+                let clamped = if duration > 0.0 {
+                    val.clamp(0.0, duration)
+                } else {
+                    val.max(0.0)
+                };
+                self.ext_audio_play_at_valid = true;
+                if reformat {
+                    self.ext_audio_play_at_input = format_timestamp(clamped, true);
+                }
+                if let Some(ext) = &mut self.external_audio {
+                    let changed = ext
+                        .play_at_secs
+                        .map(|prev| (prev - clamped).abs() > 0.001)
+                        .unwrap_or(true);
+                    if changed {
+                        ext.play_at_secs = Some(clamped);
+                        let cloned = self.external_audio.clone();
+                        self.player.set_external_audio(cloned, ctx);
+                    }
+                }
+            }
+            Err(_) => {
+                self.ext_audio_play_at_valid = false;
+            }
+        }
+    }
+
+    fn remove_selected_overlay(&mut self) {
+        let Some(sel_id) = self.selected_overlay_id else {
+            return;
+        };
+        if let Some(pos) = self.overlays.iter().position(|o| o.id == sel_id) {
+            let removed = self.overlays.remove(pos);
+            self.overlay_textures.remove(&removed.id);
+            if self.dragging_overlay_id == Some(removed.id) {
+                self.dragging_overlay_id = None;
+            }
+            self.selected_overlay_id = if self.overlays.is_empty() {
+                None
+            } else {
+                let next_idx = pos.min(self.overlays.len() - 1);
+                Some(self.overlays[next_idx].id)
+            };
         }
     }
 
@@ -548,6 +637,17 @@ impl ClipatronApp {
 
         self.sync_trim_start_from_text(true);
         self.sync_trim_end_from_text(true);
+        if self.external_audio.is_some() {
+            self.sync_ext_audio_offset_from_text(true, ctx);
+            self.sync_ext_audio_play_at_from_text(true, ctx);
+            if !self.ext_audio_play_at_valid {
+                self.banner = BannerState::Error(
+                    "Fix invalid External Audio 'Play at' timestamp (or leave blank for clip start)."
+                        .to_string(),
+                );
+                return;
+            }
+        }
 
         if !self.trim_start_valid || !self.trim_end_valid {
             self.banner = BannerState::Error("Fix invalid Start or Finish timestamps first.".to_string());
@@ -874,15 +974,21 @@ impl ClipatronApp {
                         .as_ref()
                         .map(|e| e.volume)
                         .unwrap_or(1.0);
+                    let prev_play_at = self.external_audio.as_ref().and_then(|e| e.play_at_secs);
                     let cfg = ExternalAudioConfig {
                         path,
                         name,
                         mode: prev_mode,
                         volume: prev_vol,
                         offset_secs: 0.0,
+                        play_at_secs: prev_play_at,
                     };
                     self.ext_audio_offset_input = "00:00.000".to_string();
                     self.ext_audio_offset_valid = true;
+                    self.ext_audio_play_at_input = prev_play_at
+                        .map(|t| format_timestamp(t, true))
+                        .unwrap_or_default();
+                    self.ext_audio_play_at_valid = true;
                     self.external_audio = Some(cfg.clone());
                     self.player.set_external_audio(Some(cfg), ctx);
                 }
@@ -1134,9 +1240,12 @@ impl ClipatronApp {
                         mode: ExternalAudioMode::Replace,
                         volume: 1.0,
                         offset_secs: 0.0,
+                        play_at_secs: None,
                     };
                     self.ext_audio_offset_input = "00:00.000".to_string();
                     self.ext_audio_offset_valid = true;
+                    self.ext_audio_play_at_input.clear();
+                    self.ext_audio_play_at_valid = true;
                     self.external_audio = Some(cfg.clone());
                     self.player.set_external_audio(Some(cfg), ctx);
                 } else {
@@ -1155,6 +1264,17 @@ impl ClipatronApp {
         let focus_bar = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::L));
         if focus_bar {
             self.focus_source_next_frame = true;
+        }
+
+        // Remove selected image overlay with Backspace or Delete (when not typing in a text field)
+        if !ctx.wants_keyboard_input() && !self.is_exporting() && self.selected_overlay_id.is_some() {
+            let del_pressed = ctx.input_mut(|i| {
+                i.consume_key(Modifiers::NONE, Key::Backspace)
+                    || i.consume_key(Modifiers::NONE, Key::Delete)
+            });
+            if del_pressed {
+                self.remove_selected_overlay();
+            }
         }
 
         // Playback & trim shortcuts (disabled while typing inside any text input)
@@ -2319,12 +2439,16 @@ impl ClipatronApp {
                             let audio_desc = if self.export_kind == ExportKind::AnimatedImage {
                                 "None (animated image)".to_string()
                             } else if let Some(ext) = &self.external_audio {
+                                let at_suffix = ext
+                                    .play_at_secs
+                                    .map(|t| format!(" @ {}", format_timestamp(t, true)))
+                                    .unwrap_or_default();
                                 match ext.mode {
                                     ExternalAudioMode::Replace => {
-                                        format!("External: {}", ext.name)
+                                        format!("External: {}{}", ext.name, at_suffix)
                                     }
                                     ExternalAudioMode::Mix => {
-                                        format!("Video + {}", ext.name)
+                                        format!("Video + {}{}", ext.name, at_suffix)
                                     }
                                 }
                             } else {
@@ -2580,17 +2704,86 @@ impl ClipatronApp {
                     });
 
                     ui.add_space(3.0);
+                    let mut play_at_sync_reformat = false;
+                    let mut play_at_sync_live = false;
+                    let mut play_at_set_now = false;
+                    let mut play_at_clear = false;
+                    let current_play_at = ext.play_at_secs;
+                    ui.horizontal(|ui| {
+                        ui.add_sized([48.0, 18.0], egui::Label::new("Play at"));
+                        let mut edit =
+                            egui::TextEdit::singleline(&mut self.ext_audio_play_at_input)
+                                .desired_width(82.0)
+                                .font(egui::TextStyle::Monospace)
+                                .hint_text("Clip start");
+                        if !self.ext_audio_play_at_valid {
+                            edit = edit.text_color(theme::CRIMSON);
+                        }
+                        let resp = ui.add(edit).on_hover_text(
+                            "Optional timestamp in the video when this audio starts playing.\nLeave blank to start immediately at the clip's Start time.",
+                        );
+                        if resp.changed() {
+                            play_at_sync_live = true;
+                        }
+                        if resp.lost_focus() {
+                            play_at_sync_reformat = true;
+                        }
+                        if ui
+                            .small_button("Set")
+                            .on_hover_text("Set Play at to current playback position")
+                            .clicked()
+                        {
+                            play_at_set_now = true;
+                        }
+                        if !self.ext_audio_play_at_input.trim().is_empty()
+                            && ui
+                                .small_button("×")
+                                .on_hover_text("Reset to clip start (optional)")
+                                .clicked()
+                        {
+                            play_at_clear = true;
+                        }
+                    });
+                    if let Some(t) = current_play_at {
+                        let rel = t - self.trim_start_secs;
+                        let (cue_text, cue_color) = if t >= self.trim_end_secs {
+                            (
+                                "Play at is after clip Finish (won't play in clip)".to_string(),
+                                theme::AMBER,
+                            )
+                        } else if rel >= 0.0 {
+                            (
+                                format!(
+                                    "Starts at {} (+{:.2}s into clip)",
+                                    format_timestamp(t, true),
+                                    rel
+                                ),
+                                theme::CYAN_BRIGHT,
+                            )
+                        } else {
+                            (
+                                format!(
+                                    "Starts before clip Start (joins +{:.2}s into audio)",
+                                    -rel
+                                ),
+                                theme::TEXT_SECONDARY,
+                            )
+                        };
+                        ui.label(RichText::new(cue_text).size(10.5).color(cue_color));
+                    }
+
+                    ui.add_space(3.0);
                     let mut sync_reformat = false;
                     let mut sync_live = false;
                     ui.horizontal(|ui| {
                         ui.add_sized([48.0, 18.0], egui::Label::new("Offset"));
                         let mut edit =
                             egui::TextEdit::singleline(&mut self.ext_audio_offset_input)
-                                .desired_width(92.0)
+                                .desired_width(82.0)
                                 .font(egui::TextStyle::Monospace)
                                 .hint_text("00:00.000");
                         if !self.ext_audio_offset_valid {
-                            edit = edit.text_color(Color32::from_rgb(248, 130, 138));
+                            edit = edit.text_color(theme::CRIMSON);
                         }
                         let resp = ui
                             .add(edit)
@@ -2602,6 +2795,16 @@ impl ClipatronApp {
                             sync_reformat = true;
                         }
                     });
+                    if play_at_set_now {
+                        let pos = self.player.position_secs();
+                        self.set_ext_audio_play_at(Some(pos), ctx);
+                    } else if play_at_clear {
+                        self.set_ext_audio_play_at(None, ctx);
+                    } else if play_at_sync_reformat {
+                        self.sync_ext_audio_play_at_from_text(true, ctx);
+                    } else if play_at_sync_live {
+                        self.sync_ext_audio_play_at_from_text(false, ctx);
+                    }
                     if sync_reformat {
                         self.sync_ext_audio_offset_from_text(true, ctx);
                     } else if sync_live {
@@ -2611,7 +2814,7 @@ impl ClipatronApp {
                     ui.label(
                         RichText::new("Replace or mix in an external music/SFX track.")
                             .size(11.0)
-                            .color(Color32::from_rgb(130, 138, 154)),
+                            .color(theme::TEXT_MUTED),
                     );
                 }
             });
@@ -2620,6 +2823,8 @@ impl ClipatronApp {
             self.external_audio = None;
             self.ext_audio_offset_input = "00:00.000".to_string();
             self.ext_audio_offset_valid = true;
+            self.ext_audio_play_at_input.clear();
+            self.ext_audio_play_at_valid = true;
             self.player.set_external_audio(None, ctx);
         } else if audio_changed {
             let cloned = self.external_audio.clone();
@@ -2729,9 +2934,9 @@ impl ClipatronApp {
             }
 
             ui.label(
-                RichText::new("Drag any image directly on the video preview to move it.")
+                RichText::new("Drag on preview to move  •  Backspace to remove selected")
                     .size(11.0)
-                    .color(Color32::from_rgb(132, 174, 232)),
+                    .color(theme::CYAN_BRIGHT),
             );
             ui.add_space(6.0);
 
@@ -3980,6 +4185,17 @@ impl ClipatronApp {
                                     [egui::pos2(sel.right(), track.top() - 1.5), egui::pos2(sel.right(), track.bottom() + 1.5)],
                                     cap_stroke,
                                 );
+                            }
+                            // Optional external audio "Play at" cue marker on the timeline rail
+                            if has_media && duration > 0.0 {
+                                if let Some(play_at) = self.external_audio.as_ref().and_then(|e| e.play_at_secs) {
+                                    let frac = (play_at / duration).clamp(0.0, 1.0) as f32;
+                                    let ax = track.left() + track.width() * frac;
+                                    painter.line_segment(
+                                        [egui::pos2(ax, track.top() - 2.0), egui::pos2(ax, track.bottom() + 2.0)],
+                                        Stroke::new(2.0_f32, theme::VIOLET),
+                                    );
+                                }
                             }
                         }
 

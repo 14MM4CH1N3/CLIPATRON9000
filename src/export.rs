@@ -270,6 +270,9 @@ pub struct ExternalAudioConfig {
     pub mode: ExternalAudioMode,
     pub volume: f32,
     pub offset_secs: f64,
+    /// Optional timestamp on the video timeline when the external audio begins playing.
+    /// `None` means it starts immediately at the beginning of the clip (`Start`).
+    pub play_at_secs: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1149,15 +1152,34 @@ fn build_ffmpeg_command(
     };
 
     let is_pass1 = matches!(two_pass, Some((1, _)));
+    let output_duration = (clip_duration / speed).max(0.05);
+
+    // Compute how the optional external audio aligns inside [req.start_secs, req.end_secs]
+    let mut ext_delay_ms: u64 = 0;
+    let mut ext_after_clip_end = false;
     let ext_audio_idx = if !is_pass1 {
         if let Some(ext) = &req.external_audio {
-            cmd.args(["-ss", &format!("{:.6}", ext.offset_secs.max(0.0))])
-                .args(["-t", &format!("{clip_duration:.6}")])
-                .arg("-i")
-                .arg(&ext.path);
-            let idx = next_input;
-            next_input += 1;
-            Some(idx)
+            let anchor = ext.play_at_secs.unwrap_or(req.start_secs).max(0.0);
+            let rel_delay_src = anchor - req.start_secs;
+            if rel_delay_src >= clip_duration - 0.005 {
+                ext_after_clip_end = true;
+                None
+            } else {
+                let (ext_seek, ext_read_dur) = if rel_delay_src > 0.0005 {
+                    ext_delay_ms = ((rel_delay_src / speed) * 1000.0).round().max(0.0) as u64;
+                    (ext.offset_secs.max(0.0), (clip_duration - rel_delay_src).max(0.05))
+                } else {
+                    let pre_elapsed = (-rel_delay_src).max(0.0);
+                    ((ext.offset_secs + pre_elapsed).max(0.0), clip_duration)
+                };
+                cmd.args(["-ss", &format!("{ext_seek:.6}")])
+                    .args(["-t", &format!("{ext_read_dur:.6}")])
+                    .arg("-i")
+                    .arg(&ext.path);
+                let idx = next_input;
+                next_input += 1;
+                Some(idx)
+            }
         } else {
             None
         }
@@ -1175,7 +1197,12 @@ fn build_ffmpeg_command(
     let valid_video_audio = req
         .audio_track
         .filter(|&i| i < req.media.audio_tracks.len());
-    let needs_complex_audio = ext_audio_idx.is_some();
+    let needs_complex_audio = ext_audio_idx.is_some()
+        || (ext_after_clip_end
+            && req
+                .external_audio
+                .as_ref()
+                .is_some_and(|e| e.mode == ExternalAudioMode::Replace));
 
     let use_filter_complex = has_visual_layers || has_bitmap_sub || needs_complex_audio;
 
@@ -1267,28 +1294,54 @@ fn build_ffmpeg_command(
             match (ext_audio_idx, &req.external_audio, valid_video_audio) {
                 (Some(e_idx), Some(ext), Some(v_track)) if ext.mode == ExternalAudioMode::Mix => {
                     let vol = ext.volume.clamp(0.0, 3.0);
-                    let mut mix_chain = format!(
-                        "[0:a:{v_track}]aformat=sample_rates=48000:channel_layouts=stereo[a0];\
-                         [{e_idx}:a:0]aformat=sample_rates=48000:channel_layouts=stereo,volume={vol:.3}[a1];\
-                         [a0][a1]amix=inputs=2:duration=first:dropout_transition=0:normalize=0"
+                    let mut v_chain = format!(
+                        "[0:a:{v_track}]aformat=sample_rates=48000:channel_layouts=stereo"
                     );
                     if speed_changed {
-                        mix_chain.push(',');
-                        mix_chain.push_str(&build_atempo_chain(speed));
+                        v_chain.push(',');
+                        v_chain.push_str(&build_atempo_chain(speed));
                     }
-                    mix_chain.push_str("[aout]");
-                    fc_parts.push(mix_chain);
+                    v_chain.push_str("[a0]");
+
+                    let mut e_chain = format!(
+                        "[{e_idx}:a:0]aformat=sample_rates=48000:channel_layouts=stereo,volume={vol:.3}"
+                    );
+                    if speed_changed {
+                        e_chain.push(',');
+                        e_chain.push_str(&build_atempo_chain(speed));
+                    }
+                    if ext_delay_ms > 0 {
+                        e_chain.push_str(&format!(",adelay={ext_delay_ms}|{ext_delay_ms}"));
+                    }
+                    e_chain.push_str("[a1]");
+
+                    fc_parts.push(format!(
+                        "{v_chain};{e_chain};[a0][a1]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
+                    ));
                     mapped_audio_label = Some("[aout]".to_string());
                 }
                 (Some(e_idx), Some(ext), _) => {
                     let vol = ext.volume.clamp(0.0, 3.0);
-                    let mut chain = format!("[{e_idx}:a:0]volume={vol:.3}");
+                    let mut chain = format!(
+                        "[{e_idx}:a:0]aformat=sample_rates=48000:channel_layouts=stereo,volume={vol:.3}"
+                    );
                     if speed_changed {
                         chain.push(',');
                         chain.push_str(&build_atempo_chain(speed));
                     }
-                    chain.push_str("[aout]");
+                    if ext_delay_ms > 0 {
+                        chain.push_str(&format!(",adelay={ext_delay_ms}|{ext_delay_ms}"));
+                    }
+                    chain.push_str(&format!(
+                        ",apad=whole_dur={output_duration:.6},atrim=duration={output_duration:.6}[aout]"
+                    ));
                     fc_parts.push(chain);
+                    mapped_audio_label = Some("[aout]".to_string());
+                }
+                (None, Some(ext), _) if ext_after_clip_end && ext.mode == ExternalAudioMode::Replace => {
+                    fc_parts.push(format!(
+                        "anullsrc=r=48000:cl=stereo,atrim=duration={output_duration:.6}[aout]"
+                    ));
                     mapped_audio_label = Some("[aout]".to_string());
                 }
                 (None, _, Some(v_track)) => {
@@ -1929,6 +1982,7 @@ mod tests {
                 mode: ExternalAudioMode::Mix,
                 volume: 0.8,
                 offset_secs: 0.0,
+                play_at_secs: Some(1.5),
             }),
             subtitle_track: Some(0),
             caption: {

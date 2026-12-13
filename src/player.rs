@@ -199,8 +199,23 @@ impl PlaybackSession {
 
                     match (external_audio, valid_video_audio) {
                         (Some(ext), Some(track_idx)) if ext.mode == ExternalAudioMode::Mix => {
-                            let ext_ts = (start_secs + ext.offset_secs).max(0.0);
+                            let anchor = ext.play_at_secs.unwrap_or(0.0).max(0.0);
+                            let (ext_ts, delay_ms) = if start_secs < anchor {
+                                (
+                                    ext.offset_secs.max(0.0),
+                                    ((anchor - start_secs) * 1000.0).round().max(0.0) as u64,
+                                )
+                            } else {
+                                ((ext.offset_secs + (start_secs - anchor)).max(0.0), 0)
+                            };
                             let vol = ext.volume.clamp(0.0, 3.0);
+                            let mut ext_filter = format!(
+                                "[1:a:0]aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=stereo,volume={vol:.3}"
+                            );
+                            if delay_ms > 0 {
+                                ext_filter.push_str(&format!(",adelay={delay_ms}|{delay_ms}"));
+                            }
+                            ext_filter.push_str("[a1]");
                             a_cmd
                                 .args(["-ss", &format!("{start_secs:.6}")])
                                 .arg("-i")
@@ -212,7 +227,7 @@ impl PlaybackSession {
                                     "-filter_complex",
                                     &format!(
                                         "[0:a:{track_idx}]aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=stereo[a0];\
-                                         [1:a:0]aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=stereo,volume={vol:.3}[a1];\
+                                         {ext_filter};\
                                          [a0][a1]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
                                     ),
                                     "-map",
@@ -220,13 +235,27 @@ impl PlaybackSession {
                                 ]);
                         }
                         (Some(ext), _) => {
-                            let ext_ts = (start_secs + ext.offset_secs).max(0.0);
+                            let anchor = ext.play_at_secs.unwrap_or(0.0).max(0.0);
+                            let (ext_ts, delay_ms) = if start_secs < anchor {
+                                (
+                                    ext.offset_secs.max(0.0),
+                                    ((anchor - start_secs) * 1000.0).round().max(0.0) as u64,
+                                )
+                            } else {
+                                ((ext.offset_secs + (start_secs - anchor)).max(0.0), 0)
+                            };
                             let vol = ext.volume.clamp(0.0, 3.0);
+                            let mut af = format!(
+                                "aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=stereo,volume={vol:.3}"
+                            );
+                            if delay_ms > 0 {
+                                af.push_str(&format!(",adelay={delay_ms}|{delay_ms}"));
+                            }
                             a_cmd
                                 .args(["-ss", &format!("{ext_ts:.6}")])
                                 .arg("-i")
                                 .arg(&ext.path)
-                                .args(["-vn", "-sn", "-af", &format!("volume={vol:.3}")]);
+                                .args(["-vn", "-sn", "-af", &af]);
                         }
                         (None, Some(track_idx)) => {
                             a_cmd
