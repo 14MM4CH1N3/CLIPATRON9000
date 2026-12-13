@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
 
+use crate::export::{ExternalAudioConfig, ExternalAudioMode};
 use crate::media::MediaInfo;
 
 const MAX_PREVIEW_WIDTH: u32 = 1280;
@@ -106,6 +107,7 @@ impl PlaybackSession {
         preview_h: u32,
         start_secs: f64,
         audio_track: Option<usize>,
+        external_audio: Option<&ExternalAudioConfig>,
         subtitle_track: Option<usize>,
         stream_handle: Option<&OutputStreamHandle>,
         effective_volume: f32,
@@ -185,34 +187,71 @@ impl PlaybackSession {
         let mut sink_opt = None;
         let mut audio_thread = None;
 
-        if !video_only {
-            if let Some(track_idx) = audio_track.filter(|&i| i < info.audio_tracks.len()) {
-                if let Some(handle) = stream_handle {
-                    if let Ok(sink) = Sink::try_new(handle) {
-                        sink.set_volume(effective_volume);
-                        let mut a_cmd = Command::new("ffmpeg");
-                        a_cmd
-                            .args(["-v", "error", "-nostdin"])
-                            .args(["-ss", &format!("{start_secs:.6}")])
-                            .arg("-i")
-                            .arg(&info.path)
-                            .args([
-                                "-map",
-                                &format!("0:a:{track_idx}"),
-                                "-vn",
-                                "-sn",
-                                "-f",
-                                "f32le",
-                                "-ac",
-                                &AUDIO_CHANNELS.to_string(),
-                                "-ar",
-                                &AUDIO_SAMPLE_RATE.to_string(),
-                                "pipe:1",
-                            ])
-                            .stdout(Stdio::piped())
-                            .stderr(Stdio::null());
+        let valid_video_audio = audio_track.filter(|&i| i < info.audio_tracks.len());
+        let wants_audio = !video_only && (valid_video_audio.is_some() || external_audio.is_some());
 
-                        if let Ok(mut a_child) = a_cmd.spawn() {
+        if wants_audio {
+            if let Some(handle) = stream_handle {
+                if let Ok(sink) = Sink::try_new(handle) {
+                    sink.set_volume(effective_volume);
+                    let mut a_cmd = Command::new("ffmpeg");
+                    a_cmd.args(["-v", "error", "-nostdin"]);
+
+                    match (external_audio, valid_video_audio) {
+                        (Some(ext), Some(track_idx)) if ext.mode == ExternalAudioMode::Mix => {
+                            let ext_ts = (start_secs + ext.offset_secs).max(0.0);
+                            let vol = ext.volume.clamp(0.0, 3.0);
+                            a_cmd
+                                .args(["-ss", &format!("{start_secs:.6}")])
+                                .arg("-i")
+                                .arg(&info.path)
+                                .args(["-ss", &format!("{ext_ts:.6}")])
+                                .arg("-i")
+                                .arg(&ext.path)
+                                .args([
+                                    "-filter_complex",
+                                    &format!(
+                                        "[0:a:{track_idx}]aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=stereo[a0];\
+                                         [1:a:0]aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=stereo,volume={vol:.3}[a1];\
+                                         [a0][a1]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
+                                    ),
+                                    "-map",
+                                    "[aout]",
+                                ]);
+                        }
+                        (Some(ext), _) => {
+                            let ext_ts = (start_secs + ext.offset_secs).max(0.0);
+                            let vol = ext.volume.clamp(0.0, 3.0);
+                            a_cmd
+                                .args(["-ss", &format!("{ext_ts:.6}")])
+                                .arg("-i")
+                                .arg(&ext.path)
+                                .args(["-vn", "-sn", "-af", &format!("volume={vol:.3}")]);
+                        }
+                        (None, Some(track_idx)) => {
+                            a_cmd
+                                .args(["-ss", &format!("{start_secs:.6}")])
+                                .arg("-i")
+                                .arg(&info.path)
+                                .args(["-map", &format!("0:a:{track_idx}"), "-vn", "-sn"]);
+                        }
+                        (None, None) => {}
+                    }
+
+                    a_cmd
+                        .args([
+                            "-f",
+                            "f32le",
+                            "-ac",
+                            &AUDIO_CHANNELS.to_string(),
+                            "-ar",
+                            &AUDIO_SAMPLE_RATE.to_string(),
+                            "pipe:1",
+                        ])
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null());
+
+                    if let Ok(mut a_child) = a_cmd.spawn() {
                             if let Some(mut a_stdout) = a_child.stdout.take() {
                                 if let Ok(mut guard) = audio_child.lock() {
                                     *guard = Some(a_child);
@@ -248,14 +287,13 @@ impl PlaybackSession {
                                             }
                                         }
                                     }
-                                    if let Ok(mut guard) = a_child_ref.lock() {
-                                        if let Some(mut c) = guard.take() {
-                                            let _ = c.kill();
-                                            let _ = c.wait();
-                                        }
+                                if let Ok(mut guard) = a_child_ref.lock() {
+                                    if let Some(mut c) = guard.take() {
+                                        let _ = c.kill();
+                                        let _ = c.wait();
                                     }
-                                }));
-                            }
+                                }
+                            }));
                         }
                     }
                 }
@@ -577,6 +615,7 @@ pub struct VideoPlayer {
     thumb_h: u32,
 
     selected_audio_track: Option<usize>,
+    external_audio: Option<ExternalAudioConfig>,
     selected_subtitle_track: Option<usize>,
 
     texture: Option<TextureHandle>,
@@ -631,6 +670,7 @@ impl VideoPlayer {
             thumb_w: 240,
             thumb_h: 136,
             selected_audio_track: None,
+            external_audio: None,
             selected_subtitle_track: None,
             texture: None,
             session: None,
@@ -840,6 +880,26 @@ impl VideoPlayer {
         }
     }
 
+    pub fn set_external_audio(
+        &mut self,
+        ext: Option<ExternalAudioConfig>,
+        ctx: &egui::Context,
+    ) {
+        if self.external_audio == ext {
+            return;
+        }
+        self.external_audio = ext;
+        if !self.has_media() {
+            return;
+        }
+        if self.playing {
+            let pos = self.current_pos_secs;
+            self.start_playback_at(pos, ctx);
+        } else {
+            self.session_desynced_by_step = true;
+        }
+    }
+
     pub fn set_subtitle_track(&mut self, track: Option<usize>, ctx: &egui::Context) {
         if self.selected_subtitle_track == track {
             return;
@@ -960,6 +1020,7 @@ impl VideoPlayer {
                         self.preview_w,
                         self.preview_h,
                         start_ts,
+                        None,
                         None,
                         self.selected_subtitle_track,
                         None,
@@ -1124,6 +1185,7 @@ impl VideoPlayer {
             self.preview_h,
             start_secs,
             self.selected_audio_track,
+            self.external_audio.as_ref(),
             self.selected_subtitle_track,
             self.audio_handle.as_ref(),
             self.effective_volume(),
@@ -1642,7 +1704,7 @@ mod tests {
 
         // Live streaming session forward step check (verifies pull_next_frame advances frame-by-frame)
         let mut session =
-            PlaybackSession::start(&info, pw, ph, 0.5, None, Some(0), None, 0.0, true)
+            PlaybackSession::start(&info, pw, ph, 0.5, None, None, Some(0), None, 0.0, true)
                 .expect("start stepper session");
         let f1 = session
             .pull_next_frame(Duration::from_secs(2))

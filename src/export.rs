@@ -14,6 +14,7 @@ use crate::caption::{
     load_font_choice, render_caption_image, BuiltinFont, CaptionConfig, CaptionMode, FontChoice,
 };
 use crate::media::MediaInfo;
+use crate::overlay::{render_combined_overlay_frame, save_overlay_png, ImageOverlay};
 use crate::player::escape_ffmpeg_filter_path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,18 +182,20 @@ impl ResolutionPreset {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AspectRatioMode {
     Original,
     Ratio16x9,
     Ratio4x3,
+    Custom,
 }
 
 impl AspectRatioMode {
-    pub const ALL: [AspectRatioMode; 3] = [
+    pub const ALL: [AspectRatioMode; 4] = [
         AspectRatioMode::Original,
         AspectRatioMode::Ratio16x9,
         AspectRatioMode::Ratio4x3,
+        AspectRatioMode::Custom,
     ];
 
     pub fn label(self) -> &'static str {
@@ -200,16 +203,73 @@ impl AspectRatioMode {
             AspectRatioMode::Original => "Original",
             AspectRatioMode::Ratio16x9 => "16:9",
             AspectRatioMode::Ratio4x3 => "4:3",
+            AspectRatioMode::Custom => "Custom",
         }
     }
 
-    pub fn ratio(self) -> Option<f64> {
+    pub fn resolve_ratio(self, custom_aspect: Option<f64>) -> Option<f64> {
         match self {
             AspectRatioMode::Original => None,
             AspectRatioMode::Ratio16x9 => Some(16.0 / 9.0),
             AspectRatioMode::Ratio4x3 => Some(4.0 / 3.0),
+            AspectRatioMode::Custom => custom_aspect.filter(|r| r.is_finite() && *r > 0.1 && *r < 10.0),
         }
     }
+}
+
+/// Parse a user-typed aspect ratio like `"16:9"`, `"9:16"`, `"21:9"`, `"4/3"`, or `"2.35"`.
+pub fn parse_aspect_ratio(raw: &str) -> Result<f64, String> {
+    let cleaned = raw.trim();
+    if cleaned.is_empty() {
+        return Err("Enter an aspect ratio like 16:9, 9:16, or 1:1.".to_string());
+    }
+    let ratio = if let Some((a, b)) = cleaned.split_once(':').or_else(|| cleaned.split_once('/')) {
+        let w = a
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| format!("Invalid width in aspect ratio '{raw}'"))?;
+        let h = b
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| format!("Invalid height in aspect ratio '{raw}'"))?;
+        if w <= 0.0 || h <= 0.0 {
+            return Err("Aspect ratio values must be positive.".to_string());
+        }
+        w / h
+    } else {
+        cleaned
+            .parse::<f64>()
+            .map_err(|_| format!("Invalid aspect ratio '{raw}' (try e.g. 9:16 or 1.85)"))?
+    };
+
+    if !ratio.is_finite() || ratio < 0.1 || ratio > 10.0 {
+        return Err("Aspect ratio must be between 1:10 and 10:1.".to_string());
+    }
+    Ok(ratio)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalAudioMode {
+    Replace,
+    Mix,
+}
+
+impl ExternalAudioMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ExternalAudioMode::Replace => "Replace audio",
+            ExternalAudioMode::Mix => "Mix with video",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternalAudioConfig {
+    pub path: PathBuf,
+    pub name: String,
+    pub mode: ExternalAudioMode,
+    pub volume: f32,
+    pub offset_secs: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -633,14 +693,78 @@ pub struct ExportRequest {
     pub advanced: AdvancedExportSettings,
     pub resolution: ResolutionPreset,
     pub aspect_ratio: AspectRatioMode,
+    pub custom_aspect: Option<f64>,
     pub aspect_fit: AspectFitMode,
     pub custom_width: Option<u32>,
     pub custom_height: Option<u32>,
     pub audio_track: Option<usize>,
+    pub external_audio: Option<ExternalAudioConfig>,
     pub subtitle_track: Option<usize>,
     pub caption: CaptionConfig,
+    pub overlays: Vec<ImageOverlay>,
     pub web_optimize: bool,
     pub target_size_mb: Option<f64>,
+}
+
+/// Pre-rendered PNG assets (optional top banner + optional combined image/on-video-text overlay).
+pub(crate) struct PreparedVisualLayers {
+    pub out_w: u32,
+    pub out_h: u32,
+    pub final_h: u32,
+    pub banner_png: Option<PathBuf>,
+    pub overlay_png: Option<PathBuf>,
+}
+
+pub(crate) fn prepare_visual_layers(
+    caption: &CaptionConfig,
+    overlays: &[ImageOverlay],
+    out_w: u32,
+    out_h: u32,
+    work_dir: &Path,
+) -> Result<PreparedVisualLayers, ExportError> {
+    let mut final_h = out_h;
+    let mut banner_png = None;
+    let mut on_video_text_img = None;
+
+    if caption.is_active() {
+        let font = load_font_choice(&caption.font)
+            .or_else(|| load_font_choice(&FontChoice::Builtin(BuiltinFont::CondensedBold)))
+            .ok_or_else(|| ExportError::Message("Failed to load caption font.".to_string()))?;
+        if let Some(rendered) = render_caption_image(caption, &font, out_w, out_h) {
+            match rendered.mode {
+                CaptionMode::AboveContent => {
+                    let _ = fs::create_dir_all(work_dir);
+                    final_h = out_h + rendered.image.height();
+                    let path = work_dir.join("caption_banner.png");
+                    save_overlay_png(&rendered.image, &path).map_err(ExportError::Message)?;
+                    banner_png = Some(path);
+                }
+                CaptionMode::OnContent => {
+                    on_video_text_img = Some(rendered.image);
+                }
+                CaptionMode::Off => {}
+            }
+        }
+    }
+
+    let overlay_png = if let Some(combined) =
+        render_combined_overlay_frame(overlays, on_video_text_img.as_ref(), out_w, out_h)
+    {
+        let _ = fs::create_dir_all(work_dir);
+        let path = work_dir.join("overlay_layer.png");
+        save_overlay_png(&combined, &path).map_err(ExportError::Message)?;
+        Some(path)
+    } else {
+        None
+    };
+
+    Ok(PreparedVisualLayers {
+        out_w,
+        out_h,
+        final_h,
+        banner_png,
+        overlay_png,
+    })
 }
 
 /// Compute the exact even output dimensions of the video frame (before any AboveContent banner).
@@ -649,13 +773,15 @@ pub fn compute_target_video_size(
     src_h: u32,
     preset: ResolutionPreset,
     aspect_ratio: AspectRatioMode,
+    custom_aspect: Option<f64>,
     custom_w: Option<u32>,
     custom_h: Option<u32>,
 ) -> (u32, u32) {
     let sw = src_w.max(2) as f64;
     let sh = src_h.max(2) as f64;
     let even = |v: f64| -> u32 { ((v.round() as u32).max(2)) & !1 };
-    let target_ar = aspect_ratio.ratio().unwrap_or(sw / sh);
+    let resolved_ar = aspect_ratio.resolve_ratio(custom_aspect);
+    let target_ar = resolved_ar.unwrap_or(sw / sh);
 
     if let Some(h) = preset.preset_height() {
         return (even(h as f64 * target_ar), h);
@@ -663,7 +789,7 @@ pub fn compute_target_video_size(
 
     match preset {
         ResolutionPreset::Original => {
-            if let Some(ar) = aspect_ratio.ratio() {
+            if let Some(ar) = resolved_ar {
                 (even(sh * ar), even(sh))
             } else {
                 (even(sw), even(sh))
@@ -683,7 +809,7 @@ pub fn compute_target_video_size(
                 (even(eh as f64 * target_ar), eh)
             }
             (None, None) => {
-                if let Some(ar) = aspect_ratio.ratio() {
+                if let Some(ar) = resolved_ar {
                     (even(sh * ar), even(sh))
                 } else {
                     (even(sw), even(sh))
@@ -877,7 +1003,8 @@ fn run_export_sync(
     let has_audio = req
         .audio_track
         .filter(|&i| i < req.media.audio_tracks.len())
-        .is_some();
+        .is_some()
+        || req.external_audio.is_some();
 
     let use_target_size = req.web_optimize
         && req.target_size_mb.is_some_and(|mb| mb > 0.0)
@@ -900,32 +1027,12 @@ fn run_export_sync(
         req.media.height,
         req.resolution,
         req.aspect_ratio,
+        req.custom_aspect,
         req.custom_width,
         req.custom_height,
     );
 
-    // Pre-render pure-Rust caption banner or transparent meme overlay PNG once if active
-    let caption_asset: Option<(PathBuf, CaptionMode, u32, u32)> = if req.caption.is_active() {
-        let _ = fs::create_dir_all(pass_log_dir);
-        let font = load_font_choice(&req.caption.font)
-            .or_else(|| load_font_choice(&FontChoice::Builtin(BuiltinFont::CondensedBold)))
-            .ok_or_else(|| ExportError::Message("Failed to load caption font.".to_string()))?;
-        if let Some(rendered) = render_caption_image(&req.caption, &font, out_w, out_h) {
-            let png_path = pass_log_dir.join("caption.png");
-            rendered
-                .image
-                .save(&png_path)
-                .map_err(|err| ExportError::Message(format!("Failed saving caption PNG: {err}")))?;
-            Some((png_path, rendered.mode, out_w, out_h))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let caption_ref = caption_asset
-        .as_ref()
-        .map(|(p, m, w, h)| (p.as_path(), *m, *w, *h));
+    let layers = prepare_visual_layers(&req.caption, &req.overlays, out_w, out_h, pass_log_dir)?;
 
     if let (Some(budget), true) = (budget, supports_two_pass) {
         let _ = fs::create_dir_all(pass_log_dir);
@@ -940,7 +1047,7 @@ fn run_export_sync(
             speed,
             Some(budget),
             Some((1, &pass_prefix)),
-            caption_ref,
+            &layers,
         );
         run_ffmpeg_with_progress(
             &mut pass1,
@@ -961,7 +1068,7 @@ fn run_export_sync(
             speed,
             Some(budget),
             Some((2, &pass_prefix)),
-            caption_ref,
+            &layers,
         );
         run_ffmpeg_with_progress(
             &mut pass2,
@@ -982,7 +1089,7 @@ fn run_export_sync(
             speed,
             budget,
             None,
-            caption_ref,
+            &layers,
         );
         run_ffmpeg_with_progress(
             &mut cmd,
@@ -1012,43 +1119,70 @@ fn build_ffmpeg_command(
     speed: f64,
     target_budget: Option<BitrateBudget>,
     two_pass: Option<(u8, &Path)>,
-    caption: Option<(&Path, CaptionMode, u32, u32)>,
+    layers: &PreparedVisualLayers,
 ) -> Command {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-y", "-v", "error", "-nostdin", "-nostats", "-progress", "pipe:1"]);
 
+    // Input 0: source video trimmed to [start, start + clip_duration]
     cmd.args(["-ss", &format!("{:.6}", req.start_secs)]);
     cmd.args(["-t", &format!("{clip_duration:.6}")]);
     cmd.arg("-i").arg(&req.media.path);
 
-    if let Some((png_path, mode, _, _)) = caption {
-        if mode == CaptionMode::AboveContent {
-            cmd.args(["-loop", "1"]);
+    let mut next_input: usize = 1;
+    let banner_idx = if let Some(banner_path) = &layers.banner_png {
+        cmd.args(["-loop", "1"]).arg("-i").arg(banner_path);
+        let idx = next_input;
+        next_input += 1;
+        Some(idx)
+    } else {
+        None
+    };
+
+    let overlay_idx = if let Some(overlay_path) = &layers.overlay_png {
+        cmd.arg("-i").arg(overlay_path);
+        let idx = next_input;
+        next_input += 1;
+        Some(idx)
+    } else {
+        None
+    };
+
+    let is_pass1 = matches!(two_pass, Some((1, _)));
+    let ext_audio_idx = if !is_pass1 {
+        if let Some(ext) = &req.external_audio {
+            cmd.args(["-ss", &format!("{:.6}", ext.offset_secs.max(0.0))])
+                .args(["-t", &format!("{clip_duration:.6}")])
+                .arg("-i")
+                .arg(&ext.path);
+            let idx = next_input;
+            next_input += 1;
+            Some(idx)
+        } else {
+            None
         }
-        cmd.arg("-i").arg(png_path);
-    }
+    } else {
+        None
+    };
+    let _ = next_input;
 
     let speed_changed = (speed - 1.0).abs() > 0.001;
-    let scale_opt = if let Some((_, _, ow, oh)) = caption {
+    let selected_sub = req
+        .subtitle_track
+        .and_then(|idx| req.media.subtitle_tracks.get(idx));
+    let has_bitmap_sub = selected_sub.is_some_and(|t| t.is_bitmap_subtitle());
+    let has_visual_layers = banner_idx.is_some() || overlay_idx.is_some();
+    let valid_video_audio = req
+        .audio_track
+        .filter(|&i| i < req.media.audio_tracks.len());
+    let needs_complex_audio = ext_audio_idx.is_some();
+
+    let use_filter_complex = has_visual_layers || has_bitmap_sub || needs_complex_audio;
+
+    let scale_opt = if has_visual_layers || req.aspect_ratio != AspectRatioMode::Original {
         Some(build_resize_filter(
-            ow,
-            oh,
-            req.aspect_ratio,
-            req.aspect_fit,
-            false,
-        ))
-    } else if req.aspect_ratio != AspectRatioMode::Original {
-        let (ow, oh) = compute_target_video_size(
-            req.media.width,
-            req.media.height,
-            req.resolution,
-            req.aspect_ratio,
-            req.custom_width,
-            req.custom_height,
-        );
-        Some(build_resize_filter(
-            ow,
-            oh,
+            layers.out_w,
+            layers.out_h,
             req.aspect_ratio,
             req.aspect_fit,
             false,
@@ -1056,15 +1190,11 @@ fn build_ffmpeg_command(
     } else {
         build_scale_filter(req.resolution, req.custom_width, req.custom_height)
     };
-    let selected_sub = req
-        .subtitle_track
-        .and_then(|idx| req.media.subtitle_tracks.get(idx));
 
-    let mut uses_filter_complex = false;
+    if use_filter_complex {
+        let mut fc_parts: Vec<String> = Vec::new();
 
-    if let Some((_, cap_mode, _, _)) = caption {
-        uses_filter_complex = true;
-        // Build [vbase] with optional subtitles + speed + exact scale
+        // 1) Video base chain -> [vbase]
         let base_chain = match selected_sub {
             Some(track) if track.is_bitmap_subtitle() => {
                 let mut c = format!("[0:v:0][0:s:{}]overlay=eof_action=pass", track.track_index);
@@ -1073,6 +1203,8 @@ fn build_ffmpeg_command(
                 }
                 if let Some(scale) = &scale_opt {
                     c.push_str(&format!(",{scale}"));
+                } else {
+                    c.push_str(",scale=trunc(iw/2)*2:trunc(ih/2)*2");
                 }
                 c.push_str("[vbase]");
                 c
@@ -1092,6 +1224,8 @@ fn build_ffmpeg_command(
                 }
                 if let Some(scale) = &scale_opt {
                     f.push(scale.clone());
+                } else {
+                    f.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string());
                 }
                 format!("[0:v:0]{}[vbase]", f.join(","))
             }
@@ -1102,43 +1236,87 @@ fn build_ffmpeg_command(
                 }
                 if let Some(scale) = &scale_opt {
                     f.push(scale.clone());
-                }
-                if f.is_empty() {
-                    "[0:v:0]null[vbase]".to_string()
                 } else {
-                    format!("[0:v:0]{}[vbase]", f.join(","))
+                    f.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string());
                 }
+                format!("[0:v:0]{}[vbase]", f.join(","))
             }
         };
+        fc_parts.push(base_chain);
 
-        let compose = match cap_mode {
-            CaptionMode::AboveContent => {
-                format!("{base_chain};[1:v]format=yuv420p[cap];[vbase]format=yuv420p[vb];[cap][vb]vstack=inputs=2:shortest=1[vout]")
-            }
-            CaptionMode::OnContent => {
-                format!("{base_chain};[vbase][1:v]overlay=0:0:format=auto[vout]")
-            }
-            CaptionMode::Off => format!("{base_chain};[vbase]null[vout]"),
-        };
+        // 2) Optional image + on-video text overlay
+        let mut current_v = "[vbase]".to_string();
+        if let Some(ov_idx) = overlay_idx {
+            fc_parts.push(format!(
+                "{current_v}[{ov_idx}:v]overlay=0:0:format=auto[vov]"
+            ));
+            current_v = "[vov]".to_string();
+        }
 
-        cmd.args(["-filter_complex", &compose, "-map", "[vout]"]);
+        // 3) Optional above-video caption banner
+        if let Some(ban_idx) = banner_idx {
+            fc_parts.push(format!(
+                "[{ban_idx}:v]format=yuv420p[cap];{current_v}format=yuv420p[vb];[cap][vb]vstack=inputs=2:shortest=1[vout]"
+            ));
+            current_v = "[vout]".to_string();
+        }
+
+        // 4) Audio chain inside filter_complex
+        let mut mapped_audio_label: Option<String> = None;
+        if !is_pass1 {
+            match (ext_audio_idx, &req.external_audio, valid_video_audio) {
+                (Some(e_idx), Some(ext), Some(v_track)) if ext.mode == ExternalAudioMode::Mix => {
+                    let vol = ext.volume.clamp(0.0, 3.0);
+                    let mut mix_chain = format!(
+                        "[0:a:{v_track}]aformat=sample_rates=48000:channel_layouts=stereo[a0];\
+                         [{e_idx}:a:0]aformat=sample_rates=48000:channel_layouts=stereo,volume={vol:.3}[a1];\
+                         [a0][a1]amix=inputs=2:duration=first:dropout_transition=0:normalize=0"
+                    );
+                    if speed_changed {
+                        mix_chain.push(',');
+                        mix_chain.push_str(&build_atempo_chain(speed));
+                    }
+                    mix_chain.push_str("[aout]");
+                    fc_parts.push(mix_chain);
+                    mapped_audio_label = Some("[aout]".to_string());
+                }
+                (Some(e_idx), Some(ext), _) => {
+                    let vol = ext.volume.clamp(0.0, 3.0);
+                    let mut chain = format!("[{e_idx}:a:0]volume={vol:.3}");
+                    if speed_changed {
+                        chain.push(',');
+                        chain.push_str(&build_atempo_chain(speed));
+                    }
+                    chain.push_str("[aout]");
+                    fc_parts.push(chain);
+                    mapped_audio_label = Some("[aout]".to_string());
+                }
+                (None, _, Some(v_track)) => {
+                    if speed_changed {
+                        fc_parts.push(format!(
+                            "[0:a:{v_track}]{}[aout]",
+                            build_atempo_chain(speed)
+                        ));
+                        mapped_audio_label = Some("[aout]".to_string());
+                    } else {
+                        mapped_audio_label = Some(format!("0:a:{v_track}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        cmd.args(["-filter_complex", &fc_parts.join(";")]);
+        cmd.args(["-map", &current_v]);
+        if let Some(a_map) = mapped_audio_label {
+            cmd.args(["-map", &a_map]);
+            append_audio_encoder_args(&mut cmd, req, avail, target_budget);
+        } else {
+            cmd.arg("-an");
+        }
     } else {
+        // Simple filter path (no overlay/banner/bitmap-sub/external-audio)
         match selected_sub {
-            Some(track) if track.is_bitmap_subtitle() => {
-                uses_filter_complex = true;
-                let mut chain =
-                    format!("[0:v:0][0:s:{}]overlay=eof_action=pass", track.track_index);
-                if speed_changed {
-                    chain.push_str(&format!(",setpts=(PTS-STARTPTS)/{speed:.6}"));
-                }
-                if let Some(scale) = &scale_opt {
-                    chain.push_str(&format!(",{scale}"));
-                } else {
-                    chain.push_str(",scale=trunc(iw/2)*2:trunc(ih/2)*2");
-                }
-                chain.push_str("[vout]");
-                cmd.args(["-filter_complex", &chain, "-map", "[vout]"]);
-            }
             Some(track) => {
                 let escaped = escape_ffmpeg_filter_path(&req.media.path);
                 let sub_filter = format!("subtitles=filename={escaped}:si={}", track.track_index);
@@ -1175,24 +1353,16 @@ fn build_ffmpeg_command(
                 }
             }
         }
-    }
 
-    let is_pass1 = matches!(two_pass, Some((1, _)));
-
-    let valid_audio = req
-        .audio_track
-        .filter(|&i| i < req.media.audio_tracks.len());
-    if is_pass1 || valid_audio.is_none() {
-        cmd.arg("-an");
-    } else if let Some(track_idx) = valid_audio {
-        cmd.args(["-map", &format!("0:a:{track_idx}")]);
-        if speed_changed {
-            cmd.args(["-af", &build_atempo_chain(speed)]);
+        if is_pass1 || valid_video_audio.is_none() {
+            cmd.arg("-an");
+        } else if let Some(track_idx) = valid_video_audio {
+            cmd.args(["-map", &format!("0:a:{track_idx}")]);
+            if speed_changed {
+                cmd.args(["-af", &build_atempo_chain(speed)]);
+            }
+            append_audio_encoder_args(&mut cmd, req, avail, target_budget);
         }
-        append_audio_encoder_args(&mut cmd, req, avail, target_budget);
-    }
-
-    if !uses_filter_complex {
         cmd.arg("-sn");
     }
 
@@ -1644,23 +1814,30 @@ mod tests {
             Some("scale=640:-2".to_string())
         );
 
-        // 4K & 1080p aspect ratio math
+        // 4K, 1080p, and custom aspect ratio math
         assert_eq!(
-            compute_target_video_size(1920, 1080, ResolutionPreset::P2160, AspectRatioMode::Ratio16x9, None, None),
+            compute_target_video_size(1920, 1080, ResolutionPreset::P2160, AspectRatioMode::Ratio16x9, None, None, None),
             (3840, 2160)
         );
         assert_eq!(
-            compute_target_video_size(1920, 1080, ResolutionPreset::P2160, AspectRatioMode::Ratio4x3, None, None),
+            compute_target_video_size(1920, 1080, ResolutionPreset::P2160, AspectRatioMode::Ratio4x3, None, None, None),
             (2880, 2160)
         );
         assert_eq!(
-            compute_target_video_size(1920, 1080, ResolutionPreset::P1080, AspectRatioMode::Ratio4x3, None, None),
+            compute_target_video_size(1920, 1080, ResolutionPreset::P1080, AspectRatioMode::Ratio4x3, None, None, None),
             (1440, 1080)
         );
         assert_eq!(
-            compute_target_video_size(1080, 1920, ResolutionPreset::P720, AspectRatioMode::Ratio16x9, None, None),
+            compute_target_video_size(1080, 1920, ResolutionPreset::P720, AspectRatioMode::Ratio16x9, None, None, None),
             (1280, 720)
         );
+        let ar_9_16 = parse_aspect_ratio("9:16").expect("9:16");
+        assert_eq!(
+            compute_target_video_size(1920, 1080, ResolutionPreset::P1080, AspectRatioMode::Custom, Some(ar_9_16), None, None),
+            (608, 1080)
+        );
+        assert!((parse_aspect_ratio("2.35").unwrap() - 2.35).abs() < 1e-6);
+        assert!(parse_aspect_ratio("0:9").is_err());
     }
 
     #[test]
@@ -1701,8 +1878,32 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let noop = |_ev: ExportEvent| {};
 
-        // 1) H.264 trimmed [1.0s .. 3.0s] @ 2.0x speed, 480p, audio #1, subtitle #0
+        // Generate an external WAV audio clip for testing Mix / Replace
+        let ext_wav = dir.path().join("ext_tone.wav");
+        let ext_st = Command::new("ffmpeg")
+            .args(["-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=660:duration=4"])
+            .arg(&ext_wav)
+            .status()
+            .expect("ffmpeg ext wav");
+        assert!(ext_st.success());
+
+        // 1) H.264 trimmed [1.0s .. 3.0s] @ 2.0x speed, 480p @ 4:3, mixed external audio, subtitle #0, AboveContent banner + image overlay
         let out_h264 = dir.path().join("out_h264.mp4");
+        let sample_ov = ImageOverlay {
+            id: 1,
+            name: "badge.png".to_string(),
+            path: PathBuf::from("badge.png"),
+            enabled: true,
+            pos_x: 0.8,
+            pos_y: 0.2,
+            scale: 0.2,
+            opacity: 0.9,
+            image: Arc::new(image::RgbaImage::from_pixel(
+                32,
+                32,
+                image::Rgba([255, 180, 0, 255]),
+            )),
+        };
         let req1 = ExportRequest {
             media: info.clone(),
             output_path: out_h264,
@@ -1717,10 +1918,18 @@ mod tests {
             ),
             resolution: ResolutionPreset::P480,
             aspect_ratio: AspectRatioMode::Ratio4x3,
+            custom_aspect: None,
             aspect_fit: AspectFitMode::Crop,
             custom_width: None,
             custom_height: None,
             audio_track: Some(1),
+            external_audio: Some(ExternalAudioConfig {
+                path: ext_wav,
+                name: "ext_tone.wav".to_string(),
+                mode: ExternalAudioMode::Mix,
+                volume: 0.8,
+                offset_secs: 0.0,
+            }),
             subtitle_track: Some(0),
             caption: {
                 let mut c = CaptionConfig::default();
@@ -1728,6 +1937,7 @@ mod tests {
                 c.caption_text = "WHEN THE BANNER EXPORT WORKS".to_string();
                 c
             },
+            overlays: vec![sample_ov],
             web_optimize: false,
             target_size_mb: None,
         };
@@ -1760,10 +1970,12 @@ mod tests {
             ),
             resolution: ResolutionPreset::P360,
             aspect_ratio: AspectRatioMode::Original,
+            custom_aspect: None,
             aspect_fit: AspectFitMode::Crop,
             custom_width: None,
             custom_height: None,
             audio_track: Some(0),
+            external_audio: None,
             subtitle_track: None,
             caption: {
                 let mut c = CaptionConfig::default();
@@ -1772,6 +1984,7 @@ mod tests {
                 c.bottom_text = "BOTTOM MEME".to_string();
                 c
             },
+            overlays: Vec::new(),
             web_optimize: true,
             target_size_mb: Some(0.5),
         };
@@ -1799,12 +2012,15 @@ mod tests {
                 advanced: custom_av1,
                 resolution: ResolutionPreset::P360,
                 aspect_ratio: AspectRatioMode::Original,
+                custom_aspect: None,
                 aspect_fit: AspectFitMode::Crop,
                 custom_width: None,
                 custom_height: None,
                 audio_track: Some(0),
+                external_audio: None,
                 subtitle_track: Some(0),
                 caption: CaptionConfig::default(),
+                overlays: Vec::new(),
                 web_optimize: true,
                 target_size_mb: Some(0.5),
             };
@@ -1829,12 +2045,15 @@ mod tests {
                 ),
                 resolution: ResolutionPreset::P360,
                 aspect_ratio: AspectRatioMode::Original,
+                custom_aspect: None,
                 aspect_fit: AspectFitMode::Crop,
                 custom_width: None,
                 custom_height: None,
                 audio_track: None,
+                external_audio: None,
                 subtitle_track: None,
                 caption: CaptionConfig::default(),
+                overlays: Vec::new(),
                 web_optimize: false,
                 target_size_mb: None,
             };

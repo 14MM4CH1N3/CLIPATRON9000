@@ -11,15 +11,15 @@ use gifski::progress::ProgressReporter;
 use imgref::ImgVec;
 use rgb::RGBA8;
 
-use crate::caption::{
-    load_font_choice, render_caption_image, BuiltinFont, CaptionConfig, CaptionMode, FontChoice,
-};
+use crate::caption::CaptionConfig;
 use crate::export::{
     build_resize_filter, compute_target_video_size, extract_meaningful_ffmpeg_error,
-    format_file_size, run_ffmpeg_with_progress, split_extra_args, AspectFitMode, AspectRatioMode,
-    AvailableEncoders, ExportError, ExportEvent, ExportHandle, QualityPreset, ResolutionPreset,
+    format_file_size, prepare_visual_layers, run_ffmpeg_with_progress, split_extra_args,
+    AspectFitMode, AspectRatioMode, AvailableEncoders, ExportError, ExportEvent, ExportHandle,
+    PreparedVisualLayers, QualityPreset, ResolutionPreset,
 };
 use crate::media::MediaInfo;
+use crate::overlay::ImageOverlay;
 use crate::player::escape_ffmpeg_filter_path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,11 +259,13 @@ pub struct AnimExportRequest {
     pub advanced: AnimAdvancedSettings,
     pub resolution: ResolutionPreset,
     pub aspect_ratio: AspectRatioMode,
+    pub custom_aspect: Option<f64>,
     pub aspect_fit: AspectFitMode,
     pub custom_width: Option<u32>,
     pub custom_height: Option<u32>,
     pub subtitle_track: Option<usize>,
     pub caption: CaptionConfig,
+    pub overlays: Vec<ImageOverlay>,
 }
 
 pub fn start_anim_export(
@@ -336,33 +338,12 @@ fn run_anim_export_sync(
         req.media.height,
         req.resolution,
         req.aspect_ratio,
+        req.custom_aspect,
         req.custom_width,
         req.custom_height,
     );
 
-    // Pre-render pure-Rust text banner / overlay once if active
-    let mut final_h = out_h;
-    let caption_asset: Option<(PathBuf, CaptionMode)> = if req.caption.is_active() {
-        let _ = fs::create_dir_all(work_dir);
-        let font = load_font_choice(&req.caption.font)
-            .or_else(|| load_font_choice(&FontChoice::Builtin(BuiltinFont::CondensedBold)))
-            .ok_or_else(|| ExportError::Message("Failed to load caption font.".to_string()))?;
-        if let Some(rendered) = render_caption_image(&req.caption, &font, out_w, out_h) {
-            if rendered.mode == CaptionMode::AboveContent {
-                final_h = out_h + rendered.image.height();
-            }
-            let png_path = work_dir.join("caption.png");
-            rendered
-                .image
-                .save(&png_path)
-                .map_err(|err| ExportError::Message(format!("Failed saving caption PNG: {err}")))?;
-            Some((png_path, rendered.mode))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let layers = prepare_visual_layers(&req.caption, &req.overlays, out_w, out_h, work_dir)?;
 
     match req.format {
         AnimFormat::Gif => run_gifski_export(
@@ -371,10 +352,7 @@ fn run_anim_export_sync(
             speed,
             fps,
             total_out_duration,
-            out_w,
-            out_h,
-            final_h,
-            caption_asset.as_ref().map(|(p, m)| (p.as_path(), *m)),
+            &layers,
             cancel_flag,
             send,
         )?,
@@ -385,9 +363,7 @@ fn run_anim_export_sync(
                 clip_duration,
                 speed,
                 fps,
-                out_w,
-                out_h,
-                caption_asset.as_ref().map(|(p, m)| (p.as_path(), *m)),
+                &layers,
             )?;
             let label = format!("Encoding {}", req.format.short_name());
             send(ExportEvent::Status(format!("{label}...")));
@@ -410,19 +386,24 @@ fn run_anim_export_sync(
     Ok((req.output_path.clone(), size_bytes))
 }
 
-/// Build the shared video filter_complex that handles subtitles, speed, fps, exact scale,
-/// optional pure-Rust text banner/overlay, and optional ping-pong bounce, outputting `[vpre]`.
-#[allow(clippy::too_many_arguments)]
+/// Build the shared video filter_complex that handles subtitles, speed, fps, exact scale/aspect,
+/// optional image/text overlays, optional top banner, and optional ping-pong bounce -> `[vpre]`.
 fn build_anim_video_graph(
     req: &AnimExportRequest,
     speed: f64,
     fps: f64,
-    out_w: u32,
-    out_h: u32,
-    caption: Option<CaptionMode>,
+    layers: &PreparedVisualLayers,
+    banner_idx: Option<usize>,
+    overlay_idx: Option<usize>,
 ) -> String {
     let speed_changed = (speed - 1.0).abs() > 0.001;
-    let resize_filter = build_resize_filter(out_w, out_h, req.aspect_ratio, req.aspect_fit, true);
+    let resize_filter = build_resize_filter(
+        layers.out_w,
+        layers.out_h,
+        req.aspect_ratio,
+        req.aspect_fit,
+        true,
+    );
     let selected_sub = req
         .subtitle_track
         .and_then(|idx| req.media.subtitle_tracks.get(idx));
@@ -464,23 +445,52 @@ fn build_anim_video_graph(
         }
     };
 
-    let after_caption = match caption {
-        Some(CaptionMode::AboveContent) => {
-            format!("{base_chain};[1:v]format=rgba[cap];[vbase]format=rgba[vb];[cap][vb]vstack=inputs=2:shortest=1[vcap]")
-        }
-        Some(CaptionMode::OnContent) => {
-            format!("{base_chain};[vbase][1:v]overlay=0:0:format=auto[vcap]")
-        }
-        _ => format!("{base_chain};[vbase]null[vcap]"),
-    };
+    let mut parts = vec![base_chain];
+    let mut cur = "[vbase]".to_string();
+
+    if let Some(ov_idx) = overlay_idx {
+        parts.push(format!("{cur}[{ov_idx}:v]overlay=0:0:format=auto[vov]"));
+        cur = "[vov]".to_string();
+    }
+    if let Some(ban_idx) = banner_idx {
+        parts.push(format!(
+            "[{ban_idx}:v]format=rgba[cap];{cur}format=rgba[vb];[cap][vb]vstack=inputs=2:shortest=1[vcap]"
+        ));
+        cur = "[vcap]".to_string();
+    }
 
     if req.advanced.ping_pong {
-        format!(
-            "{after_caption};[vcap]split[vfwd][vrevsrc];[vrevsrc]reverse,trim=start_frame=1,setpts=PTS-STARTPTS[vrev];[vfwd][vrev]concat=n=2:v=1:a=0[vpre]"
-        )
+        parts.push(format!(
+            "{cur}split[vfwd][vrevsrc];[vrevsrc]reverse,trim=start_frame=1,setpts=PTS-STARTPTS[vrev];[vfwd][vrev]concat=n=2:v=1:a=0[vpre]"
+        ));
     } else {
-        format!("{after_caption};[vcap]null[vpre]")
+        parts.push(format!("{cur}null[vpre]"));
     }
+
+    parts.join(";")
+}
+
+fn attach_visual_layer_inputs(
+    cmd: &mut Command,
+    layers: &PreparedVisualLayers,
+) -> (Option<usize>, Option<usize>) {
+    let mut next_input: usize = 1;
+    let banner_idx = if let Some(banner_path) = &layers.banner_png {
+        cmd.args(["-loop", "1"]).arg("-i").arg(banner_path);
+        let idx = next_input;
+        next_input += 1;
+        Some(idx)
+    } else {
+        None
+    };
+    let overlay_idx = if let Some(overlay_path) = &layers.overlay_png {
+        cmd.arg("-i").arg(overlay_path);
+        let idx = next_input;
+        Some(idx)
+    } else {
+        None
+    };
+    (banner_idx, overlay_idx)
 }
 
 struct GifskiProgress<'a, F: Fn(ExportEvent) + Sync> {
@@ -527,10 +537,7 @@ fn run_gifski_export(
     speed: f64,
     fps: f64,
     total_out_duration: f64,
-    out_w: u32,
-    out_h: u32,
-    final_h: u32,
-    caption: Option<(&Path, CaptionMode)>,
+    layers: &PreparedVisualLayers,
     cancel_flag: &Arc<AtomicBool>,
     send: &(impl Fn(ExportEvent) + Sync),
 ) -> Result<(), ExportError> {
@@ -543,8 +550,8 @@ fn run_gifski_export(
     };
 
     let settings = gifski::Settings {
-        width: Some(out_w),
-        height: Some(final_h),
+        width: Some(layers.out_w),
+        height: Some(layers.final_h),
         quality: req.advanced.gif_quality.clamp(1, 100),
         fast: req.advanced.gif_fast,
         repeat,
@@ -567,21 +574,8 @@ fn run_gifski_export(
         .arg("-i")
         .arg(&req.media.path);
 
-    if let Some((png_path, mode)) = caption {
-        if mode == CaptionMode::AboveContent {
-            cmd.args(["-loop", "1"]);
-        }
-        cmd.arg("-i").arg(png_path);
-    }
-
-    let graph = build_anim_video_graph(
-        req,
-        speed,
-        fps,
-        out_w,
-        out_h,
-        caption.map(|(_, m)| m),
-    );
+    let (banner_idx, overlay_idx) = attach_visual_layer_inputs(&mut cmd, layers);
+    let graph = build_anim_video_graph(req, speed, fps, layers, banner_idx, overlay_idx);
     cmd.args([
         "-filter_complex",
         &graph,
@@ -624,8 +618,8 @@ fn run_gifski_export(
         .map_err(|err| ExportError::Message(format!("Could not create output GIF: {err}")))?;
     let buf_writer = BufWriter::new(out_file);
 
-    let frame_w = out_w as usize;
-    let frame_h = final_h as usize;
+    let frame_w = layers.out_w as usize;
+    let frame_h = layers.final_h as usize;
     let frame_bytes = frame_w * frame_h * 4;
     let est_frames = (total_out_duration * fps).round().max(1.0) as usize;
 
@@ -744,16 +738,13 @@ fn read_full_frame(reader: &mut impl Read, buf: &mut [u8]) -> bool {
     true
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_ffmpeg_anim_command(
     req: &AnimExportRequest,
     avail: &AvailableEncoders,
     clip_duration: f64,
     speed: f64,
     fps: f64,
-    out_w: u32,
-    out_h: u32,
-    caption: Option<(&Path, CaptionMode)>,
+    layers: &PreparedVisualLayers,
 ) -> Result<Command, ExportError> {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-y", "-v", "error", "-nostdin", "-nostats", "-progress", "pipe:1"])
@@ -762,21 +753,8 @@ fn build_ffmpeg_anim_command(
         .arg("-i")
         .arg(&req.media.path);
 
-    if let Some((png_path, mode)) = caption {
-        if mode == CaptionMode::AboveContent {
-            cmd.args(["-loop", "1"]);
-        }
-        cmd.arg("-i").arg(png_path);
-    }
-
-    let base_graph = build_anim_video_graph(
-        req,
-        speed,
-        fps,
-        out_w,
-        out_h,
-        caption.map(|(_, m)| m),
-    );
+    let (banner_idx, overlay_idx) = attach_visual_layer_inputs(&mut cmd, layers);
+    let base_graph = build_anim_video_graph(req, speed, fps, layers, banner_idx, overlay_idx);
     let adv = &req.advanced;
 
     match req.format {
@@ -899,6 +877,7 @@ fn build_ffmpeg_anim_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::caption::CaptionMode;
     use crate::media::probe_media;
 
     #[test]
@@ -937,11 +916,13 @@ mod tests {
             advanced: AnimAdvancedSettings::from_preset(AnimFormat::Gif, QualityPreset::High, 15.0),
             resolution: ResolutionPreset::Original,
             aspect_ratio: AspectRatioMode::Original,
+            custom_aspect: None,
             aspect_fit: AspectFitMode::Crop,
             custom_width: None,
             custom_height: None,
             subtitle_track: None,
             caption: cap_above,
+            overlays: Vec::new(),
         };
         let (p_gif, sz_gif) =
             run_anim_export_sync(&req_gif, &avail, &dir.path().join("gif"), &cancel, &noop)
@@ -969,11 +950,13 @@ mod tests {
                 advanced: adv,
                 resolution: ResolutionPreset::Original,
                 aspect_ratio: AspectRatioMode::Original,
+                custom_aspect: None,
                 aspect_fit: AspectFitMode::Crop,
                 custom_width: None,
                 custom_height: None,
                 subtitle_track: None,
                 caption: cap_on,
+                overlays: Vec::new(),
             };
             let (p_webp, sz_webp) =
                 run_anim_export_sync(&req_webp, &avail, &dir.path().join("webp"), &cancel, &noop)
@@ -1000,11 +983,13 @@ mod tests {
                 ),
                 resolution: ResolutionPreset::Original,
                 aspect_ratio: AspectRatioMode::Original,
+                custom_aspect: None,
                 aspect_fit: AspectFitMode::Crop,
                 custom_width: None,
                 custom_height: None,
                 subtitle_track: None,
                 caption: CaptionConfig::default(),
+                overlays: Vec::new(),
             };
             let (p_avif, sz_avif) =
                 run_anim_export_sync(&req_avif, &avail, &dir.path().join("avif"), &cancel, &noop)
@@ -1028,11 +1013,13 @@ mod tests {
                     advanced: AnimAdvancedSettings::from_preset(AnimFormat::Apng, q, 12.0),
                     resolution: ResolutionPreset::Original,
                     aspect_ratio: AspectRatioMode::Original,
+                    custom_aspect: None,
                     aspect_fit: AspectFitMode::Crop,
                     custom_width: None,
                     custom_height: None,
                     subtitle_track: None,
                     caption: CaptionConfig::default(),
+                    overlays: Vec::new(),
                 };
                 let (p_apng, sz_apng) = run_anim_export_sync(
                     &req_apng,

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
@@ -18,17 +19,24 @@ use crate::caption::{
 };
 use crate::export::{
     compute_bitrate_budget, compute_target_video_size, encoder_crf_max, encoder_supports_crf,
-    encoder_supports_lossless, format_file_size, preset_choices_for_encoder, preset_short_label,
-    start_export, AdvancedExportSettings, AspectFitMode, AspectRatioMode, AvailableEncoders,
-    CodecPreset, ExportEvent, ExportHandle, ExportRequest, QualityPreset, ResolutionPreset,
+    encoder_supports_lossless, format_file_size, parse_aspect_ratio, preset_choices_for_encoder,
+    preset_short_label, start_export, AdvancedExportSettings, AspectFitMode, AspectRatioMode,
+    AvailableEncoders, CodecPreset, ExportEvent, ExportHandle, ExportRequest, ExternalAudioConfig,
+    ExternalAudioMode, QualityPreset, ResolutionPreset,
 };
 use crate::loader::{start_load, LoadEvent, LoadHandle};
 use crate::media::{format_timestamp, parse_timestamp};
+use crate::overlay::ImageOverlay;
 use crate::player::VideoPlayer;
 
 const VIDEO_EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "ts", "gif",
 ];
+const AUDIO_EXTENSIONS: &[&str] = &[
+    "mp3", "wav", "flac", "ogg", "opus", "m4a", "aac", "wma", "webm", "mkv", "mp4",
+];
+const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif"];
+const DROP_IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
 
 enum BannerState {
     Hidden,
@@ -41,6 +49,7 @@ enum BannerState {
 enum SideTab {
     Export,
     Text,
+    Images,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +76,8 @@ pub struct ClipatronApp {
     file_dialog_rx: Option<mpsc::Receiver<Option<PathBuf>>>,
     save_dialog_rx: Option<mpsc::Receiver<Option<PathBuf>>>,
     font_dialog_rx: Option<mpsc::Receiver<Option<PathBuf>>>,
+    audio_dialog_rx: Option<mpsc::Receiver<Option<PathBuf>>>,
+    image_dialog_rx: Option<mpsc::Receiver<Option<Vec<PathBuf>>>>,
     last_browse_dir: Option<PathBuf>,
     last_export_dir: Option<PathBuf>,
 
@@ -75,6 +86,20 @@ pub struct ClipatronApp {
     scrub_value: f64,
     was_playing_before_scrub: bool,
     hovered_seek_secs: Option<f64>,
+
+    // External audio overlay/replacement
+    external_audio: Option<ExternalAudioConfig>,
+    ext_audio_offset_input: String,
+    ext_audio_offset_valid: bool,
+
+    // Multi-image overlays & live drag state
+    overlays: Vec<ImageOverlay>,
+    overlay_textures: HashMap<u64, TextureHandle>,
+    next_overlay_id: u64,
+    selected_overlay_id: Option<u64>,
+    dragging_overlay_id: Option<u64>,
+    drag_grab_offset: (f32, f32),
+    dragging_free_text: bool,
 
     // Trim state
     trim_start_secs: f64,
@@ -108,6 +133,7 @@ pub struct ClipatronApp {
     export_speed_input: String,
     export_resolution: ResolutionPreset,
     export_aspect_ratio: AspectRatioMode,
+    export_custom_aspect_input: String,
     export_aspect_fit: AspectFitMode,
     export_custom_w_input: String,
     export_custom_h_input: String,
@@ -157,6 +183,8 @@ impl ClipatronApp {
             file_dialog_rx: None,
             save_dialog_rx: None,
             font_dialog_rx: None,
+            audio_dialog_rx: None,
+            image_dialog_rx: None,
             last_browse_dir: home_dir.clone(),
             last_export_dir: home_dir,
             player: VideoPlayer::new(),
@@ -164,6 +192,16 @@ impl ClipatronApp {
             scrub_value: 0.0,
             was_playing_before_scrub: false,
             hovered_seek_secs: None,
+            external_audio: None,
+            ext_audio_offset_input: "00:00.000".to_string(),
+            ext_audio_offset_valid: true,
+            overlays: Vec::new(),
+            overlay_textures: HashMap::new(),
+            next_overlay_id: 1,
+            selected_overlay_id: None,
+            dragging_overlay_id: None,
+            drag_grab_offset: (0.0, 0.0),
+            dragging_free_text: false,
             trim_start_secs: 0.0,
             trim_end_secs: 0.0,
             trim_start_input: "00:00.000".to_string(),
@@ -189,6 +227,7 @@ impl ClipatronApp {
             export_speed_input: "1.0".to_string(),
             export_resolution: ResolutionPreset::Original,
             export_aspect_ratio: AspectRatioMode::Original,
+            export_custom_aspect_input: "9:16".to_string(),
             export_aspect_fit: AspectFitMode::Crop,
             export_custom_w_input: String::new(),
             export_custom_h_input: String::new(),
@@ -230,6 +269,143 @@ impl ClipatronApp {
             .parse::<f64>()
             .ok()
             .filter(|v| v.is_finite() && *v >= 0.25 && *v <= 10_000.0)
+    }
+
+    fn parsed_custom_aspect(&self) -> Result<f64, String> {
+        parse_aspect_ratio(&self.export_custom_aspect_input)
+    }
+
+    fn resolved_custom_aspect(&self) -> Option<f64> {
+        if self.export_aspect_ratio == AspectRatioMode::Custom {
+            self.parsed_custom_aspect().ok()
+        } else {
+            None
+        }
+    }
+
+    fn custom_aspect_is_valid(&self) -> bool {
+        self.export_aspect_ratio != AspectRatioMode::Custom
+            || self.parsed_custom_aspect().is_ok()
+    }
+
+    fn has_export_audio(&self) -> bool {
+        self.external_audio.is_some() || self.player.selected_audio_track().is_some()
+    }
+
+    fn sync_ext_audio_offset_from_text(&mut self, reformat: bool, ctx: &egui::Context) {
+        match parse_timestamp(&self.ext_audio_offset_input) {
+            Ok(val) => {
+                let clamped = val.max(0.0);
+                self.ext_audio_offset_valid = true;
+                if reformat {
+                    self.ext_audio_offset_input = format_timestamp(clamped, true);
+                }
+                if let Some(ext) = &mut self.external_audio {
+                    if (ext.offset_secs - clamped).abs() > 0.001 {
+                        ext.offset_secs = clamped;
+                        let cloned = self.external_audio.clone();
+                        self.player.set_external_audio(cloned, ctx);
+                    }
+                }
+            }
+            Err(_) => {
+                self.ext_audio_offset_valid = false;
+            }
+        }
+    }
+
+    fn open_external_audio_picker(&mut self, ctx: &egui::Context) {
+        if self.is_exporting() || self.audio_dialog_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let initial_dir = self.last_browse_dir.clone();
+        let ctx_clone = ctx.clone();
+
+        thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new()
+                .set_title("Load External Audio File")
+                .add_filter("Audio Files", AUDIO_EXTENSIONS)
+                .add_filter("All Files", &["*"]);
+            if let Some(dir) = initial_dir {
+                if dir.is_dir() {
+                    dialog = dialog.set_directory(dir);
+                }
+            }
+            let picked = dialog.pick_file();
+            let _ = tx.send(picked);
+            ctx_clone.request_repaint();
+        });
+
+        self.audio_dialog_rx = Some(rx);
+    }
+
+    fn open_image_overlay_picker(&mut self, ctx: &egui::Context) {
+        if self.is_exporting() || self.image_dialog_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let initial_dir = self.last_browse_dir.clone();
+        let ctx_clone = ctx.clone();
+
+        thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new()
+                .set_title("Load Image Overlay(s)")
+                .add_filter("Image Files", IMAGE_EXTENSIONS)
+                .add_filter("All Files", &["*"]);
+            if let Some(dir) = initial_dir {
+                if dir.is_dir() {
+                    dialog = dialog.set_directory(dir);
+                }
+            }
+            let picked = dialog.pick_files();
+            let _ = tx.send(picked);
+            ctx_clone.request_repaint();
+        });
+
+        self.image_dialog_rx = Some(rx);
+    }
+
+    fn add_image_overlay_paths(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
+        let mut errors = Vec::new();
+        let mut added_count = 0usize;
+
+        for path in paths {
+            if let Some(parent) = path.parent() {
+                self.last_browse_dir = Some(parent.to_path_buf());
+            }
+            let id = self.next_overlay_id;
+            self.next_overlay_id += 1;
+            match ImageOverlay::load_from_path(id, path) {
+                Ok(mut ov) => {
+                    // Gently stagger newly added images so multiple overlays don't completely hide each other
+                    let offset_step = (self.overlays.len() % 5) as f32;
+                    ov.pos_x = (0.5 + (offset_step - 2.0) * 0.05).clamp(0.15, 0.85);
+                    ov.pos_y = (0.5 + (offset_step - 2.0) * 0.04).clamp(0.15, 0.85);
+
+                    let w = ov.image.width() as usize;
+                    let h = ov.image.height() as usize;
+                    let color_img = ColorImage::from_rgba_unmultiplied([w, h], ov.image.as_raw());
+                    let tex = ctx.load_texture(
+                        format!("image_overlay_{id}"),
+                        color_img,
+                        TextureOptions::LINEAR,
+                    );
+                    self.overlay_textures.insert(id, tex);
+                    self.selected_overlay_id = Some(id);
+                    self.overlays.push(ov);
+                    added_count += 1;
+                }
+                Err(err) => errors.push(err),
+            }
+        }
+
+        if added_count > 0 {
+            self.side_tab = SideTab::Images;
+        }
+        if !errors.is_empty() {
+            self.banner = BannerState::Error(errors.join(" | "));
+        }
     }
 
     fn set_trim_start(&mut self, secs: f64) {
@@ -385,6 +561,12 @@ impl ClipatronApp {
             );
             return;
         }
+        if self.export_aspect_ratio == AspectRatioMode::Custom {
+            if let Err(err) = self.parsed_custom_aspect() {
+                self.banner = BannerState::Error(err);
+                return;
+            }
+        }
         if self.export_kind == ExportKind::Video
             && self.export_web_optimize
             && self.export_codec != CodecPreset::Ffv1
@@ -489,6 +671,7 @@ impl ClipatronApp {
 
         let custom_width = self.export_custom_w_input.trim().parse::<u32>().ok();
         let custom_height = self.export_custom_h_input.trim().parse::<u32>().ok();
+        let custom_aspect = self.resolved_custom_aspect();
         let speed = self.parsed_speed().unwrap_or(1.0);
         let work_dir = self.next_job_dir("export");
 
@@ -516,12 +699,15 @@ impl ClipatronApp {
                     advanced: self.export_advanced.clone(),
                     resolution: self.export_resolution,
                     aspect_ratio: self.export_aspect_ratio,
+                    custom_aspect,
                     aspect_fit: self.export_aspect_fit,
                     custom_width,
                     custom_height,
                     audio_track: self.player.selected_audio_track(),
+                    external_audio: self.external_audio.clone(),
                     subtitle_track: self.player.selected_subtitle_track(),
                     caption: self.caption.clone(),
+                    overlays: self.overlays.clone(),
                     web_optimize: self.export_web_optimize,
                     target_size_mb,
                 };
@@ -543,11 +729,13 @@ impl ClipatronApp {
                     advanced: self.anim_advanced.clone(),
                     resolution: self.export_resolution,
                     aspect_ratio: self.export_aspect_ratio,
+                    custom_aspect,
                     aspect_fit: self.export_aspect_fit,
                     custom_width,
                     custom_height,
                     subtitle_track: self.player.selected_subtitle_track(),
                     caption: self.caption.clone(),
+                    overlays: self.overlays.clone(),
                 };
                 self.active_export = Some(start_anim_export(
                     request,
@@ -647,6 +835,63 @@ impl ClipatronApp {
                 }
                 Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
                     self.font_dialog_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // Poll external audio picker
+        if let Some(rx) = &self.audio_dialog_rx {
+            match rx.try_recv() {
+                Ok(Some(path)) => {
+                    self.audio_dialog_rx = None;
+                    if let Some(parent) = path.parent() {
+                        self.last_browse_dir = Some(parent.to_path_buf());
+                    }
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "External Audio".to_string());
+                    let prev_mode = self
+                        .external_audio
+                        .as_ref()
+                        .map(|e| e.mode)
+                        .unwrap_or(ExternalAudioMode::Replace);
+                    let prev_vol = self
+                        .external_audio
+                        .as_ref()
+                        .map(|e| e.volume)
+                        .unwrap_or(1.0);
+                    let cfg = ExternalAudioConfig {
+                        path,
+                        name,
+                        mode: prev_mode,
+                        volume: prev_vol,
+                        offset_secs: 0.0,
+                    };
+                    self.ext_audio_offset_input = "00:00.000".to_string();
+                    self.ext_audio_offset_valid = true;
+                    self.external_audio = Some(cfg.clone());
+                    self.player.set_external_audio(Some(cfg), ctx);
+                }
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.audio_dialog_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // Poll image overlay picker (supports multi-select)
+        if let Some(rx) = &self.image_dialog_rx {
+            match rx.try_recv() {
+                Ok(Some(paths)) => {
+                    self.image_dialog_rx = None;
+                    if !paths.is_empty() {
+                        self.add_image_overlay_paths(paths, ctx);
+                    }
+                }
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.image_dialog_rx = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
@@ -835,11 +1080,58 @@ impl ClipatronApp {
 
     fn handle_shortcuts_and_drops(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        if let Some(file) = dropped.first() {
-            if let Some(path) = &file.path {
-                let path_str = path.display().to_string();
-                self.source_input = path_str.clone();
-                self.trigger_load(path_str, ctx);
+        if !dropped.is_empty() {
+            let paths: Vec<PathBuf> = dropped.into_iter().filter_map(|f| f.path).collect();
+            if !paths.is_empty() {
+                let all_images = self.player.has_media()
+                    && paths.iter().all(|p| {
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| {
+                                let lower = e.to_ascii_lowercase();
+                                DROP_IMAGE_EXTENSIONS.contains(&lower.as_str())
+                                    || (self.side_tab == SideTab::Images && lower == "gif")
+                            })
+                            .unwrap_or(false)
+                    });
+
+                let single_audio = self.player.has_media()
+                    && paths.len() == 1
+                    && paths[0]
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| {
+                            matches!(
+                                e.to_ascii_lowercase().as_str(),
+                                "mp3" | "wav" | "flac" | "ogg" | "opus" | "m4a" | "aac" | "wma"
+                            )
+                        })
+                        .unwrap_or(false);
+
+                if all_images {
+                    self.add_image_overlay_paths(paths, ctx);
+                } else if single_audio {
+                    let path = paths.into_iter().next().unwrap();
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "External Audio".to_string());
+                    let cfg = ExternalAudioConfig {
+                        path,
+                        name,
+                        mode: ExternalAudioMode::Replace,
+                        volume: 1.0,
+                        offset_secs: 0.0,
+                    };
+                    self.ext_audio_offset_input = "00:00.000".to_string();
+                    self.ext_audio_offset_valid = true;
+                    self.external_audio = Some(cfg.clone());
+                    self.player.set_external_audio(Some(cfg), ctx);
+                } else {
+                    let path_str = paths[0].display().to_string();
+                    self.source_input = path_str.clone();
+                    self.trigger_load(path_str, ctx);
+                }
             }
         }
 
@@ -1214,13 +1506,20 @@ impl ClipatronApp {
                             ui.separator();
                             ui.add_space(6.0);
 
-                            // ---- MODE TABS: EXPORT | TEXT [ON/OFF] ----
+                            // ---- MODE TABS: EXPORT | TEXT [ON/OFF] | IMAGES ----
                             ui.horizontal(|ui| {
-                                let toggle_w = 46.0;
-                                let tab_w = ((ui.available_width() - toggle_w - 14.0) * 0.5).max(70.0);
+                                let toggle_w = 40.0;
+                                let tab_w = ((ui.available_width() - toggle_w - 22.0) / 3.0).max(58.0);
                                 let export_selected = self.side_tab == SideTab::Export;
                                 let text_selected = self.side_tab == SideTab::Text;
+                                let images_selected = self.side_tab == SideTab::Images;
                                 let text_on = self.caption.is_enabled();
+                                let img_count = self.overlays.iter().filter(|o| o.enabled).count();
+                                let images_label = if img_count > 0 {
+                                    format!("Images ({img_count})")
+                                } else {
+                                    "Images".to_string()
+                                };
 
                                 if ui
                                     .add(
@@ -1257,7 +1556,7 @@ impl ClipatronApp {
                                         } else {
                                             Color32::from_rgb(34, 38, 48)
                                         })
-                                        .min_size(Vec2::new(tab_w, 28.0)),
+                                        .min_size(Vec2::new(tab_w - 8.0, 28.0)),
                                     )
                                     .clicked()
                                 {
@@ -1269,7 +1568,7 @@ impl ClipatronApp {
                                     egui::Button::new(
                                         RichText::new(if text_on { "ON" } else { "OFF" })
                                             .strong()
-                                            .size(11.5)
+                                            .size(11.0)
                                             .color(if text_on {
                                                 Color32::WHITE
                                             } else {
@@ -1289,12 +1588,40 @@ impl ClipatronApp {
                                 {
                                     self.caption.toggle_enabled();
                                 }
+
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(images_label).strong().color(
+                                                if images_selected {
+                                                    Color32::WHITE
+                                                } else {
+                                                    Color32::from_rgb(165, 174, 190)
+                                                },
+                                            ),
+                                        )
+                                        .fill(if images_selected {
+                                            Color32::from_rgb(47, 111, 235)
+                                        } else {
+                                            Color32::from_rgb(34, 38, 48)
+                                        })
+                                        .min_size(Vec2::new(tab_w + 8.0, 28.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.side_tab = SideTab::Images;
+                                }
                             });
 
                             ui.add_space(8.0);
 
                             if self.side_tab == SideTab::Text {
                                 self.render_text_editor_controls(ui, ctx, exporting);
+                                ui.add_space(10.0);
+                                ui.separator();
+                                ui.add_space(8.0);
+                            } else if self.side_tab == SideTab::Images {
+                                self.render_images_controls(ui, ctx, exporting);
                                 ui.add_space(10.0);
                                 ui.separator();
                                 ui.add_space(8.0);
@@ -1402,7 +1729,7 @@ impl ClipatronApp {
                                         compute_bitrate_budget(
                                             mb,
                                             out_len,
-                                            self.player.selected_audio_track().is_some(),
+                                            self.has_export_audio(),
                                         )
                                     })
                                 } else {
@@ -1727,7 +2054,7 @@ impl ClipatronApp {
 
                                 ui.add_space(4.0);
 
-                                // Aspect ratio selector (Original / 16:9 / 4:3)
+                                // Aspect ratio selector (Original / 16:9 / 4:3 / Custom)
                                 ui.horizontal(|ui| {
                                     ui.add_sized([74.0, 20.0], egui::Label::new("Aspect"));
                                     for ar in AspectRatioMode::ALL {
@@ -1738,6 +2065,37 @@ impl ClipatronApp {
                                         );
                                     }
                                 });
+
+                                if self.export_aspect_ratio == AspectRatioMode::Custom {
+                                    ui.add_space(3.0);
+                                    let custom_ar_res = self.parsed_custom_aspect();
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized([74.0, 20.0], egui::Label::new("Ratio"));
+                                        let mut edit = egui::TextEdit::singleline(
+                                            &mut self.export_custom_aspect_input,
+                                        )
+                                        .desired_width(72.0)
+                                        .font(egui::TextStyle::Monospace)
+                                        .hint_text("9:16");
+                                        if custom_ar_res.is_err() {
+                                            edit = edit.text_color(Color32::from_rgb(248, 130, 138));
+                                        }
+                                        ui.add(edit)
+                                            .on_hover_text("Type any aspect ratio like 9:16, 21:9, 1:1, or 2.35");
+                                        for quick in ["9:16", "1:1", "21:9"] {
+                                            if ui.small_button(quick).clicked() {
+                                                self.export_custom_aspect_input = quick.to_string();
+                                            }
+                                        }
+                                    });
+                                    if let Err(err) = custom_ar_res {
+                                        ui.label(
+                                            RichText::new(err)
+                                                .size(11.0)
+                                                .color(Color32::from_rgb(248, 150, 156)),
+                                        );
+                                    }
+                                }
 
                                 if self.export_aspect_ratio != AspectRatioMode::Original {
                                     ui.horizontal(|ui| {
@@ -1759,11 +2117,13 @@ impl ClipatronApp {
                                 if let Some(info) = self.player.media_info() {
                                     let cw = self.export_custom_w_input.trim().parse::<u32>().ok();
                                     let ch = self.export_custom_h_input.trim().parse::<u32>().ok();
+                                    let custom_aspect = self.resolved_custom_aspect();
                                     let (ow, oh) = compute_target_video_size(
                                         info.width,
                                         info.height,
                                         self.export_resolution,
                                         self.export_aspect_ratio,
+                                        custom_aspect,
                                         cw,
                                         ch,
                                     );
@@ -1776,6 +2136,11 @@ impl ClipatronApp {
                                 }
 
                                 if self.export_kind == ExportKind::Video {
+                                ui.add_space(10.0);
+
+                                // External Audio loader & mix controls
+                                self.render_external_audio_card(ui, ctx);
+
                                 ui.add_space(10.0);
 
                                 // Optimize for web posting + target file size
@@ -1831,10 +2196,7 @@ impl ClipatronApp {
                                             });
                                             if let Some(mb) = self.parsed_target_mb() {
                                                 if out_len > 0.05 {
-                                                    let has_aud = self
-                                                        .player
-                                                        .selected_audio_track()
-                                                        .is_some();
+                                                    let has_aud = self.has_export_audio();
                                                     let b = compute_bitrate_budget(
                                                         mb, out_len, has_aud,
                                                     );
@@ -1877,6 +2239,15 @@ impl ClipatronApp {
 
                             let audio_desc = if self.export_kind == ExportKind::AnimatedImage {
                                 "None (animated image)".to_string()
+                            } else if let Some(ext) = &self.external_audio {
+                                match ext.mode {
+                                    ExternalAudioMode::Replace => {
+                                        format!("External: {}", ext.name)
+                                    }
+                                    ExternalAudioMode::Mix => {
+                                        format!("Video + {}", ext.name)
+                                    }
+                                }
                             } else {
                                 self.player
                                     .media_info()
@@ -1902,7 +2273,13 @@ impl ClipatronApp {
                             ui.label(
                                 RichText::new(format!("Audio:  {audio_desc}"))
                                     .size(12.0)
-                                    .color(Color32::from_rgb(186, 194, 208)),
+                                    .color(if self.external_audio.is_some()
+                                        && self.export_kind == ExportKind::Video
+                                    {
+                                        Color32::from_rgb(148, 194, 255)
+                                    } else {
+                                        Color32::from_rgb(186, 194, 208)
+                                    }),
                             );
                             ui.label(
                                 RichText::new(format!("Subs:   {sub_desc}"))
@@ -1926,6 +2303,23 @@ impl ClipatronApp {
                                 RichText::new(format!("Text:   {cap_desc}"))
                                     .size(12.0)
                                     .color(if self.caption.is_active() {
+                                        Color32::from_rgb(148, 194, 255)
+                                    } else {
+                                        Color32::from_rgb(186, 194, 208)
+                                    }),
+                            );
+                            let active_imgs = self.overlays.iter().filter(|o| o.enabled).count();
+                            let imgs_desc = if active_imgs == 0 {
+                                "None".to_string()
+                            } else if active_imgs == 1 {
+                                "1 image overlay".to_string()
+                            } else {
+                                format!("{active_imgs} image overlays")
+                            };
+                            ui.label(
+                                RichText::new(format!("Images: {imgs_desc}"))
+                                    .size(12.0)
+                                    .color(if active_imgs > 0 {
                                         Color32::from_rgb(148, 194, 255)
                                     } else {
                                         Color32::from_rgb(186, 194, 208)
@@ -1973,6 +2367,7 @@ impl ClipatronApp {
                                     && self.trim_end_valid
                                     && self.trim_end_secs > self.trim_start_secs + 0.05
                                     && self.parsed_speed().is_some()
+                                    && self.custom_aspect_is_valid()
                                     && format_available;
 
                                 let btn_label = match self.export_kind {
@@ -2000,6 +2395,458 @@ impl ClipatronApp {
                         });
                     });
             });
+    }
+
+    fn render_external_audio_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mut clear_audio = false;
+        let mut audio_changed = false;
+
+        Frame::new()
+            .fill(Color32::from_rgb(22, 26, 34))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(44, 54, 72)))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("External Audio")
+                            .strong()
+                            .size(12.0)
+                            .color(Color32::from_rgb(186, 198, 220)),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.external_audio.is_some() && ui.small_button("Clear").clicked() {
+                            clear_audio = true;
+                        }
+                        let btn_label = if self.external_audio.is_some() {
+                            "Change..."
+                        } else {
+                            "Load Audio..."
+                        };
+                        if ui
+                            .add_enabled(
+                                self.audio_dialog_rx.is_none(),
+                                egui::Button::new(btn_label).small(),
+                            )
+                            .on_hover_text("Load an external audio track (MP3, WAV, FLAC, OGG, M4A, etc.)")
+                            .clicked()
+                        {
+                            self.open_external_audio_picker(ctx);
+                        }
+                    });
+                });
+
+                if let Some(ext) = &mut self.external_audio {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(&ext.name)
+                            .monospace()
+                            .size(11.5)
+                            .color(Color32::from_rgb(148, 194, 255)),
+                    )
+                    .on_hover_text(ext.path.display().to_string());
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_value(
+                                &mut ext.mode,
+                                ExternalAudioMode::Replace,
+                                ExternalAudioMode::Replace.label(),
+                            )
+                            .changed()
+                        {
+                            audio_changed = true;
+                        }
+                        if ui
+                            .selectable_value(
+                                &mut ext.mode,
+                                ExternalAudioMode::Mix,
+                                ExternalAudioMode::Mix.label(),
+                            )
+                            .changed()
+                        {
+                            audio_changed = true;
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_sized([48.0, 18.0], egui::Label::new("Volume"));
+                        let mut vol_pct = ext.volume * 100.0;
+                        ui.spacing_mut().slider_width = (ui.available_width() - 52.0).max(70.0);
+                        let resp = ui.add(
+                            egui::Slider::new(&mut vol_pct, 0.0..=200.0).show_value(false),
+                        );
+                        if resp.changed() {
+                            ext.volume = (vol_pct / 100.0).clamp(0.0, 2.0);
+                        }
+                        if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                            audio_changed = true;
+                        }
+                        ui.monospace(format!("{:.0}%", vol_pct));
+                    });
+
+                    ui.add_space(3.0);
+                    let mut sync_reformat = false;
+                    let mut sync_live = false;
+                    ui.horizontal(|ui| {
+                        ui.add_sized([48.0, 18.0], egui::Label::new("Offset"));
+                        let mut edit =
+                            egui::TextEdit::singleline(&mut self.ext_audio_offset_input)
+                                .desired_width(92.0)
+                                .font(egui::TextStyle::Monospace)
+                                .hint_text("00:00.000");
+                        if !self.ext_audio_offset_valid {
+                            edit = edit.text_color(Color32::from_rgb(248, 130, 138));
+                        }
+                        let resp = ui
+                            .add(edit)
+                            .on_hover_text("Start offset inside the external audio file (MM:SS.mmm or seconds)");
+                        if resp.changed() {
+                            sync_live = true;
+                        }
+                        if resp.lost_focus() {
+                            sync_reformat = true;
+                        }
+                    });
+                    if sync_reformat {
+                        self.sync_ext_audio_offset_from_text(true, ctx);
+                    } else if sync_live {
+                        self.sync_ext_audio_offset_from_text(false, ctx);
+                    }
+                } else {
+                    ui.label(
+                        RichText::new("Replace or mix in an external music/SFX track.")
+                            .size(11.0)
+                            .color(Color32::from_rgb(130, 138, 154)),
+                    );
+                }
+            });
+
+        if clear_audio {
+            self.external_audio = None;
+            self.ext_audio_offset_input = "00:00.000".to_string();
+            self.ext_audio_offset_valid = true;
+            self.player.set_external_audio(None, ctx);
+        } else if audio_changed {
+            let cloned = self.external_audio.clone();
+            self.player.set_external_audio(cloned, ctx);
+        }
+    }
+
+    fn render_images_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        exporting: bool,
+    ) {
+        ui.add_enabled_ui(!exporting, |ui| {
+            ui.label(
+                RichText::new("IMAGE OVERLAYS")
+                    .strong()
+                    .size(12.0)
+                    .color(Color32::from_rgb(154, 163, 178)),
+            );
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                let add_btn = ui.add_enabled(
+                    self.image_dialog_rx.is_none(),
+                    egui::Button::new(
+                        RichText::new("+ Load Image(s)...").strong().color(Color32::WHITE),
+                    )
+                    .fill(Color32::from_rgb(47, 111, 235))
+                    .min_size(Vec2::new(146.0, 28.0)),
+                );
+                if add_btn
+                    .on_hover_text("Pick one or more images (PNG, JPG, WebP, BMP, GIF) to overlay on the video")
+                    .clicked()
+                {
+                    self.open_image_overlay_picker(ctx);
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !self.overlays.is_empty() && ui.small_button("Clear All").clicked() {
+                        self.overlays.clear();
+                        self.overlay_textures.clear();
+                        self.selected_overlay_id = None;
+                        self.dragging_overlay_id = None;
+                    }
+                });
+            });
+
+            ui.add_space(6.0);
+
+            if self.overlays.is_empty() {
+                ui.label(
+                    RichText::new(
+                        "Load one or more images (PNG with transparency, JPG, WebP, etc.) to place on top of your video. You can drag each image directly on the video preview.",
+                    )
+                    .size(11.5)
+                    .color(Color32::from_rgb(138, 146, 162)),
+                );
+                return;
+            }
+
+            ui.label(
+                RichText::new("Drag any image directly on the video preview to move it.")
+                    .size(11.0)
+                    .color(Color32::from_rgb(132, 174, 232)),
+            );
+            ui.add_space(6.0);
+
+            // Layer list (top of list = frontmost z-order)
+            let mut move_up_idx: Option<usize> = None;
+            let mut move_down_idx: Option<usize> = None;
+            let mut remove_idx: Option<usize> = None;
+            let len = self.overlays.len();
+
+            for rev_i in (0..len).rev() {
+                let ov_id = self.overlays[rev_i].id;
+                let is_selected = self.selected_overlay_id == Some(ov_id);
+                let fill = if is_selected {
+                    Color32::from_rgb(33, 46, 70)
+                } else {
+                    Color32::from_rgb(22, 25, 32)
+                };
+                let stroke_col = if is_selected {
+                    Color32::from_rgb(79, 140, 255)
+                } else {
+                    Color32::from_rgb(42, 48, 60)
+                };
+
+                Frame::new()
+                    .fill(fill)
+                    .stroke(Stroke::new(1.0_f32, stroke_col))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(Margin::symmetric(6, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.overlays[rev_i].enabled, "");
+
+                            let short_name = if self.overlays[rev_i].name.len() > 18 {
+                                format!("{}…", &self.overlays[rev_i].name[..17])
+                            } else {
+                                self.overlays[rev_i].name.clone()
+                            };
+                            let label_resp = ui.selectable_label(
+                                is_selected,
+                                RichText::new(short_name).size(12.0),
+                            );
+                            if label_resp
+                                .on_hover_text(self.overlays[rev_i].path.display().to_string())
+                                .clicked()
+                            {
+                                self.selected_overlay_id = Some(ov_id);
+                            }
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .small_button("×")
+                                    .on_hover_text("Remove image")
+                                    .clicked()
+                                {
+                                    remove_idx = Some(rev_i);
+                                }
+                                if ui
+                                    .add_enabled(rev_i > 0, egui::Button::new("▼").small())
+                                    .on_hover_text("Send backward")
+                                    .clicked()
+                                {
+                                    move_down_idx = Some(rev_i);
+                                }
+                                if ui
+                                    .add_enabled(rev_i + 1 < len, egui::Button::new("▲").small())
+                                    .on_hover_text("Bring forward")
+                                    .clicked()
+                                {
+                                    move_up_idx = Some(rev_i);
+                                }
+                            });
+                        });
+                    });
+                ui.add_space(3.0);
+            }
+
+            if let Some(i) = move_up_idx {
+                if i + 1 < self.overlays.len() {
+                    self.overlays.swap(i, i + 1);
+                }
+            }
+            if let Some(i) = move_down_idx {
+                if i > 0 {
+                    self.overlays.swap(i, i - 1);
+                }
+            }
+            if let Some(i) = remove_idx {
+                let removed = self.overlays.remove(i);
+                self.overlay_textures.remove(&removed.id);
+                if self.selected_overlay_id == Some(removed.id) {
+                    self.selected_overlay_id = self.overlays.last().map(|o| o.id);
+                }
+                if self.dragging_overlay_id == Some(removed.id) {
+                    self.dragging_overlay_id = None;
+                }
+            }
+
+            // Selected image inspector
+            if let Some(sel_id) = self.selected_overlay_id {
+                let mut duplicate_source: Option<ImageOverlay> = None;
+                if let Some(ov) = self.overlays.iter_mut().find(|o| o.id == sel_id) {
+                    ui.add_space(6.0);
+                    Frame::new()
+                        .fill(Color32::from_rgb(22, 25, 32))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 48, 60)))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&ov.name)
+                                        .strong()
+                                        .size(12.0)
+                                        .color(Color32::from_rgb(210, 222, 244)),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}×{}",
+                                            ov.image.width(),
+                                            ov.image.height()
+                                        ))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(Color32::from_rgb(130, 138, 154)),
+                                    );
+                                });
+                            });
+
+                            ui.add_space(6.0);
+
+                            // Size (% of video width)
+                            ui.horizontal(|ui| {
+                                ui.add_sized([50.0, 18.0], egui::Label::new("Size"));
+                                let mut size_pct = ov.scale * 100.0;
+                                ui.spacing_mut().slider_width =
+                                    (ui.available_width() - 68.0).max(70.0);
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut size_pct, 5.0..=150.0)
+                                            .clamping(egui::SliderClamping::Never)
+                                            .show_value(false),
+                                    )
+                                    .changed()
+                                {
+                                    ov.scale = (size_pct / 100.0).clamp(0.05, 2.5);
+                                }
+                                let mut dv_pct = ov.scale * 100.0;
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut dv_pct)
+                                            .range(5.0..=250.0)
+                                            .speed(1.0)
+                                            .fixed_decimals(0)
+                                            .suffix("%"),
+                                    )
+                                    .changed()
+                                {
+                                    ov.scale = (dv_pct / 100.0).clamp(0.05, 2.5);
+                                }
+                            });
+
+                            // Opacity
+                            ui.horizontal(|ui| {
+                                ui.add_sized([50.0, 18.0], egui::Label::new("Opacity"));
+                                let mut op_pct = ov.opacity * 100.0;
+                                ui.spacing_mut().slider_width =
+                                    (ui.available_width() - 56.0).max(70.0);
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut op_pct, 0.0..=100.0)
+                                            .show_value(false),
+                                    )
+                                    .changed()
+                                {
+                                    ov.opacity = (op_pct / 100.0).clamp(0.0, 1.0);
+                                }
+                                ui.monospace(format!("{:.0}%", op_pct));
+                            });
+
+                            // X position
+                            ui.horizontal(|ui| {
+                                ui.add_sized([50.0, 18.0], egui::Label::new("Pos X"));
+                                let mut x_pct = ov.pos_x * 100.0;
+                                ui.spacing_mut().slider_width =
+                                    (ui.available_width() - 56.0).max(70.0);
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut x_pct, 0.0..=100.0)
+                                            .clamping(egui::SliderClamping::Never)
+                                            .show_value(false),
+                                    )
+                                    .changed()
+                                {
+                                    ov.pos_x = (x_pct / 100.0).clamp(-0.25, 1.25);
+                                }
+                                ui.monospace(format!("{:.0}%", x_pct));
+                            });
+
+                            // Y position
+                            ui.horizontal(|ui| {
+                                ui.add_sized([50.0, 18.0], egui::Label::new("Pos Y"));
+                                let mut y_pct = ov.pos_y * 100.0;
+                                ui.spacing_mut().slider_width =
+                                    (ui.available_width() - 56.0).max(70.0);
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut y_pct, 0.0..=100.0)
+                                            .clamping(egui::SliderClamping::Never)
+                                            .show_value(false),
+                                    )
+                                    .changed()
+                                {
+                                    ov.pos_y = (y_pct / 100.0).clamp(-0.25, 1.25);
+                                }
+                                ui.monospace(format!("{:.0}%", y_pct));
+                            });
+
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Center").clicked() {
+                                    ov.pos_x = 0.5;
+                                    ov.pos_y = 0.5;
+                                }
+                                if ui.small_button("Reset Size").clicked() {
+                                    ov.scale = 0.30;
+                                }
+                                if ui.small_button("Duplicate").clicked() {
+                                    duplicate_source = Some(ov.clone());
+                                }
+                            });
+                        });
+                }
+
+                if let Some(mut dup) = duplicate_source {
+                    let new_id = self.next_overlay_id;
+                    self.next_overlay_id += 1;
+                    dup.id = new_id;
+                    dup.pos_x = (dup.pos_x + 0.05).clamp(0.05, 0.95);
+                    dup.pos_y = (dup.pos_y + 0.05).clamp(0.05, 0.95);
+                    let w = dup.image.width() as usize;
+                    let h = dup.image.height() as usize;
+                    let color_img = ColorImage::from_rgba_unmultiplied([w, h], dup.image.as_raw());
+                    let tex = ctx.load_texture(
+                        format!("image_overlay_{new_id}"),
+                        color_img,
+                        TextureOptions::LINEAR,
+                    );
+                    self.overlay_textures.insert(new_id, tex);
+                    self.selected_overlay_id = Some(new_id);
+                    self.overlays.push(dup);
+                }
+            }
+        });
     }
 
     fn render_anim_export_controls(&mut self, ui: &mut egui::Ui) {
@@ -3057,7 +3904,7 @@ impl ClipatronApp {
                             };
                             ui.add_enabled_ui(has_media && !audio_tracks.is_empty(), |ui| {
                                 egui::ComboBox::from_id_salt("audio_track_combo")
-                                    .width(124.0)
+                                    .width(114.0)
                                     .selected_text(audio_selected_label)
                                     .show_ui(ui, |ui| {
                                         ui.selectable_value(&mut next_audio, None, "None");
@@ -3070,6 +3917,41 @@ impl ClipatronApp {
                                         }
                                     });
                             });
+
+                            let ext_audio_active = self.external_audio.is_some();
+                            let ext_audio_btn = ui.add_enabled(
+                                has_media && !self.is_exporting() && self.audio_dialog_rx.is_none(),
+                                egui::Button::new(
+                                    RichText::new(if ext_audio_active {
+                                        "Ext Audio*"
+                                    } else {
+                                        "+ Audio"
+                                    })
+                                    .size(11.5)
+                                    .color(if ext_audio_active {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::from_rgb(196, 206, 224)
+                                    }),
+                                )
+                                .fill(if ext_audio_active {
+                                    Color32::from_rgb(47, 111, 235)
+                                } else {
+                                    Color32::from_rgb(38, 43, 54)
+                                })
+                                .min_size(Vec2::new(66.0, 26.0)),
+                            );
+                            let ext_hover = match &self.external_audio {
+                                Some(ext) => format!(
+                                    "Loaded external audio: {} ({})\nClick to load a different audio file",
+                                    ext.name,
+                                    ext.mode.label()
+                                ),
+                                None => "Load an external audio file (replace or mix)".to_string(),
+                            };
+                            if ext_audio_btn.on_hover_text(ext_hover).clicked() {
+                                self.open_external_audio_picker(ctx);
+                            }
 
                             ui.add_space(4.0);
 
@@ -3210,117 +4092,237 @@ impl ClipatronApp {
                     let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
                     let tex_size = texture.size_vec2();
 
-                    match (
-                        self.caption_preview_mode,
-                        self.caption_preview_texture.as_ref(),
-                    ) {
-                        (CaptionMode::AboveContent, Some(cap_tex)) => {
-                            let cap_size = cap_tex.size_vec2();
-                            let total_w = tex_size.x.max(1.0);
-                            let total_h = tex_size.y + cap_size.y;
-                            let scale =
-                                (inner_rect.width() / total_w).min(inner_rect.height() / total_h);
+                    // Compute vid_rect (and optional AboveContent banner rect)
+                    let (vid_rect, above_banner): (egui::Rect, Option<(egui::TextureId, egui::Rect)>) =
+                        match (
+                            self.caption_preview_mode,
+                            self.caption_preview_texture.as_ref(),
+                        ) {
+                            (CaptionMode::AboveContent, Some(cap_tex)) => {
+                                let cap_size = cap_tex.size_vec2();
+                                let total_w = tex_size.x.max(1.0);
+                                let total_h = tex_size.y + cap_size.y;
+                                let scale = (inner_rect.width() / total_w)
+                                    .min(inner_rect.height() / total_h);
 
-                            let disp_w = total_w * scale;
-                            let disp_cap_h = cap_size.y * scale;
-                            let disp_vid_h = tex_size.y * scale;
-                            let combined = egui::Rect::from_center_size(
-                                inner_rect.center(),
-                                Vec2::new(disp_w, disp_cap_h + disp_vid_h),
-                            );
-                            let cap_rect = egui::Rect::from_min_size(
-                                combined.min,
-                                Vec2::new(disp_w, disp_cap_h),
-                            );
-                            let vid_rect = egui::Rect::from_min_size(
-                                egui::pos2(combined.min.x, combined.min.y + disp_cap_h),
-                                Vec2::new(disp_w, disp_vid_h),
-                            );
-
-                            painter.image(cap_tex.id(), cap_rect, uv, Color32::WHITE);
-                            painter.image(texture.id(), vid_rect, uv, Color32::WHITE);
-                        }
-                        (CaptionMode::OnContent, Some(cap_tex)) => {
-                            let scale = (inner_rect.width() / tex_size.x)
-                                .min(inner_rect.height() / tex_size.y);
-                            let display_size = tex_size * scale;
-                            let image_rect =
-                                egui::Rect::from_center_size(inner_rect.center(), display_size);
-
-                            painter.image(texture.id(), image_rect, uv, Color32::WHITE);
-                            painter.image(cap_tex.id(), image_rect, uv, Color32::WHITE);
-
-                            if self.caption.free_position && !self.is_exporting() {
-                                let drag_resp = ui.interact(
-                                    image_rect,
-                                    Id::new("free_text_drag_area"),
-                                    Sense::click_and_drag(),
+                                let disp_w = total_w * scale;
+                                let disp_cap_h = cap_size.y * scale;
+                                let disp_vid_h = tex_size.y * scale;
+                                let combined = egui::Rect::from_center_size(
+                                    inner_rect.center(),
+                                    Vec2::new(disp_w, disp_cap_h + disp_vid_h),
                                 );
-                                if drag_resp.dragged() {
-                                    if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
-                                        if image_rect.width() > 1.0 && image_rect.height() > 1.0 {
-                                            self.caption.pos_x = ((pos.x - image_rect.left())
-                                                / image_rect.width())
-                                            .clamp(0.0, 1.0);
-                                            self.caption.pos_y = ((pos.y - image_rect.top())
-                                                / image_rect.height())
-                                            .clamp(0.0, 1.0);
-                                        }
-                                    }
-                                    // Subtle crosshair anchor while actively dragging text
-                                    let cx = image_rect.left()
-                                        + self.caption.pos_x * image_rect.width();
-                                    let cy = image_rect.top()
-                                        + self.caption.pos_y * image_rect.height();
-                                    let cross = Stroke::new(
-                                        1.2_f32,
-                                        Color32::from_rgba_unmultiplied(79, 140, 255, 190),
-                                    );
-                                    painter.line_segment(
-                                        [egui::pos2(cx - 10.0, cy), egui::pos2(cx + 10.0, cy)],
-                                        cross,
-                                    );
-                                    painter.line_segment(
-                                        [egui::pos2(cx, cy - 10.0), egui::pos2(cx, cy + 10.0)],
-                                        cross,
-                                    );
-                                } else if drag_resp.clicked() {
-                                    self.player.toggle_play_pause(ctx);
-                                }
-                                if drag_resp.hovered() || drag_resp.dragged() {
-                                    ctx.set_cursor_icon(egui::CursorIcon::Move);
-                                }
-                            } else {
-                                let click_resp = ui.interact(
-                                    outer_rect,
-                                    Id::new("video_viewport_click"),
-                                    Sense::click(),
+                                let cap_rect = egui::Rect::from_min_size(
+                                    combined.min,
+                                    Vec2::new(disp_w, disp_cap_h),
                                 );
-                                if click_resp.clicked() {
-                                    self.player.toggle_play_pause(ctx);
-                                }
+                                let v_rect = egui::Rect::from_min_size(
+                                    egui::pos2(combined.min.x, combined.min.y + disp_cap_h),
+                                    Vec2::new(disp_w, disp_vid_h),
+                                );
+                                (v_rect, Some((cap_tex.id(), cap_rect)))
                             }
-                        }
-                        _ => {
-                            let scale = (inner_rect.width() / tex_size.x)
-                                .min(inner_rect.height() / tex_size.y);
-                            let display_size = tex_size * scale;
-                            let image_rect =
-                                egui::Rect::from_center_size(inner_rect.center(), display_size);
-                            painter.image(texture.id(), image_rect, uv, Color32::WHITE);
+                            _ => {
+                                let scale = (inner_rect.width() / tex_size.x)
+                                    .min(inner_rect.height() / tex_size.y);
+                                let display_size = tex_size * scale;
+                                let v_rect = egui::Rect::from_center_size(
+                                    inner_rect.center(),
+                                    display_size,
+                                );
+                                (v_rect, None)
+                            }
+                        };
 
-                            let click_resp = ui.interact(
-                                outer_rect,
-                                Id::new("video_viewport_click"),
-                                Sense::click(),
-                            );
-                            if click_resp.clicked() {
-                                self.player.toggle_play_pause(ctx);
+                    // 1. Paint optional top caption banner
+                    if let Some((cap_id, cap_rect)) = above_banner {
+                        painter.image(cap_id, cap_rect, uv, Color32::WHITE);
+                    }
+
+                    // 2. Paint video frame
+                    painter.image(texture.id(), vid_rect, uv, Color32::WHITE);
+
+                    // 3. Paint all enabled image overlays (clipped to video bounds to match export)
+                    let hover_pos = ctx.input(|i| i.pointer.hover_pos());
+                    let mut hovered_overlay_id: Option<u64> = None;
+                    if let Some(hp) = hover_pos {
+                        if vid_rect.contains(hp) {
+                            for ov in self.overlays.iter().rev() {
+                                if !ov.enabled || ov.opacity <= 0.005 {
+                                    continue;
+                                }
+                                let (lx, ty, dw, dh) =
+                                    ov.rect_in_canvas(vid_rect.width(), vid_rect.height());
+                                let r = egui::Rect::from_min_size(
+                                    egui::pos2(vid_rect.left() + lx, vid_rect.top() + ty),
+                                    Vec2::new(dw, dh),
+                                );
+                                if r.contains(hp) {
+                                    hovered_overlay_id = Some(ov.id);
+                                    break;
+                                }
                             }
                         }
                     }
 
-                    if self.caption_preview_mode == CaptionMode::AboveContent {
+                    let clipped_painter = painter.with_clip_rect(vid_rect);
+                    for ov in &self.overlays {
+                        if !ov.enabled || ov.opacity <= 0.005 {
+                            continue;
+                        }
+                        if let Some(ov_tex) = self.overlay_textures.get(&ov.id) {
+                            let (lx, ty, dw, dh) =
+                                ov.rect_in_canvas(vid_rect.width(), vid_rect.height());
+                            let r = egui::Rect::from_min_size(
+                                egui::pos2(vid_rect.left() + lx, vid_rect.top() + ty),
+                                Vec2::new(dw, dh),
+                            );
+                            let alpha = (ov.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+                            clipped_painter.image(
+                                ov_tex.id(),
+                                r,
+                                uv,
+                                Color32::from_white_alpha(alpha),
+                            );
+
+                            let is_active = self.dragging_overlay_id == Some(ov.id)
+                                || (self.side_tab == SideTab::Images
+                                    && self.selected_overlay_id == Some(ov.id))
+                                || hovered_overlay_id == Some(ov.id);
+                            if is_active && !self.is_exporting() {
+                                let stroke_col = if self.dragging_overlay_id == Some(ov.id)
+                                    || self.selected_overlay_id == Some(ov.id)
+                                {
+                                    Color32::from_rgba_unmultiplied(79, 140, 255, 220)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(180, 210, 255, 160)
+                                };
+                                clipped_painter.rect_stroke(
+                                    r,
+                                    CornerRadius::ZERO,
+                                    Stroke::new(1.5_f32, stroke_col),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                        }
+                    }
+
+                    // 4. Paint OnContent text overlay above image overlays
+                    if self.caption_preview_mode == CaptionMode::OnContent {
+                        if let Some(cap_tex) = self.caption_preview_texture.as_ref() {
+                            painter.image(cap_tex.id(), vid_rect, uv, Color32::WHITE);
+                        }
+                    }
+
+                    // 5. Interactive hit-test & drag-to-move for image overlays and free-position text
+                    let can_drag_anything = !self.is_exporting()
+                        && (self.overlays.iter().any(|o| o.enabled && o.opacity > 0.005)
+                            || (self.caption_preview_mode == CaptionMode::OnContent
+                                && self.caption.free_position));
+
+                    if can_drag_anything {
+                        let drag_resp = ui.interact(
+                            vid_rect,
+                            Id::new("video_overlay_drag_area"),
+                            Sense::click_and_drag(),
+                        );
+
+                        if drag_resp.drag_started() {
+                            self.dragging_overlay_id = None;
+                            self.dragging_free_text = false;
+                            if let Some(pos) = ctx.input(|i| i.pointer.press_origin().or_else(|| i.pointer.interact_pos())) {
+                                // Hit-test overlays front-to-back first
+                                let mut hit_ov: Option<(u64, f32, f32)> = None;
+                                for ov in self.overlays.iter().rev() {
+                                    if !ov.enabled || ov.opacity <= 0.005 {
+                                        continue;
+                                    }
+                                    let (lx, ty, dw, dh) =
+                                        ov.rect_in_canvas(vid_rect.width(), vid_rect.height());
+                                    let r = egui::Rect::from_min_size(
+                                        egui::pos2(vid_rect.left() + lx, vid_rect.top() + ty),
+                                        Vec2::new(dw, dh),
+                                    );
+                                    if r.contains(pos) {
+                                        let norm_x = (pos.x - vid_rect.left()) / vid_rect.width().max(1.0);
+                                        let norm_y = (pos.y - vid_rect.top()) / vid_rect.height().max(1.0);
+                                        hit_ov = Some((ov.id, norm_x - ov.pos_x, norm_y - ov.pos_y));
+                                        break;
+                                    }
+                                }
+
+                                if let Some((id, off_x, off_y)) = hit_ov {
+                                    self.dragging_overlay_id = Some(id);
+                                    self.selected_overlay_id = Some(id);
+                                    self.drag_grab_offset = (off_x, off_y);
+                                } else if self.caption_preview_mode == CaptionMode::OnContent
+                                    && self.caption.free_position
+                                {
+                                    self.dragging_free_text = true;
+                                }
+                            }
+                        }
+
+                        if drag_resp.dragged() {
+                            if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                                if vid_rect.width() > 1.0 && vid_rect.height() > 1.0 {
+                                    let norm_x = (pos.x - vid_rect.left()) / vid_rect.width();
+                                    let norm_y = (pos.y - vid_rect.top()) / vid_rect.height();
+
+                                    if let Some(drag_id) = self.dragging_overlay_id {
+                                        if let Some(ov) =
+                                            self.overlays.iter_mut().find(|o| o.id == drag_id)
+                                        {
+                                            ov.pos_x = (norm_x - self.drag_grab_offset.0)
+                                                .clamp(-0.25, 1.25);
+                                            ov.pos_y = (norm_y - self.drag_grab_offset.1)
+                                                .clamp(-0.25, 1.25);
+                                        }
+                                        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                                    } else if self.dragging_free_text {
+                                        self.caption.pos_x = norm_x.clamp(0.0, 1.0);
+                                        self.caption.pos_y = norm_y.clamp(0.0, 1.0);
+
+                                        let cx = vid_rect.left()
+                                            + self.caption.pos_x * vid_rect.width();
+                                        let cy = vid_rect.top()
+                                            + self.caption.pos_y * vid_rect.height();
+                                        let cross = Stroke::new(
+                                            1.2_f32,
+                                            Color32::from_rgba_unmultiplied(79, 140, 255, 190),
+                                        );
+                                        painter.line_segment(
+                                            [egui::pos2(cx - 10.0, cy), egui::pos2(cx + 10.0, cy)],
+                                            cross,
+                                        );
+                                        painter.line_segment(
+                                            [egui::pos2(cx, cy - 10.0), egui::pos2(cx, cy + 10.0)],
+                                            cross,
+                                        );
+                                        ctx.set_cursor_icon(egui::CursorIcon::Move);
+                                    }
+                                }
+                            }
+                        } else if drag_resp.drag_stopped() {
+                            self.dragging_overlay_id = None;
+                            self.dragging_free_text = false;
+                        } else if drag_resp.clicked() {
+                            if let Some(ov_id) = hovered_overlay_id {
+                                self.selected_overlay_id = Some(ov_id);
+                                self.side_tab = SideTab::Images;
+                            } else {
+                                self.player.toggle_play_pause(ctx);
+                            }
+                        } else if drag_resp.hovered() {
+                            if hovered_overlay_id.is_some() {
+                                ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                            } else if self.caption_preview_mode == CaptionMode::OnContent
+                                && self.caption.free_position
+                            {
+                                ctx.set_cursor_icon(egui::CursorIcon::Move);
+                            }
+                        }
+                    } else {
                         let click_resp = ui.interact(
                             outer_rect,
                             Id::new("video_viewport_click"),
@@ -3364,10 +4366,15 @@ impl ClipatronApp {
                         Stroke::new(2.0_f32, Color32::from_rgb(79, 140, 255)),
                         egui::StrokeKind::Inside,
                     );
+                    let drop_msg = if self.player.has_media() {
+                        "Drop video, audio, or image overlay(s)"
+                    } else {
+                        "Drop video file to load"
+                    };
                     painter.text(
                         inner_rect.center(),
                         Align2::CENTER_CENTER,
-                        "Drop video file to load",
+                        drop_msg,
                         egui::FontId::proportional(22.0),
                         Color32::WHITE,
                     );
