@@ -80,6 +80,29 @@ impl FontChoice {
 }
 
 #[derive(Debug, Clone)]
+pub struct FloatingTextItem {
+    pub id: u64,
+    pub text: String,
+    pub pos_x: f32,        // 0.0..=1.0 normalized center X (clamped -0.25..=1.25)
+    pub pos_y: f32,        // 0.0..=1.0 normalized center Y (clamped -0.25..=1.25)
+    pub size_scale: f32,   // font size scale multiplier
+    pub rotation_deg: f32, // clockwise degrees (-180..=180)
+    pub text_color: [u8; 3],
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FloatingTextBox {
+    /// `0` = primary free text (`CaptionConfig.free_text`), `> 0` = `FloatingTextItem.id`.
+    pub item_id: u64,
+    pub cx_norm: f32,
+    pub cy_norm: f32,
+    pub w_norm: f32,
+    pub h_norm: f32,
+    pub rotation_deg: f32,
+}
+
+#[derive(Debug, Clone)]
 pub struct CaptionConfig {
     pub mode: CaptionMode,
     pub last_active_mode: CaptionMode,
@@ -91,6 +114,8 @@ pub struct CaptionConfig {
     pub free_position: bool,
     pub pos_x: f32, // 0.0..=1.0 normalized center X on video
     pub pos_y: f32, // 0.0..=1.0 normalized center Y on video
+    pub free_rotation_deg: f32,
+    pub extra_free_texts: Vec<FloatingTextItem>,
     pub uppercase: bool,
     pub font: FontChoice,
     pub size_scale: f32,
@@ -114,6 +139,8 @@ impl Default for CaptionConfig {
             free_position: false,
             pos_x: 0.5,
             pos_y: 0.5,
+            free_rotation_deg: 0.0,
+            extra_free_texts: Vec::new(),
             uppercase: false,
             font: FontChoice::Builtin(BuiltinFont::CondensedBold),
             size_scale: 1.0,
@@ -231,6 +258,10 @@ impl CaptionConfig {
             CaptionMode::OnContent => {
                 if self.free_position {
                     !self.free_text.trim().is_empty()
+                        || self
+                            .extra_free_texts
+                            .iter()
+                            .any(|it| it.enabled && !it.text.trim().is_empty())
                 } else {
                     !self.top_text.trim().is_empty() || !self.bottom_text.trim().is_empty()
                 }
@@ -250,6 +281,18 @@ impl CaptionConfig {
         self.free_position.hash(&mut h);
         self.pos_x.to_bits().hash(&mut h);
         self.pos_y.to_bits().hash(&mut h);
+        self.free_rotation_deg.to_bits().hash(&mut h);
+        self.extra_free_texts.len().hash(&mut h);
+        for it in &self.extra_free_texts {
+            it.id.hash(&mut h);
+            it.enabled.hash(&mut h);
+            it.text.hash(&mut h);
+            it.pos_x.to_bits().hash(&mut h);
+            it.pos_y.to_bits().hash(&mut h);
+            it.size_scale.to_bits().hash(&mut h);
+            it.rotation_deg.to_bits().hash(&mut h);
+            it.text_color.hash(&mut h);
+        }
         self.uppercase.hash(&mut h);
         self.font.hash(&mut h);
         self.size_scale.to_bits().hash(&mut h);
@@ -391,6 +434,7 @@ pub struct RenderedCaption {
     pub mode: CaptionMode,
     pub image: RgbaImage,
     pub font_px: f32,
+    pub floating_boxes: Vec<FloatingTextBox>,
 }
 
 /// Compute the dynamically scaled base font pixel size for a target video resolution.
@@ -489,88 +533,75 @@ pub fn render_caption_image(
                 mode: CaptionMode::AboveContent,
                 image: img,
                 font_px,
+                floating_boxes: Vec::new(),
             })
         }
         CaptionMode::OnContent => {
             let w = video_w as usize;
             let h = video_h as usize;
-            let mut fill_alpha = vec![0u8; w * h];
 
             if config.free_position {
-                let text = apply_case(&config.free_text, config.uppercase);
-                if text.trim().is_empty() {
+                let mut canvas = RgbaImage::from_pixel(video_w, video_h, Rgba([0, 0, 0, 0]));
+                let mut floating_boxes = Vec::new();
+                let mut primary_px = desired_px;
+
+                // Render primary free-floating text block (id = 0)
+                if !config.free_text.trim().is_empty() {
+                    if let Some((fbox, px)) = render_floating_text_block(
+                        &mut canvas,
+                        font,
+                        0,
+                        &apply_case(&config.free_text, config.uppercase),
+                        config.pos_x,
+                        config.pos_y,
+                        config.size_scale,
+                        config.free_rotation_deg,
+                        config.text_color,
+                        config.outline_enabled,
+                        config.outline_thickness,
+                        config.outline_color,
+                    ) {
+                        primary_px = px;
+                        floating_boxes.push(fbox);
+                    }
+                }
+
+                // Render any additional independent free-floating text blocks
+                for item in &config.extra_free_texts {
+                    if !item.enabled || item.text.trim().is_empty() {
+                        continue;
+                    }
+                    if let Some((fbox, _)) = render_floating_text_block(
+                        &mut canvas,
+                        font,
+                        item.id,
+                        &apply_case(&item.text, config.uppercase),
+                        item.pos_x,
+                        item.pos_y,
+                        item.size_scale,
+                        item.rotation_deg,
+                        item.text_color,
+                        config.outline_enabled,
+                        config.outline_thickness,
+                        config.outline_color,
+                    ) {
+                        floating_boxes.push(fbox);
+                    }
+                }
+
+                if floating_boxes.is_empty() {
                     return None;
                 }
-                let (font_px, lines) = fit_wrapped_lines(
-                    font,
-                    &text,
-                    desired_px,
-                    max_text_w,
-                    Some(video_h as f32 * 0.90),
-                );
-                if lines.is_empty() {
-                    return None;
-                }
-
-                let stroke_px = if config.outline_enabled {
-                    ((font_px * 0.075 * config.outline_thickness.clamp(0.3, 2.5)).round() as i32)
-                        .clamp(1, 36)
-                } else {
-                    0
-                };
-
-                let scaled = font.as_scaled(PxScale::from(font_px));
-                let ascent = scaled.ascent();
-                let line_h = (ascent - scaled.descent() + scaled.line_gap()).max(font_px * 1.12);
-                let block_h = line_h * lines.len() as f32;
-                let max_line_w = lines
-                    .iter()
-                    .map(|l| measure_line_width(font, font_px, l))
-                    .fold(0.0f32, f32::max);
-
-                let pad = stroke_px as f32 + 6.0;
-                let half_w = max_line_w * 0.5;
-                let half_h = block_h * 0.5;
-
-                // Keep text block comfortably inside frame bounds while tracking (pos_x, pos_y)
-                let min_cx = (half_w + pad).min(video_w as f32 * 0.5);
-                let max_cx = (video_w as f32 - half_w - pad).max(video_w as f32 * 0.5);
-                let min_cy = (half_h + pad).min(video_h as f32 * 0.5);
-                let max_cy = (video_h as f32 - half_h - pad).max(video_h as f32 * 0.5);
-
-                let center_x = (config.pos_x.clamp(0.0, 1.0) * video_w as f32).clamp(min_cx, max_cx);
-                let center_y = (config.pos_y.clamp(0.0, 1.0) * video_h as f32).clamp(min_cy, max_cy);
-                let top_y = center_y - half_h;
-
-                for (idx, line) in lines.iter().enumerate() {
-                    let line_w = measure_line_width(font, font_px, line);
-                    let x = (center_x - line_w * 0.5).clamp(pad, (video_w as f32 - line_w - pad).max(pad));
-                    let baseline_y = top_y + idx as f32 * line_h + ascent;
-                    rasterize_line_into_mask(font, font_px, line, x, baseline_y, w, h, &mut fill_alpha);
-                }
-
-                let outline_alpha = if stroke_px > 0 {
-                    Some(dilate_alpha_disk(&fill_alpha, w, h, stroke_px))
-                } else {
-                    None
-                };
-
-                let mut img = RgbaImage::from_pixel(video_w, video_h, Rgba([0, 0, 0, 0]));
-                composite_text_onto_image(
-                    &mut img,
-                    &fill_alpha,
-                    outline_alpha.as_deref(),
-                    config.text_color,
-                    config.outline_color,
-                    false,
-                );
 
                 return Some(RenderedCaption {
                     mode: CaptionMode::OnContent,
-                    image: img,
-                    font_px,
+                    image: canvas,
+                    font_px: primary_px,
+                    floating_boxes,
                 });
             }
+
+            let mut fill_alpha = vec![0u8; w * h];
 
             let top_clean = apply_case(&config.top_text, config.uppercase);
             let bottom_clean = apply_case(&config.bottom_text, config.uppercase);
@@ -669,9 +700,121 @@ pub fn render_caption_image(
                 mode: CaptionMode::OnContent,
                 image: img,
                 font_px: effective_px,
+                floating_boxes: Vec::new(),
             })
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_floating_text_block(
+    canvas: &mut RgbaImage,
+    font: &FontVec,
+    item_id: u64,
+    text: &str,
+    pos_x: f32,
+    pos_y: f32,
+    size_scale: f32,
+    rotation_deg: f32,
+    text_color: [u8; 3],
+    outline_enabled: bool,
+    outline_thickness: f32,
+    outline_color: [u8; 3],
+) -> Option<(FloatingTextBox, f32)> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let video_w = canvas.width().max(1);
+    let video_h = canvas.height().max(1);
+    let max_text_w = (video_w as f32 * 0.92).max(24.0);
+    let desired_px = compute_dynamic_font_px(video_w, video_h, size_scale);
+    let (font_px, lines) = fit_wrapped_lines(
+        font,
+        text,
+        desired_px,
+        max_text_w,
+        Some(video_h as f32 * 0.92),
+    );
+    if lines.is_empty() {
+        return None;
+    }
+
+    let stroke_px = if outline_enabled {
+        ((font_px * 0.075 * outline_thickness.clamp(0.3, 2.5)).round() as i32).clamp(1, 36)
+    } else {
+        0
+    };
+
+    let scaled = font.as_scaled(PxScale::from(font_px));
+    let ascent = scaled.ascent();
+    let line_h = (ascent - scaled.descent() + scaled.line_gap()).max(font_px * 1.12);
+    let block_h = line_h * lines.len() as f32;
+    let max_line_w = lines
+        .iter()
+        .map(|l| measure_line_width(font, font_px, l))
+        .fold(0.0f32, f32::max)
+        .max(8.0);
+
+    let pad = stroke_px as f32 + 6.0;
+    let box_w = (max_line_w + pad * 2.0).ceil().max(8.0) as u32;
+    let box_h = (block_h + pad * 2.0).ceil().max(8.0) as u32;
+    let bw = box_w as usize;
+    let bh = box_h as usize;
+
+    let mut fill_alpha = vec![0u8; bw * bh];
+    for (idx, line) in lines.iter().enumerate() {
+        let line_w = measure_line_width(font, font_px, line);
+        let x = ((box_w as f32 - line_w) * 0.5).max(0.0);
+        let baseline_y = pad + idx as f32 * line_h + ascent;
+        rasterize_line_into_mask(font, font_px, line, x, baseline_y, bw, bh, &mut fill_alpha);
+    }
+
+    let outline_alpha = if stroke_px > 0 {
+        Some(dilate_alpha_disk(&fill_alpha, bw, bh, stroke_px))
+    } else {
+        None
+    };
+
+    let mut block_img = RgbaImage::from_pixel(box_w, box_h, Rgba([0, 0, 0, 0]));
+    composite_text_onto_image(
+        &mut block_img,
+        &fill_alpha,
+        outline_alpha.as_deref(),
+        text_color,
+        outline_color,
+        false,
+    );
+
+    // True anywhere placement: map (pos_x, pos_y) directly onto canvas center coordinates
+    let cx = pos_x.clamp(-0.25, 1.25) * video_w as f32;
+    let cy = pos_y.clamp(-0.25, 1.25) * video_h as f32;
+    let norm_rot = rotation_deg.rem_euclid(360.0);
+    if norm_rot.abs() < 0.05 || (360.0 - norm_rot).abs() < 0.05 {
+        let dst_x = (cx - box_w as f32 * 0.5).round() as i32;
+        let dst_y = (cy - box_h as f32 * 0.5).round() as i32;
+        crate::overlay::blend_rgba_over(canvas, &block_img, dst_x, dst_y, 1.0);
+    } else {
+        crate::overlay::blend_rgba_over_rotated(
+            canvas,
+            &block_img,
+            cx,
+            cy,
+            rotation_deg.to_radians(),
+            1.0,
+        );
+    }
+
+    Some((
+        FloatingTextBox {
+            item_id,
+            cx_norm: cx / video_w as f32,
+            cy_norm: cy / video_h as f32,
+            w_norm: box_w as f32 / video_w as f32,
+            h_norm: box_h as f32 / video_h as f32,
+            rotation_deg,
+        },
+        font_px,
+    ))
 }
 
 /// Word-wrap text at a fixed `font_px` without shrinking the font, breaking extra-long words if needed.
@@ -1075,5 +1218,26 @@ mod tests {
             render_caption_image(&free_cfg, &free_font, 640, 360).expect("bottom-right");
 
         assert_ne!(top_left.image.as_raw(), bottom_right.image.as_raw());
+        assert_eq!(top_left.floating_boxes.len(), 1);
+        assert!((top_left.floating_boxes[0].cx_norm - 0.2).abs() < 0.02);
+
+        // Multiple independent free-floating text blocks with distinct positions & rotation
+        free_cfg.pos_x = 0.2;
+        free_cfg.pos_y = 0.2;
+        free_cfg.free_rotation_deg = -15.0;
+        free_cfg.extra_free_texts.push(FloatingTextItem {
+            id: 1,
+            text: "SECOND".to_string(),
+            pos_x: 0.8,
+            pos_y: 0.8,
+            size_scale: 1.2,
+            rotation_deg: 20.0,
+            text_color: [255, 220, 40],
+            enabled: true,
+        });
+        let multi = render_caption_image(&free_cfg, &free_font, 640, 360).expect("multi floating");
+        assert_eq!(multi.floating_boxes.len(), 2);
+        assert_eq!(multi.floating_boxes[0].item_id, 0);
+        assert_eq!(multi.floating_boxes[1].item_id, 1);
     }
 }

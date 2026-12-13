@@ -23,7 +23,7 @@ use crate::batch::{
 };
 use crate::caption::{
     compute_dynamic_font_px, render_caption_image, BuiltinFont, CaptionConfig, CaptionMode,
-    FontCatalog, FontChoice,
+    FloatingTextBox, FloatingTextItem, FontCatalog, FontChoice,
 };
 use crate::combine::{
     apply_item_transforms, composite_combine_frame, compute_sync_plan, start_combine_export,
@@ -242,7 +242,10 @@ pub struct ClipatronApp {
     overlay_end_valid: bool,
     dragging_overlay_id: Option<u64>,
     overlay_drag_mode: OverlayDragMode,
-    dragging_free_text: bool,
+    selected_free_text_id: u64,
+    dragging_free_text_id: Option<u64>,
+    free_text_drag_mode: OverlayDragMode,
+    next_free_text_id: u64,
 
     // Trim state
     trim_start_secs: f64,
@@ -263,6 +266,7 @@ pub struct ClipatronApp {
     caption_preview_texture: Option<TextureHandle>,
     caption_preview_mode: CaptionMode,
     caption_preview_font_px: f32,
+    caption_floating_boxes: Vec<FloatingTextBox>,
 
     // Export settings & state
     available_encoders: AvailableEncoders,
@@ -441,7 +445,12 @@ impl ClipatronApp {
             overlay_drag_mode: OverlayDragMode::Move {
                 grab_offset: (0.0, 0.0),
             },
-            dragging_free_text: false,
+            selected_free_text_id: 0,
+            dragging_free_text_id: None,
+            free_text_drag_mode: OverlayDragMode::Move {
+                grab_offset: (0.0, 0.0),
+            },
+            next_free_text_id: 1,
             trim_start_secs: 0.0,
             trim_end_secs: 0.0,
             trim_start_input: "00:00.000".to_string(),
@@ -456,6 +465,7 @@ impl ClipatronApp {
             caption_preview_texture: None,
             caption_preview_mode: CaptionMode::Off,
             caption_preview_font_px: 0.0,
+            caption_floating_boxes: Vec::new(),
             available_encoders,
             export_kind: ExportKind::Video,
             export_codec: default_codec,
@@ -2028,6 +2038,7 @@ impl ClipatronApp {
             self.caption_preview_key = None;
             self.caption_preview_texture = None;
             self.caption_preview_mode = CaptionMode::Off;
+            self.caption_floating_boxes.clear();
             return;
         }
 
@@ -2062,10 +2073,12 @@ impl ClipatronApp {
             }
             self.caption_preview_mode = rendered.mode;
             self.caption_preview_font_px = rendered.font_px;
+            self.caption_floating_boxes = rendered.floating_boxes;
             self.caption_preview_key = Some(key);
         } else {
             self.caption_preview_texture = None;
             self.caption_preview_mode = CaptionMode::Off;
+            self.caption_floating_boxes.clear();
             self.caption_preview_key = Some(key);
         }
     }
@@ -5967,28 +5980,43 @@ impl ClipatronApp {
             });
             ui.add_space(6.0);
 
-            // Mode selector: Above Video | On Video
-            let mut desired_mode = self.caption.mode;
+            // Mode selector: Above Video | Top / Bottom | Free Floating
+            let is_above = self.caption.mode == CaptionMode::AboveContent;
+            let is_top_bot =
+                self.caption.mode == CaptionMode::OnContent && !self.caption.free_position;
+            let is_free = self.caption.mode == CaptionMode::OnContent && self.caption.free_position;
+
             ui.horizontal(|ui| {
-                for mode in [CaptionMode::AboveContent, CaptionMode::OnContent] {
-                    let selected = desired_mode == mode;
-                    if ui
-                        .selectable_label(selected, RichText::new(mode.label()).size(12.0))
-                        .clicked()
-                    {
-                        desired_mode = mode;
-                    }
+                if ui
+                    .selectable_label(is_above, RichText::new("Above Video").size(11.5))
+                    .clicked()
+                {
+                    self.caption.switch_mode(CaptionMode::AboveContent);
+                }
+                if ui
+                    .selectable_label(is_top_bot, RichText::new("Top / Bottom").size(11.5))
+                    .clicked()
+                {
+                    self.caption.switch_mode(CaptionMode::OnContent);
+                    self.caption.set_free_position(false);
+                }
+                if ui
+                    .selectable_label(is_free, RichText::new("Free Floating").size(11.5))
+                    .on_hover_text(
+                        "Place one or more text labels anywhere on the frame — drag to move, resize corners, or rotate",
+                    )
+                    .clicked()
+                {
+                    self.caption.switch_mode(CaptionMode::OnContent);
+                    self.caption.set_free_position(true);
                 }
             });
-            if desired_mode != self.caption.mode {
-                self.caption.switch_mode(desired_mode);
-            }
 
             if self.caption.mode == CaptionMode::Off {
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(
-                        "Text overlay is OFF. Click ON above or pick 'Above Video' / 'On Video' to enable it.",
+                        "Text overlay is OFF. Click ON above or pick 'Above Video', 'Top / Bottom', or 'Free Floating' to enable it.",
                     )
                     .size(11.5)
                     .color(Color32::from_rgb(138, 146, 162)),
@@ -6018,64 +6046,274 @@ impl ClipatronApp {
                     );
                 }
                 CaptionMode::OnContent => {
-                    let mut free_pos = self.caption.free_position;
-                    if ui
-                        .checkbox(&mut free_pos, "Place anywhere on screen")
-                        .on_hover_text(
-                            "Enable free positioning: drag directly on the video preview or adjust X/Y sliders.",
-                        )
-                        .changed()
-                    {
-                        self.caption.set_free_position(free_pos);
-                    }
-                    ui.add_space(4.0);
-
                     if self.caption.free_position {
-                        ui.label(RichText::new("Text").size(12.0));
-                        ui.add(
-                            egui::TextEdit::multiline(&mut self.caption.free_text)
-                                .desired_rows(3)
-                                .desired_width(ui.available_width())
-                                .hint_text("Type text and drag it anywhere on the video..."),
-                        );
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.add_sized([22.0, 18.0], egui::Label::new("X"));
-                            let mut x_pct = self.caption.pos_x * 100.0;
-                            ui.spacing_mut().slider_width = (ui.available_width() - 62.0).max(70.0);
-                            if ui
-                                .add(egui::Slider::new(&mut x_pct, 0.0..=100.0).show_value(false))
-                                .changed()
-                            {
-                                self.caption.pos_x = (x_pct / 100.0).clamp(0.0, 1.0);
-                            }
-                            ui.monospace(format!("{:.0}%", x_pct));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.add_sized([22.0, 18.0], egui::Label::new("Y"));
-                            let mut y_pct = self.caption.pos_y * 100.0;
-                            ui.spacing_mut().slider_width = (ui.available_width() - 62.0).max(70.0);
-                            if ui
-                                .add(egui::Slider::new(&mut y_pct, 0.0..=100.0).show_value(false))
-                                .changed()
-                            {
-                                self.caption.pos_y = (y_pct / 100.0).clamp(0.0, 1.0);
-                            }
-                            ui.monospace(format!("{:.0}%", y_pct));
-                        });
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("Drag directly on video to move")
-                                    .size(11.0)
-                                    .color(Color32::from_rgb(132, 174, 232)),
+                                RichText::new("FREE-FLOATING TEXT")
+                                    .monospace()
+                                    .strong()
+                                    .size(10.5)
+                                    .color(theme::VIOLET),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("Center").clicked() {
-                                    self.caption.pos_x = 0.5;
-                                    self.caption.pos_y = 0.5;
+                                if ui
+                                    .small_button("+ Add Text")
+                                    .on_hover_text("Add another independent floating text label")
+                                    .clicked()
+                                {
+                                    let new_id = self.next_free_text_id;
+                                    self.next_free_text_id += 1;
+                                    let n = self.caption.extra_free_texts.len();
+                                    let y_off = (0.25 + (n as f32 * 0.18)) % 0.65;
+                                    self.caption.extra_free_texts.push(FloatingTextItem {
+                                        id: new_id,
+                                        text: format!("Text {}", n + 2),
+                                        pos_x: 0.5,
+                                        pos_y: (0.20 + y_off).clamp(0.15, 0.85),
+                                        size_scale: self.caption.size_scale,
+                                        rotation_deg: 0.0,
+                                        text_color: self.caption.text_color,
+                                        enabled: true,
+                                    });
+                                    self.selected_free_text_id = new_id;
                                 }
                             });
                         });
+
+                        // Ensure selected_free_text_id points to a valid block
+                        if self.selected_free_text_id != 0
+                            && !self
+                                .caption
+                                .extra_free_texts
+                                .iter()
+                                .any(|it| it.id == self.selected_free_text_id)
+                        {
+                            self.selected_free_text_id = 0;
+                        }
+
+                        // Compact selector chips when there are multiple floating text blocks
+                        if !self.caption.extra_free_texts.is_empty() {
+                            ui.add_space(3.0);
+                            let mut remove_extra: Option<u64> = None;
+                            ui.horizontal_wrapped(|ui| {
+                                let p_preview = if self.caption.free_text.trim().is_empty() {
+                                    "#1 (empty)".to_string()
+                                } else {
+                                    format!(
+                                        "#1 {}",
+                                        truncate_middle(self.caption.free_text.trim(), 12)
+                                    )
+                                };
+                                if ui
+                                    .selectable_label(self.selected_free_text_id == 0, p_preview)
+                                    .clicked()
+                                {
+                                    self.selected_free_text_id = 0;
+                                }
+                                for (idx, it) in self.caption.extra_free_texts.iter_mut().enumerate()
+                                {
+                                    let lbl = if it.text.trim().is_empty() {
+                                        format!("#{} (empty)", idx + 2)
+                                    } else {
+                                        format!(
+                                            "#{} {}",
+                                            idx + 2,
+                                            truncate_middle(it.text.trim(), 12)
+                                        )
+                                    };
+                                    ui.checkbox(&mut it.enabled, "");
+                                    if ui
+                                        .selectable_label(self.selected_free_text_id == it.id, lbl)
+                                        .clicked()
+                                    {
+                                        self.selected_free_text_id = it.id;
+                                    }
+                                    if ui
+                                        .small_button("×")
+                                        .on_hover_text("Remove this floating text")
+                                        .clicked()
+                                    {
+                                        remove_extra = Some(it.id);
+                                    }
+                                }
+                            });
+                            if let Some(rid) = remove_extra {
+                                self.caption.extra_free_texts.retain(|it| it.id != rid);
+                                if self.selected_free_text_id == rid {
+                                    self.selected_free_text_id = 0;
+                                }
+                            }
+                            ui.add_space(4.0);
+                        }
+
+                        // Active floating text editor (primary id == 0 or selected extra block)
+                        let sel_id = self.selected_free_text_id;
+                        if sel_id == 0 {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.caption.free_text)
+                                    .desired_rows(3)
+                                    .desired_width(ui.available_width())
+                                    .hint_text("Type text and drag it anywhere on the video..."),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.add_sized([44.0, 18.0], egui::Label::new("Pos X"));
+                                let mut x_pct = self.caption.pos_x * 100.0;
+                                ui.spacing_mut().slider_width =
+                                    (ui.available_width() - 56.0).max(70.0);
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut x_pct, 0.0..=100.0)
+                                            .clamping(egui::SliderClamping::Never)
+                                            .show_value(false),
+                                    )
+                                    .changed()
+                                {
+                                    self.caption.pos_x = (x_pct / 100.0).clamp(-0.25, 1.25);
+                                }
+                                ui.monospace(format!("{:.0}%", x_pct));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_sized([44.0, 18.0], egui::Label::new("Pos Y"));
+                                let mut y_pct = self.caption.pos_y * 100.0;
+                                ui.spacing_mut().slider_width =
+                                    (ui.available_width() - 56.0).max(70.0);
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut y_pct, 0.0..=100.0)
+                                            .clamping(egui::SliderClamping::Never)
+                                            .show_value(false),
+                                    )
+                                    .changed()
+                                {
+                                    self.caption.pos_y = (y_pct / 100.0).clamp(-0.25, 1.25);
+                                }
+                                ui.monospace(format!("{:.0}%", y_pct));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_sized([44.0, 18.0], egui::Label::new("Rotate"));
+                                ui.spacing_mut().slider_width =
+                                    (ui.available_width() - 62.0).max(60.0);
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.caption.free_rotation_deg,
+                                        -180.0..=180.0,
+                                    )
+                                    .show_value(false),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut self.caption.free_rotation_deg)
+                                        .range(-360.0..=360.0)
+                                        .speed(1.0)
+                                        .fixed_decimals(0)
+                                        .suffix("°"),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Drag box, corners, or rotate handle on preview")
+                                        .size(10.5)
+                                        .color(theme::CYAN_BRIGHT),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("Center").clicked() {
+                                        self.caption.pos_x = 0.5;
+                                        self.caption.pos_y = 0.5;
+                                        self.caption.free_rotation_deg = 0.0;
+                                    }
+                                });
+                            });
+                        } else if let Some(it) = self
+                            .caption
+                            .extra_free_texts
+                            .iter_mut()
+                            .find(|i| i.id == sel_id)
+                        {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut it.text)
+                                    .desired_rows(3)
+                                    .desired_width(ui.available_width())
+                                    .hint_text("Type floating text..."),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.add_sized([44.0, 18.0], egui::Label::new("Pos X"));
+                                let mut x_pct = it.pos_x * 100.0;
+                                ui.spacing_mut().slider_width =
+                                    (ui.available_width() - 56.0).max(70.0);
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut x_pct, 0.0..=100.0)
+                                            .clamping(egui::SliderClamping::Never)
+                                            .show_value(false),
+                                    )
+                                    .changed()
+                                {
+                                    it.pos_x = (x_pct / 100.0).clamp(-0.25, 1.25);
+                                }
+                                ui.monospace(format!("{:.0}%", x_pct));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_sized([44.0, 18.0], egui::Label::new("Pos Y"));
+                                let mut y_pct = it.pos_y * 100.0;
+                                ui.spacing_mut().slider_width =
+                                    (ui.available_width() - 56.0).max(70.0);
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut y_pct, 0.0..=100.0)
+                                            .clamping(egui::SliderClamping::Never)
+                                            .show_value(false),
+                                    )
+                                    .changed()
+                                {
+                                    it.pos_y = (y_pct / 100.0).clamp(-0.25, 1.25);
+                                }
+                                ui.monospace(format!("{:.0}%", y_pct));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_sized([44.0, 18.0], egui::Label::new("Size"));
+                                ui.spacing_mut().slider_width =
+                                    (ui.available_width() - 62.0).max(60.0);
+                                ui.add(
+                                    egui::Slider::new(&mut it.size_scale, 0.3..=3.0)
+                                        .show_value(false),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut it.size_scale)
+                                        .range(0.1..=20.0)
+                                        .speed(0.05)
+                                        .fixed_decimals(2)
+                                        .suffix("x"),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_sized([44.0, 18.0], egui::Label::new("Rotate"));
+                                ui.spacing_mut().slider_width =
+                                    (ui.available_width() - 62.0).max(60.0);
+                                ui.add(
+                                    egui::Slider::new(&mut it.rotation_deg, -180.0..=180.0)
+                                        .show_value(false),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut it.rotation_deg)
+                                        .range(-360.0..=360.0)
+                                        .speed(1.0)
+                                        .fixed_decimals(0)
+                                        .suffix("°"),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Color");
+                                ui.color_edit_button_srgb(&mut it.text_color);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("Center").clicked() {
+                                        it.pos_x = 0.5;
+                                        it.pos_y = 0.5;
+                                        it.rotation_deg = 0.0;
+                                    }
+                                });
+                            });
+                        }
                     } else {
                         ui.label(RichText::new("Top Text").size(12.0));
                         ui.add(
@@ -6106,6 +6344,8 @@ impl ClipatronApp {
                         self.caption.top_text.clear();
                         self.caption.bottom_text.clear();
                         self.caption.free_text.clear();
+                        self.caption.extra_free_texts.clear();
+                        self.selected_free_text_id = 0;
                     }
                 });
             });
@@ -8141,14 +8381,81 @@ impl ClipatronApp {
                         }
                     }
 
-                    // 4b. Paint overlay selection outlines and interactive transform gizmos on top
+                    // 4b. Paint overlay & free-floating text selection outlines and interactive transform gizmos on top
+                    let has_free_text = self.caption_preview_mode == CaptionMode::OnContent
+                        && self.caption.free_position
+                        && !self.caption_floating_boxes.is_empty();
+                    let free_box_rect = |fb: &FloatingTextBox| -> egui::Rect {
+                        egui::Rect::from_center_size(
+                            egui::pos2(
+                                vid_rect.left() + fb.cx_norm * vid_rect.width(),
+                                vid_rect.top() + fb.cy_norm * vid_rect.height(),
+                            ),
+                            Vec2::new(
+                                (fb.w_norm * vid_rect.width()).max(22.0),
+                                (fb.h_norm * vid_rect.height()).max(18.0),
+                            ),
+                        )
+                    };
+
+                    enum FreeTextHover {
+                        None,
+                        RotateHandle(u64),
+                        ResizeCorner(u64, Vec2),
+                        Body(u64),
+                    }
+                    let mut free_text_hover = FreeTextHover::None;
+                    if has_free_text && !self.is_exporting() {
+                        if let Some(hp) = hover_pos {
+                            // 1) Check selected floating text block's rotate & corner resize handles first
+                            if let Some(fb) = self
+                                .caption_floating_boxes
+                                .iter()
+                                .find(|b| b.item_id == self.selected_free_text_id)
+                            {
+                                let r = free_box_rect(fb);
+                                let rot_pos = overlay_rotate_handle_pos(r, fb.rotation_deg, 22.0);
+                                if hp.distance(rot_pos) <= 11.0 {
+                                    free_text_hover = FreeTextHover::RotateHandle(fb.item_id);
+                                } else {
+                                    for c in overlay_rotated_corners(r, fb.rotation_deg) {
+                                        if hp.distance(c) <= 10.0 {
+                                            free_text_hover = FreeTextHover::ResizeCorner(
+                                                fb.item_id,
+                                                c - r.center(),
+                                            );
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            // 2) Otherwise hit-test floating text bodies front-to-back
+                            if matches!(free_text_hover, FreeTextHover::None) {
+                                for fb in self.caption_floating_boxes.iter().rev() {
+                                    let r = free_box_rect(fb);
+                                    if point_in_rotated_rect(hp, r, fb.rotation_deg) {
+                                        free_text_hover = FreeTextHover::Body(fb.item_id);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let hovered_free_text_id = match free_text_hover {
+                        FreeTextHover::RotateHandle(id)
+                        | FreeTextHover::ResizeCorner(id, _)
+                        | FreeTextHover::Body(id) => Some(id),
+                        FreeTextHover::None => None,
+                    };
+
                     if self.images_enabled && !self.is_exporting() {
                         for ov in &self.overlays {
                             if !ov.is_visible_at_in_clip(viewport_time, clip_end) {
                                 continue;
                             }
                             let is_selected = self.dragging_overlay_id == Some(ov.id)
-                                || self.selected_overlay_id == Some(ov.id);
+                                || (self.side_tab != SideTab::Text
+                                    && self.selected_overlay_id == Some(ov.id));
                             let is_hovered = hovered_overlay_id == Some(ov.id);
                             if !is_selected && !is_hovered {
                                 continue;
@@ -8177,7 +8484,35 @@ impl ClipatronApp {
                         }
                     }
 
-                    // 5. Interactive hit-test & drag-to-move/resize/rotate for image overlays and free-position text
+                    if has_free_text && !self.is_exporting() {
+                        for fb in &self.caption_floating_boxes {
+                            let is_selected = self.dragging_free_text_id == Some(fb.item_id)
+                                || (self.side_tab == SideTab::Text
+                                    && self.selected_free_text_id == fb.item_id);
+                            let is_hovered = hovered_free_text_id == Some(fb.item_id);
+                            if !is_selected && !is_hovered {
+                                continue;
+                            }
+                            let r = free_box_rect(fb);
+                            let stroke_col = if is_selected {
+                                theme::VIOLET
+                            } else {
+                                Color32::from_rgba_unmultiplied(196, 156, 255, 185)
+                            };
+                            paint_overlay_transform_gizmo(
+                                &painter,
+                                r,
+                                fb.rotation_deg,
+                                is_selected,
+                                stroke_col,
+                                22.0,
+                                5.0,
+                                5.5,
+                            );
+                        }
+                    }
+
+                    // 5. Interactive hit-test & drag-to-move/resize/rotate for image overlays and free-floating text
                     let has_visible_images = self.images_enabled
                         && self
                             .overlays
@@ -8197,104 +8532,218 @@ impl ClipatronApp {
 
                         if drag_resp.drag_started() {
                             self.dragging_overlay_id = None;
-                            self.dragging_free_text = false;
+                            self.dragging_free_text_id = None;
                             if let Some(pos) = ctx.input(|i| {
                                 i.pointer.press_origin().or_else(|| i.pointer.interact_pos())
                             }) {
-                                let mut hit_ov: Option<(u64, OverlayDragMode)> = None;
-                                if self.images_enabled {
-                                    // 1) Check selected overlay's rotate & resize handles first
-                                    if let Some(sel_id) = self.selected_overlay_id {
-                                        if let Some(ov) = self.overlays.iter().find(|o| {
-                                            o.id == sel_id
-                                                && o.is_visible_at_in_clip(viewport_time, clip_end)
-                                        }) {
-                                            let (lx, ty, dw, dh) = ov.rect_in_canvas(
-                                                vid_rect.width(),
-                                                vid_rect.height(),
-                                            );
-                                            let r = egui::Rect::from_min_size(
-                                                egui::pos2(
-                                                    vid_rect.left() + lx,
-                                                    vid_rect.top() + ty,
-                                                ),
-                                                Vec2::new(dw, dh),
-                                            );
+                                let norm_x = (pos.x - vid_rect.left()) / vid_rect.width().max(1.0);
+                                let norm_y = (pos.y - vid_rect.top()) / vid_rect.height().max(1.0);
+
+                                // Helper closure to hit-test floating text blocks (handles first, then bodies)
+                                let hit_test_free_text = |pos: egui::Pos2| -> Option<(u64, OverlayDragMode)> {
+                                    if !has_free_text {
+                                        return None;
+                                    }
+                                    let get_block_props = |id: u64| -> Option<(f32, f32, f32, f32)> {
+                                        if id == 0 {
+                                            Some((
+                                                self.caption.pos_x,
+                                                self.caption.pos_y,
+                                                self.caption.size_scale,
+                                                self.caption.free_rotation_deg,
+                                            ))
+                                        } else {
+                                            self.caption
+                                                .extra_free_texts
+                                                .iter()
+                                                .find(|it| it.id == id)
+                                                .map(|it| {
+                                                    (
+                                                        it.pos_x,
+                                                        it.pos_y,
+                                                        it.size_scale,
+                                                        it.rotation_deg,
+                                                    )
+                                                })
+                                        }
+                                    };
+                                    // 1) Selected block handles
+                                    if let Some(fb) = self
+                                        .caption_floating_boxes
+                                        .iter()
+                                        .find(|b| b.item_id == self.selected_free_text_id)
+                                    {
+                                        if let Some((_, _, orig_scale, orig_rot)) =
+                                            get_block_props(fb.item_id)
+                                        {
+                                            let r = free_box_rect(fb);
                                             let center = r.center();
-                                            let rot_pos =
-                                                overlay_rotate_handle_pos(r, ov.rotation_deg, 22.0);
+                                            let rot_pos = overlay_rotate_handle_pos(
+                                                r,
+                                                fb.rotation_deg,
+                                                22.0,
+                                            );
                                             if pos.distance(rot_pos) <= 11.0 {
-                                                hit_ov = Some((
-                                                    ov.id,
+                                                return Some((
+                                                    fb.item_id,
                                                     OverlayDragMode::Rotate {
-                                                        orig_rot_deg: ov.rotation_deg,
+                                                        orig_rot_deg: orig_rot,
                                                         start_angle_rad: (pos - center).angle(),
                                                     },
                                                 ));
-                                            } else {
-                                                let corners =
-                                                    overlay_rotated_corners(r, ov.rotation_deg);
-                                                if corners.iter().any(|c| pos.distance(*c) <= 10.0) {
+                                            }
+                                            if overlay_rotated_corners(r, fb.rotation_deg)
+                                                .iter()
+                                                .any(|c| pos.distance(*c) <= 10.0)
+                                            {
+                                                return Some((
+                                                    fb.item_id,
+                                                    OverlayDragMode::Resize {
+                                                        orig_scale,
+                                                        orig_dist_px: (pos - center)
+                                                            .length()
+                                                            .max(4.0),
+                                                    },
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    // 2) Any floating text block body front-to-back
+                                    for fb in self.caption_floating_boxes.iter().rev() {
+                                        let r = free_box_rect(fb);
+                                        if point_in_rotated_rect(pos, r, fb.rotation_deg) {
+                                            if let Some((px, py, _, _)) =
+                                                get_block_props(fb.item_id)
+                                            {
+                                                return Some((
+                                                    fb.item_id,
+                                                    OverlayDragMode::Move {
+                                                        grab_offset: (norm_x - px, norm_y - py),
+                                                    },
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    None
+                                };
+
+                                // Check floating text first (it renders on top of image overlays!)
+                                let hit_ft = hit_test_free_text(pos);
+                                if let Some((ft_id, mode)) = hit_ft {
+                                    self.dragging_free_text_id = Some(ft_id);
+                                    self.selected_free_text_id = ft_id;
+                                    self.free_text_drag_mode = mode;
+                                } else {
+                                    let mut hit_ov: Option<(u64, OverlayDragMode)> = None;
+                                    if self.images_enabled {
+                                        // 1) Check selected overlay's rotate & resize handles first
+                                        if let Some(sel_id) = self.selected_overlay_id {
+                                            if let Some(ov) = self.overlays.iter().find(|o| {
+                                                o.id == sel_id
+                                                    && o.is_visible_at_in_clip(
+                                                        viewport_time,
+                                                        clip_end,
+                                                    )
+                                            }) {
+                                                let (lx, ty, dw, dh) = ov.rect_in_canvas(
+                                                    vid_rect.width(),
+                                                    vid_rect.height(),
+                                                );
+                                                let r = egui::Rect::from_min_size(
+                                                    egui::pos2(
+                                                        vid_rect.left() + lx,
+                                                        vid_rect.top() + ty,
+                                                    ),
+                                                    Vec2::new(dw, dh),
+                                                );
+                                                let center = r.center();
+                                                let rot_pos = overlay_rotate_handle_pos(
+                                                    r,
+                                                    ov.rotation_deg,
+                                                    22.0,
+                                                );
+                                                if pos.distance(rot_pos) <= 11.0 {
                                                     hit_ov = Some((
                                                         ov.id,
-                                                        OverlayDragMode::Resize {
-                                                            orig_scale: ov.scale,
-                                                            orig_dist_px: (pos - center)
-                                                                .length()
-                                                                .max(4.0),
+                                                        OverlayDragMode::Rotate {
+                                                            orig_rot_deg: ov.rotation_deg,
+                                                            start_angle_rad: (pos - center).angle(),
                                                         },
                                                     ));
+                                                } else {
+                                                    let corners = overlay_rotated_corners(
+                                                        r,
+                                                        ov.rotation_deg,
+                                                    );
+                                                    if corners
+                                                        .iter()
+                                                        .any(|c| pos.distance(*c) <= 10.0)
+                                                    {
+                                                        hit_ov = Some((
+                                                            ov.id,
+                                                            OverlayDragMode::Resize {
+                                                                orig_scale: ov.scale,
+                                                                orig_dist_px: (pos - center)
+                                                                    .length()
+                                                                    .max(4.0),
+                                                            },
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        // 2) Otherwise hit-test visible overlay bodies front-to-back
+                                        if hit_ov.is_none() && vid_rect.contains(pos) {
+                                            for ov in self.overlays.iter().rev() {
+                                                if !ov.is_visible_at_in_clip(
+                                                    viewport_time,
+                                                    clip_end,
+                                                ) {
+                                                    continue;
+                                                }
+                                                let (lx, ty, dw, dh) = ov.rect_in_canvas(
+                                                    vid_rect.width(),
+                                                    vid_rect.height(),
+                                                );
+                                                let r = egui::Rect::from_min_size(
+                                                    egui::pos2(
+                                                        vid_rect.left() + lx,
+                                                        vid_rect.top() + ty,
+                                                    ),
+                                                    Vec2::new(dw, dh),
+                                                );
+                                                if point_in_rotated_rect(pos, r, ov.rotation_deg) {
+                                                    hit_ov = Some((
+                                                        ov.id,
+                                                        OverlayDragMode::Move {
+                                                            grab_offset: (
+                                                                norm_x - ov.pos_x,
+                                                                norm_y - ov.pos_y,
+                                                            ),
+                                                        },
+                                                    ));
+                                                    break;
                                                 }
                                             }
                                         }
                                     }
 
-                                    // 2) Otherwise hit-test visible overlay bodies front-to-back
-                                    if hit_ov.is_none() && vid_rect.contains(pos) {
-                                        for ov in self.overlays.iter().rev() {
-                                            if !ov.is_visible_at_in_clip(viewport_time, clip_end) {
-                                                continue;
-                                            }
-                                            let (lx, ty, dw, dh) = ov.rect_in_canvas(
-                                                vid_rect.width(),
-                                                vid_rect.height(),
-                                            );
-                                            let r = egui::Rect::from_min_size(
-                                                egui::pos2(
-                                                    vid_rect.left() + lx,
-                                                    vid_rect.top() + ty,
-                                                ),
-                                                Vec2::new(dw, dh),
-                                            );
-                                            if point_in_rotated_rect(pos, r, ov.rotation_deg) {
-                                                let norm_x = (pos.x - vid_rect.left())
-                                                    / vid_rect.width().max(1.0);
-                                                let norm_y = (pos.y - vid_rect.top())
-                                                    / vid_rect.height().max(1.0);
-                                                hit_ov = Some((
-                                                    ov.id,
-                                                    OverlayDragMode::Move {
-                                                        grab_offset: (
-                                                            norm_x - ov.pos_x,
-                                                            norm_y - ov.pos_y,
-                                                        ),
-                                                    },
-                                                ));
-                                                break;
-                                            }
-                                        }
+                                    if let Some((id, mode)) = hit_ov {
+                                        self.dragging_overlay_id = Some(id);
+                                        self.selected_overlay_id = Some(id);
+                                        self.overlay_drag_mode = mode;
+                                    } else if self.caption_preview_mode == CaptionMode::OnContent
+                                        && self.caption.free_position
+                                        && vid_rect.contains(pos)
+                                    {
+                                        // Dragging anywhere on empty canvas while in Free Floating mode repositions selected text directly
+                                        self.dragging_free_text_id =
+                                            Some(self.selected_free_text_id);
+                                        self.free_text_drag_mode = OverlayDragMode::Move {
+                                            grab_offset: (0.0, 0.0),
+                                        };
                                     }
-                                }
-
-                                if let Some((id, mode)) = hit_ov {
-                                    self.dragging_overlay_id = Some(id);
-                                    self.selected_overlay_id = Some(id);
-                                    self.overlay_drag_mode = mode;
-                                } else if self.caption_preview_mode == CaptionMode::OnContent
-                                    && self.caption.free_position
-                                    && vid_rect.contains(pos)
-                                {
-                                    self.dragging_free_text = true;
                                 }
                             }
                         }
@@ -8304,9 +8753,9 @@ impl ClipatronApp {
                                 if vid_rect.width() > 1.0 && vid_rect.height() > 1.0 {
                                     let norm_x = (pos.x - vid_rect.left()) / vid_rect.width();
                                     let norm_y = (pos.y - vid_rect.top()) / vid_rect.height();
+                                    let shift_held = ctx.input(|i| i.modifiers.shift);
 
                                     if let Some(drag_id) = self.dragging_overlay_id {
-                                        let shift_held = ctx.input(|i| i.modifiers.shift);
                                         if let Some(ov) =
                                             self.overlays.iter_mut().find(|o| o.id == drag_id)
                                         {
@@ -8368,56 +8817,130 @@ impl ClipatronApp {
                                                 }
                                             }
                                         }
-                                    } else if self.dragging_free_text {
-                                        self.caption.pos_x = norm_x.clamp(0.0, 1.0);
-                                        self.caption.pos_y = norm_y.clamp(0.0, 1.0);
-
-                                        let cx = vid_rect.left()
-                                            + self.caption.pos_x * vid_rect.width();
-                                        let cy = vid_rect.top()
-                                            + self.caption.pos_y * vid_rect.height();
-                                        let cross = Stroke::new(1.4_f32, theme::CYAN);
-                                        painter.line_segment(
-                                            [egui::pos2(cx - 10.0, cy), egui::pos2(cx + 10.0, cy)],
-                                            cross,
-                                        );
-                                        painter.line_segment(
-                                            [egui::pos2(cx, cy - 10.0), egui::pos2(cx, cy + 10.0)],
-                                            cross,
-                                        );
-                                        ctx.set_cursor_icon(egui::CursorIcon::Move);
+                                    } else if let Some(ft_id) = self.dragging_free_text_id {
+                                        let target: Option<(&mut f32, &mut f32, &mut f32, &mut f32)> =
+                                            if ft_id == 0 {
+                                                Some((
+                                                    &mut self.caption.pos_x,
+                                                    &mut self.caption.pos_y,
+                                                    &mut self.caption.size_scale,
+                                                    &mut self.caption.free_rotation_deg,
+                                                ))
+                                            } else {
+                                                self.caption
+                                                    .extra_free_texts
+                                                    .iter_mut()
+                                                    .find(|it| it.id == ft_id)
+                                                    .map(|it| {
+                                                        (
+                                                            &mut it.pos_x,
+                                                            &mut it.pos_y,
+                                                            &mut it.size_scale,
+                                                            &mut it.rotation_deg,
+                                                        )
+                                                    })
+                                            };
+                                        if let Some((px, py, sc, rot)) = target {
+                                            let center = egui::pos2(
+                                                vid_rect.left() + *px * vid_rect.width(),
+                                                vid_rect.top() + *py * vid_rect.height(),
+                                            );
+                                            match self.free_text_drag_mode {
+                                                OverlayDragMode::Move { grab_offset } => {
+                                                    *px = (norm_x - grab_offset.0)
+                                                        .clamp(-0.25, 1.25);
+                                                    *py = (norm_y - grab_offset.1)
+                                                        .clamp(-0.25, 1.25);
+                                                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                                                }
+                                                OverlayDragMode::Resize {
+                                                    orig_scale,
+                                                    orig_dist_px,
+                                                } => {
+                                                    let cur_dist = (pos - center).length().max(2.0);
+                                                    *sc = (orig_scale * (cur_dist / orig_dist_px))
+                                                        .clamp(0.2, 12.0);
+                                                    ctx.set_cursor_icon(resize_cursor_for_delta(
+                                                        pos - center,
+                                                    ));
+                                                    paint_transform_hud_badge(
+                                                        &painter,
+                                                        pos + Vec2::new(14.0, -14.0),
+                                                        &format!("{:.2}x", *sc),
+                                                    );
+                                                }
+                                                OverlayDragMode::Rotate {
+                                                    orig_rot_deg,
+                                                    start_angle_rad,
+                                                } => {
+                                                    let cur_angle = (pos - center).angle();
+                                                    let delta_deg =
+                                                        (cur_angle - start_angle_rad).to_degrees();
+                                                    let mut deg =
+                                                        normalize_deg_signed(orig_rot_deg + delta_deg);
+                                                    if shift_held {
+                                                        deg = normalize_deg_signed(
+                                                            (deg / 15.0).round() * 15.0,
+                                                        );
+                                                    }
+                                                    *rot = deg;
+                                                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                                                    let badge = if shift_held {
+                                                        format!("{:.0}° (snap)", *rot)
+                                                    } else {
+                                                        format!("{:.1}°", *rot)
+                                                    };
+                                                    paint_transform_hud_badge(
+                                                        &painter,
+                                                        pos + Vec2::new(14.0, -14.0),
+                                                        &badge,
+                                                    );
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
                         } else if drag_resp.drag_stopped() {
                             self.dragging_overlay_id = None;
-                            self.dragging_free_text = false;
+                            self.dragging_free_text_id = None;
                         } else if drag_resp.clicked() {
-                            if let Some(ov_id) = hovered_overlay_id {
+                            if let Some(ft_id) = hovered_free_text_id {
+                                self.selected_free_text_id = ft_id;
+                                self.side_tab = SideTab::Text;
+                            } else if let Some(ov_id) = hovered_overlay_id {
                                 self.selected_overlay_id = Some(ov_id);
                                 self.side_tab = SideTab::Images;
                             } else if hover_pos.is_some_and(|p| vid_rect.contains(p)) {
                                 self.player.toggle_play_pause(ctx);
                             }
                         } else if drag_resp.hovered() {
-                            match viewport_hover {
-                                ViewportHover::RotateHandle(_) => {
+                            match free_text_hover {
+                                FreeTextHover::RotateHandle(_) | FreeTextHover::Body(_) => {
                                     ctx.set_cursor_icon(egui::CursorIcon::Grab);
                                 }
-                                ViewportHover::ResizeCorner(_, delta) => {
+                                FreeTextHover::ResizeCorner(_, delta) => {
                                     ctx.set_cursor_icon(resize_cursor_for_delta(delta));
                                 }
-                                ViewportHover::Body(_) => {
-                                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
-                                }
-                                ViewportHover::None => {
-                                    if self.caption_preview_mode == CaptionMode::OnContent
-                                        && self.caption.free_position
-                                        && hover_pos.is_some_and(|p| vid_rect.contains(p))
-                                    {
-                                        ctx.set_cursor_icon(egui::CursorIcon::Move);
+                                FreeTextHover::None => match viewport_hover {
+                                    ViewportHover::RotateHandle(_) => {
+                                        ctx.set_cursor_icon(egui::CursorIcon::Grab);
                                     }
-                                }
+                                    ViewportHover::ResizeCorner(_, delta) => {
+                                        ctx.set_cursor_icon(resize_cursor_for_delta(delta));
+                                    }
+                                    ViewportHover::Body(_) => {
+                                        ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                                    }
+                                    ViewportHover::None => {
+                                        if self.caption_preview_mode == CaptionMode::OnContent
+                                            && self.caption.free_position
+                                            && hover_pos.is_some_and(|p| vid_rect.contains(p))
+                                        {
+                                            ctx.set_cursor_icon(egui::CursorIcon::Move);
+                                        }
+                                    }
+                                },
                             }
                         }
                     } else {
@@ -9630,7 +10153,7 @@ impl ClipatronApp {
                                 }
                             }
                         } else if self.batch_dragging_free_text {
-                            next_free_text_pos = Some((nx.clamp(0.0, 1.0), ny.clamp(0.0, 1.0)));
+                            next_free_text_pos = Some((nx.clamp(-0.25, 1.25), ny.clamp(-0.25, 1.25)));
                         }
                     }
                 }
@@ -9677,14 +10200,25 @@ impl ClipatronApp {
             }
         }
         if let Some((nx, ny)) = next_free_text_pos {
-            if self.batch_edit_per_item {
-                if let Some(cap) = &mut self.batch_items[item_idx].custom_caption {
+            let apply_ft = |cap: &mut CaptionConfig, sel_id: u64, nx: f32, ny: f32| {
+                if sel_id == 0 {
+                    cap.pos_x = nx;
+                    cap.pos_y = ny;
+                } else if let Some(it) = cap.extra_free_texts.iter_mut().find(|i| i.id == sel_id) {
+                    it.pos_x = nx;
+                    it.pos_y = ny;
+                } else {
                     cap.pos_x = nx;
                     cap.pos_y = ny;
                 }
+            };
+            let sel_id = self.selected_free_text_id;
+            if self.batch_edit_per_item {
+                if let Some(cap) = &mut self.batch_items[item_idx].custom_caption {
+                    apply_ft(cap, sel_id, nx, ny);
+                }
             } else {
-                self.caption.pos_x = nx;
-                self.caption.pos_y = ny;
+                apply_ft(&mut self.caption, sel_id, nx, ny);
             }
         }
     }
