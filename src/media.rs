@@ -249,10 +249,11 @@ pub fn probe_media(
         .output()
         .map_err(|err| format!("Could not run ffprobe (is FFmpeg installed?): {err}"))?;
 
+    let webp_fallback = || probe_webp_media_fallback(path, source.clone(), title.clone(), is_remote);
+
     if !output.status.success() {
         // Older FFmpeg builds (e.g. 6.x) cannot demux animated WebP; fall back to pure-Rust WebP decoder.
-        if let Some(info) = probe_webp_media_fallback(path, source.clone(), title.clone(), is_remote)
-        {
+        if let Some(info) = webp_fallback() {
             return Ok(info);
         }
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -267,18 +268,22 @@ pub fn probe_media(
     let parsed: FfprobeOutput = serde_json::from_slice(&output.stdout)
         .map_err(|err| format!("Failed to parse ffprobe output: {err}"))?;
 
-    let video_stream = parsed
-        .streams
-        .iter()
-        .find(|s| {
-            s.codec_type.as_deref() == Some("video")
-                && s.disposition.as_ref().and_then(|d| d.attached_pic).unwrap_or(0) == 0
-        })
-        .ok_or_else(|| "No video stream found in this file.".to_string())?;
+    let Some(video_stream) = parsed.streams.iter().find(|s| {
+        s.codec_type.as_deref() == Some("video")
+            && s.disposition.as_ref().and_then(|d| d.attached_pic).unwrap_or(0) == 0
+    }) else {
+        if let Some(info) = webp_fallback() {
+            return Ok(info);
+        }
+        return Err("No video stream found in this file.".to_string());
+    };
 
     let width = video_stream.width.unwrap_or(0);
     let height = video_stream.height.unwrap_or(0);
     if width == 0 || height == 0 {
+        if let Some(info) = webp_fallback() {
+            return Ok(info);
+        }
         return Err("Video stream has invalid dimensions.".to_string());
     }
 
