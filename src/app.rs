@@ -9,6 +9,9 @@ use eframe::egui::{
 };
 use tempfile::TempDir;
 
+use crate::anim_export::{
+    start_anim_export, AnimAdvancedSettings, AnimExportRequest, AnimFormat, LoopMode,
+};
 use crate::caption::{
     compute_dynamic_font_px, render_caption_image, BuiltinFont, CaptionConfig, CaptionMode,
     FontCatalog, FontChoice,
@@ -38,6 +41,12 @@ enum BannerState {
 enum SideTab {
     Export,
     Text,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportKind {
+    Video,
+    AnimatedImage,
 }
 
 struct ExportStatus {
@@ -89,9 +98,13 @@ pub struct ClipatronApp {
 
     // Export settings & state
     available_encoders: AvailableEncoders,
+    export_kind: ExportKind,
     export_codec: CodecPreset,
     export_quality: QualityPreset,
     export_advanced: AdvancedExportSettings,
+    anim_format: AnimFormat,
+    anim_quality: QualityPreset,
+    anim_advanced: AnimAdvancedSettings,
     export_speed_input: String,
     export_resolution: ResolutionPreset,
     export_custom_w_input: String,
@@ -127,6 +140,10 @@ impl ClipatronApp {
             default_quality,
             &available_encoders,
         );
+        let default_anim_format = AnimFormat::Gif;
+        let default_anim_quality = QualityPreset::High;
+        let default_anim_advanced =
+            AnimAdvancedSettings::from_preset(default_anim_format, default_anim_quality, 24.0);
 
         Self {
             source_input: String::new(),
@@ -160,9 +177,13 @@ impl ClipatronApp {
             caption_preview_mode: CaptionMode::Off,
             caption_preview_font_px: 0.0,
             available_encoders,
+            export_kind: ExportKind::Video,
             export_codec: default_codec,
             export_quality: default_quality,
             export_advanced: default_advanced,
+            anim_format: default_anim_format,
+            anim_quality: default_anim_quality,
+            anim_advanced: default_anim_advanced,
             export_speed_input: "1.0".to_string(),
             export_resolution: ResolutionPreset::Original,
             export_custom_w_input: String::new(),
@@ -360,7 +381,8 @@ impl ClipatronApp {
             );
             return;
         }
-        if self.export_web_optimize
+        if self.export_kind == ExportKind::Video
+            && self.export_web_optimize
             && self.export_codec != CodecPreset::Ffv1
             && self.parsed_target_mb().is_none()
         {
@@ -370,7 +392,20 @@ impl ClipatronApp {
             return;
         }
 
-        let ext = self.export_codec.extension();
+        let (ext, title, filter_label) = match self.export_kind {
+            ExportKind::Video => {
+                let ext = self.export_codec.extension();
+                (ext, "Export Clipped Video".to_string(), format!("{} Video", ext.to_uppercase()))
+            }
+            ExportKind::AnimatedImage => {
+                let ext = self.anim_format.extension();
+                (
+                    ext,
+                    format!("Export {}", self.anim_format.label()),
+                    format!("{} Image", self.anim_format.short_name()),
+                )
+            }
+        };
         let default_name = self.build_default_export_filename(ext);
         let initial_dir = self
             .last_export_dir
@@ -387,9 +422,9 @@ impl ClipatronApp {
 
         thread::spawn(move || {
             let mut dialog = rfd::FileDialog::new()
-                .set_title("Export Clipped Video")
+                .set_title(&title)
                 .set_file_name(&default_name)
-                .add_filter(format!("{} Video", ext.to_uppercase()), &[ext])
+                .add_filter(&filter_label, &[ext])
                 .add_filter("All Files", &["*"]);
             if let Some(dir) = initial_dir {
                 if dir.is_dir() {
@@ -436,7 +471,10 @@ impl ClipatronApp {
             return;
         };
 
-        let expected_ext = self.export_codec.extension();
+        let expected_ext = match self.export_kind {
+            ExportKind::Video => self.export_codec.extension(),
+            ExportKind::AnimatedImage => self.anim_format.extension(),
+        };
         if output_path.extension().is_none() {
             output_path.set_extension(expected_ext);
         }
@@ -448,42 +486,69 @@ impl ClipatronApp {
         let custom_width = self.export_custom_w_input.trim().parse::<u32>().ok();
         let custom_height = self.export_custom_h_input.trim().parse::<u32>().ok();
         let speed = self.parsed_speed().unwrap_or(1.0);
-        let target_size_mb = if self.export_web_optimize && self.export_codec != CodecPreset::Ffv1 {
-            self.parsed_target_mb()
-        } else {
-            None
-        };
+        let work_dir = self.next_job_dir("export");
 
-        let request = ExportRequest {
-            media,
-            output_path,
-            start_secs: self.trim_start_secs,
-            end_secs: self.trim_end_secs,
-            speed,
-            codec: self.export_codec,
-            advanced: self.export_advanced.clone(),
-            resolution: self.export_resolution,
-            custom_width,
-            custom_height,
-            audio_track: self.player.selected_audio_track(),
-            subtitle_track: self.player.selected_subtitle_track(),
-            caption: self.caption.clone(),
-            web_optimize: self.export_web_optimize,
-            target_size_mb,
-        };
-
-        let pass_dir = self.next_job_dir("export");
         self.export_status = Some(ExportStatus {
             message: "Starting export...".to_string(),
             progress: 0.0,
         });
         self.banner = BannerState::Hidden;
-        self.active_export = Some(start_export(
-            request,
-            self.available_encoders.clone(),
-            pass_dir,
-            ctx.clone(),
-        ));
+
+        match self.export_kind {
+            ExportKind::Video => {
+                let target_size_mb =
+                    if self.export_web_optimize && self.export_codec != CodecPreset::Ffv1 {
+                        self.parsed_target_mb()
+                    } else {
+                        None
+                    };
+                let request = ExportRequest {
+                    media,
+                    output_path,
+                    start_secs: self.trim_start_secs,
+                    end_secs: self.trim_end_secs,
+                    speed,
+                    codec: self.export_codec,
+                    advanced: self.export_advanced.clone(),
+                    resolution: self.export_resolution,
+                    custom_width,
+                    custom_height,
+                    audio_track: self.player.selected_audio_track(),
+                    subtitle_track: self.player.selected_subtitle_track(),
+                    caption: self.caption.clone(),
+                    web_optimize: self.export_web_optimize,
+                    target_size_mb,
+                };
+                self.active_export = Some(start_export(
+                    request,
+                    self.available_encoders.clone(),
+                    work_dir,
+                    ctx.clone(),
+                ));
+            }
+            ExportKind::AnimatedImage => {
+                let request = AnimExportRequest {
+                    media,
+                    output_path,
+                    start_secs: self.trim_start_secs,
+                    end_secs: self.trim_end_secs,
+                    speed,
+                    format: self.anim_format,
+                    advanced: self.anim_advanced.clone(),
+                    resolution: self.export_resolution,
+                    custom_width,
+                    custom_height,
+                    subtitle_track: self.player.selected_subtitle_track(),
+                    caption: self.caption.clone(),
+                };
+                self.active_export = Some(start_anim_export(
+                    request,
+                    self.available_encoders.clone(),
+                    work_dir,
+                    ctx.clone(),
+                ));
+            }
+        }
     }
 
     fn cancel_export(&mut self) {
@@ -1235,10 +1300,36 @@ impl ClipatronApp {
                                     .size(12.0)
                                     .color(Color32::from_rgb(154, 163, 178)),
                             );
-                            ui.add_space(8.0);
+                            ui.add_space(6.0);
 
-                            // Codec selector
+                            // Output kind switcher: Video | Animated Image (GIF / WebP / AVIF / APNG)
                             ui.add_enabled_ui(!exporting, |ui| {
+                                ui.horizontal(|ui| {
+                                    let is_vid = self.export_kind == ExportKind::Video;
+                                    let is_anim = self.export_kind == ExportKind::AnimatedImage;
+                                    if ui
+                                        .selectable_label(is_vid, RichText::new("Video").strong())
+                                        .clicked()
+                                    {
+                                        self.export_kind = ExportKind::Video;
+                                    }
+                                    if ui
+                                        .selectable_label(
+                                            is_anim,
+                                            RichText::new("GIF / WebP / AVIF / APNG").strong(),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.export_kind = ExportKind::AnimatedImage;
+                                    }
+                                });
+                                ui.add_space(6.0);
+
+                                if self.export_kind == ExportKind::AnimatedImage {
+                                    self.render_anim_export_controls(ui);
+                                }
+
+                                if self.export_kind == ExportKind::Video {
                                 let prev_codec = self.export_codec;
                                 let prev_quality = self.export_quality;
 
@@ -1559,10 +1650,11 @@ impl ClipatronApp {
                                             }
                                         });
                                 });
+                                } // end Video codec/quality block
 
                                 ui.add_space(6.0);
 
-                                // Speed multiplier
+                                // Speed multiplier (shared by Video and Animated Image)
                                 ui.horizontal(|ui| {
                                     ui.add_sized([74.0, 22.0], egui::Label::new("Speed"));
                                     let speed_ok = self.parsed_speed().is_some();
@@ -1625,6 +1717,7 @@ impl ClipatronApp {
                                     });
                                 }
 
+                                if self.export_kind == ExportKind::Video {
                                 ui.add_space(10.0);
 
                                 // Optimize for web posting + target file size
@@ -1708,6 +1801,7 @@ impl ClipatronApp {
                                             }
                                         });
                                 }
+                                } // end Video web_optimize block
                             });
 
                             ui.add_space(10.0);
@@ -1716,23 +1810,26 @@ impl ClipatronApp {
 
                             // ---- INCLUDED TRACKS SUMMARY ----
                             ui.label(
-                                RichText::new("INCLUDED TRACKS")
+                                RichText::new("INCLUDED")
                                     .strong()
                                     .size(12.0)
                                     .color(Color32::from_rgb(154, 163, 178)),
                             );
                             ui.add_space(4.0);
 
-                            let audio_desc = self
-                                .player
-                                .media_info()
-                                .and_then(|m| {
-                                    self.player
-                                        .selected_audio_track()
-                                        .and_then(|i| m.audio_tracks.get(i))
-                                        .map(|t| t.label())
-                                })
-                                .unwrap_or_else(|| "None".to_string());
+                            let audio_desc = if self.export_kind == ExportKind::AnimatedImage {
+                                "None (animated image)".to_string()
+                            } else {
+                                self.player
+                                    .media_info()
+                                    .and_then(|m| {
+                                        self.player
+                                            .selected_audio_track()
+                                            .and_then(|i| m.audio_tracks.get(i))
+                                            .map(|t| t.label())
+                                    })
+                                    .unwrap_or_else(|| "None".to_string())
+                            };
                             let sub_desc = self
                                 .player
                                 .media_info()
@@ -1803,6 +1900,14 @@ impl ClipatronApp {
                                     self.cancel_export();
                                 }
                             } else {
+                                let format_available = match self.export_kind {
+                                    ExportKind::Video => {
+                                        self.export_codec.is_available(&self.available_encoders)
+                                    }
+                                    ExportKind::AnimatedImage => {
+                                        self.anim_format.is_available(&self.available_encoders)
+                                    }
+                                };
                                 let can_export = has_media
                                     && !self.is_loading()
                                     && self.save_dialog_rx.is_none()
@@ -1810,12 +1915,19 @@ impl ClipatronApp {
                                     && self.trim_end_valid
                                     && self.trim_end_secs > self.trim_start_secs + 0.05
                                     && self.parsed_speed().is_some()
-                                    && self.export_codec.is_available(&self.available_encoders);
+                                    && format_available;
+
+                                let btn_label = match self.export_kind {
+                                    ExportKind::Video => "Export Video...".to_string(),
+                                    ExportKind::AnimatedImage => {
+                                        format!("Export {}...", self.anim_format.short_name())
+                                    }
+                                };
 
                                 let export_btn = ui.add_enabled(
                                     can_export,
                                     egui::Button::new(
-                                        RichText::new("Export Video...")
+                                        RichText::new(btn_label)
                                             .strong()
                                             .size(14.0)
                                             .color(Color32::WHITE),
@@ -1830,6 +1942,380 @@ impl ClipatronApp {
                         });
                     });
             });
+    }
+
+    fn render_anim_export_controls(&mut self, ui: &mut egui::Ui) {
+        let prev_fmt = self.anim_format;
+        let prev_q = self.anim_quality;
+
+        // Format selector: GIF (gifski) | Animated WebP | Animated AVIF | APNG
+        ui.horizontal(|ui| {
+            ui.add_sized([74.0, 22.0], egui::Label::new("Format"));
+            egui::ComboBox::from_id_salt("anim_format_combo")
+                .width(ui.available_width())
+                .selected_text(self.anim_format.label())
+                .show_ui(ui, |ui| {
+                    for fmt in AnimFormat::ALL {
+                        let avail = fmt.is_available(&self.available_encoders);
+                        let label = if avail {
+                            fmt.label().to_string()
+                        } else {
+                            format!("{} (unavailable)", fmt.label())
+                        };
+                        ui.add_enabled_ui(avail, |ui| {
+                            ui.selectable_value(&mut self.anim_format, fmt, label);
+                        });
+                    }
+                });
+        });
+
+        ui.add_space(6.0);
+
+        // Quality preset selector
+        ui.horizontal(|ui| {
+            ui.add_sized([74.0, 22.0], egui::Label::new("Quality"));
+            egui::ComboBox::from_id_salt("anim_quality_combo")
+                .width(ui.available_width())
+                .selected_text(self.anim_quality.label())
+                .show_ui(ui, |ui| {
+                    for q in QualityPreset::ALL {
+                        ui.selectable_value(&mut self.anim_quality, q, q.label());
+                    }
+                });
+        });
+
+        if self.anim_format != prev_fmt || self.anim_quality != prev_q {
+            let keep_fps = self.anim_advanced.fps.clamp(1.0, self.anim_format.max_fps());
+            let keep_loop = self.anim_advanced.loop_mode;
+            let keep_pp = self.anim_advanced.ping_pong;
+            self.anim_advanced =
+                AnimAdvancedSettings::from_preset(self.anim_format, self.anim_quality, keep_fps);
+            self.anim_advanced.loop_mode = keep_loop;
+            self.anim_advanced.ping_pong = keep_pp;
+        }
+
+        let preset_defaults = AnimAdvancedSettings::from_preset(
+            self.anim_format,
+            self.anim_quality,
+            self.anim_advanced.fps,
+        );
+        let is_modified = self.anim_advanced != preset_defaults;
+
+        // Live summary badge
+        ui.add_space(4.0);
+        Frame::new()
+            .fill(Color32::from_rgb(20, 23, 30))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 44, 56)))
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                let mut text = self
+                    .anim_advanced
+                    .summary(self.anim_format, &self.available_encoders);
+                if is_modified {
+                    text.push_str("  (custom)");
+                }
+                ui.label(
+                    RichText::new(text)
+                        .monospace()
+                        .size(11.0)
+                        .color(Color32::from_rgb(162, 186, 224)),
+                );
+            });
+
+        ui.add_space(6.0);
+
+        // FPS control
+        let max_fps = self.anim_format.max_fps();
+        ui.horizontal(|ui| {
+            ui.add_sized([74.0, 20.0], egui::Label::new("FPS"));
+            ui.add(
+                egui::DragValue::new(&mut self.anim_advanced.fps)
+                    .range(1.0..=max_fps)
+                    .speed(0.5)
+                    .fixed_decimals(0),
+            );
+            for preset in [12.0, 15.0, 24.0, 30.0] {
+                if ui.small_button(format!("{preset:.0}")).clicked() {
+                    self.anim_advanced.fps = preset;
+                }
+            }
+            if ui
+                .small_button("Src")
+                .on_hover_text("Match source video FPS (capped to format max)")
+                .clicked()
+            {
+                self.anim_advanced.fps = self.player.fps().clamp(1.0, max_fps).round();
+            }
+        });
+
+        ui.add_space(4.0);
+
+        // Loop mode + Ping-Pong bounce
+        ui.horizontal(|ui| {
+            ui.add_sized([74.0, 20.0], egui::Label::new("Loop"));
+            let mut loop_choice = match self.anim_advanced.loop_mode {
+                LoopMode::Infinite => 0,
+                LoopMode::Once => 1,
+                LoopMode::Count(_) => 2,
+            };
+            egui::ComboBox::from_id_salt("anim_loop_combo")
+                .width(96.0)
+                .selected_text(self.anim_advanced.loop_mode.label())
+                .show_ui(ui, |ui| {
+                    if ui.selectable_value(&mut loop_choice, 0, "Infinite").clicked() {
+                        self.anim_advanced.loop_mode = LoopMode::Infinite;
+                    }
+                    if ui.selectable_value(&mut loop_choice, 1, "Play Once").clicked() {
+                        self.anim_advanced.loop_mode = LoopMode::Once;
+                    }
+                    if ui.selectable_value(&mut loop_choice, 2, "Custom...").clicked() {
+                        if !matches!(self.anim_advanced.loop_mode, LoopMode::Count(_)) {
+                            self.anim_advanced.loop_mode = LoopMode::Count(3);
+                        }
+                    }
+                });
+            if let LoopMode::Count(ref mut n) = self.anim_advanced.loop_mode {
+                ui.add(egui::DragValue::new(n).range(2..=100).suffix("×"));
+            }
+        });
+
+        ui.checkbox(
+            &mut self.anim_advanced.ping_pong,
+            "Ping-Pong (bounce forward & reverse)",
+        );
+
+        ui.add_space(4.0);
+
+        // Format-specific Advanced Options dropdown
+        egui::CollapsingHeader::new(
+            RichText::new(if is_modified {
+                "Advanced Format Options (modified)"
+            } else {
+                "Advanced Format Options"
+            })
+            .size(12.0),
+        )
+        .default_open(false)
+        .show(ui, |ui| {
+            Frame::new()
+                .fill(Color32::from_rgb(22, 25, 32))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 48, 60)))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    match self.anim_format {
+                        AnimFormat::Gif => {
+                            ui.horizontal(|ui| {
+                                ui.add_sized([82.0, 18.0], egui::Label::new("Quality"));
+                                ui.add(
+                                    egui::DragValue::new(&mut self.anim_advanced.gif_quality)
+                                        .range(1..=100),
+                                );
+                                ui.label(
+                                    RichText::new("(1–100)")
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(130, 138, 154)),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_sized([82.0, 18.0], egui::Label::new("Motion Q"));
+                                ui.add(
+                                    egui::DragValue::new(
+                                        &mut self.anim_advanced.gif_motion_quality,
+                                    )
+                                    .range(1..=100),
+                                )
+                                .on_hover_text("Lower values compress motion smear more aggressively");
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_sized([82.0, 18.0], egui::Label::new("Lossy Q"));
+                                ui.add(
+                                    egui::DragValue::new(
+                                        &mut self.anim_advanced.gif_lossy_quality,
+                                    )
+                                    .range(1..=100),
+                                );
+                            });
+                            ui.checkbox(
+                                &mut self.anim_advanced.gif_fast,
+                                "Fast mode (~3× faster, lower palette quality)",
+                            );
+                            ui.checkbox(
+                                &mut self.anim_advanced.gif_extra_effort,
+                                "Extra effort (slower, maximum quality)",
+                            );
+                        }
+                        AnimFormat::WebP => {
+                            ui.checkbox(&mut self.anim_advanced.webp_lossless, "Lossless WebP");
+                            ui.horizontal(|ui| {
+                                ui.add_sized([82.0, 18.0], egui::Label::new("Quality"));
+                                ui.add(
+                                    egui::DragValue::new(&mut self.anim_advanced.webp_quality)
+                                        .range(0..=100),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_sized([82.0, 18.0], egui::Label::new("Compression"));
+                                ui.add(
+                                    egui::DragValue::new(
+                                        &mut self.anim_advanced.webp_compression_level,
+                                    )
+                                    .range(0..=6),
+                                )
+                                .on_hover_text("0 = fastest, 6 = smallest file");
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_sized([82.0, 18.0], egui::Label::new("Preset"));
+                                egui::ComboBox::from_id_salt("webp_preset_combo")
+                                    .width(ui.available_width())
+                                    .selected_text(&self.anim_advanced.webp_preset)
+                                    .show_ui(ui, |ui| {
+                                        for p in [
+                                            "default", "picture", "photo", "drawing", "icon",
+                                            "text",
+                                        ] {
+                                            ui.selectable_value(
+                                                &mut self.anim_advanced.webp_preset,
+                                                p.to_string(),
+                                                p,
+                                            );
+                                        }
+                                    });
+                            });
+                        }
+                        AnimFormat::Avif => {
+                            ui.checkbox(&mut self.anim_advanced.avif_lossless, "Lossless AVIF");
+                            ui.add_enabled_ui(!self.anim_advanced.avif_lossless, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.add_sized([82.0, 18.0], egui::Label::new("CRF"));
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.anim_advanced.avif_crf)
+                                            .range(0..=63),
+                                    )
+                                    .on_hover_text("Lower = higher quality, larger file");
+                                });
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_sized([82.0, 18.0], egui::Label::new("Preset"));
+                                egui::ComboBox::from_id_salt("avif_preset_combo")
+                                    .width(ui.available_width())
+                                    .selected_text(&self.anim_advanced.avif_preset)
+                                    .show_ui(ui, |ui| {
+                                        for p in [
+                                            "2", "3", "4", "5", "6", "7", "8", "9", "10", "11",
+                                            "12",
+                                        ] {
+                                            ui.selectable_value(
+                                                &mut self.anim_advanced.avif_preset,
+                                                p.to_string(),
+                                                p,
+                                            );
+                                        }
+                                    });
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_sized([82.0, 18.0], egui::Label::new("Pix Fmt"));
+                                egui::ComboBox::from_id_salt("avif_pixfmt_combo")
+                                    .width(ui.available_width())
+                                    .selected_text(&self.anim_advanced.avif_pix_fmt)
+                                    .show_ui(ui, |ui| {
+                                        for fmt in ["yuv420p", "yuv420p10le"] {
+                                            ui.selectable_value(
+                                                &mut self.anim_advanced.avif_pix_fmt,
+                                                fmt.to_string(),
+                                                fmt,
+                                            );
+                                        }
+                                    });
+                            });
+                        }
+                        AnimFormat::Apng => {
+                            ui.checkbox(
+                                &mut self.anim_advanced.apng_lossless_rgb24,
+                                "Full 24-bit Lossless RGB",
+                            );
+                            ui.add_enabled_ui(!self.anim_advanced.apng_lossless_rgb24, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.add_sized([82.0, 18.0], egui::Label::new("Max Colors"));
+                                    ui.add(
+                                        egui::DragValue::new(
+                                            &mut self.anim_advanced.apng_palette_colors,
+                                        )
+                                        .range(16..=256),
+                                    );
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.add_sized([82.0, 18.0], egui::Label::new("Dither"));
+                                    egui::ComboBox::from_id_salt("apng_dither_combo")
+                                        .width(ui.available_width())
+                                        .selected_text(&self.anim_advanced.apng_dither)
+                                        .show_ui(ui, |ui| {
+                                            for d in [
+                                                "sierra2_4a",
+                                                "floyd_steinberg",
+                                                "bayer",
+                                                "none",
+                                            ] {
+                                                ui.selectable_value(
+                                                    &mut self.anim_advanced.apng_dither,
+                                                    d.to_string(),
+                                                    d,
+                                                );
+                                            }
+                                        });
+                                });
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_sized([82.0, 18.0], egui::Label::new("Predictor"));
+                                egui::ComboBox::from_id_salt("apng_pred_combo")
+                                    .width(ui.available_width())
+                                    .selected_text(&self.anim_advanced.apng_pred)
+                                    .show_ui(ui, |ui| {
+                                        for p in ["mixed", "paeth", "avg", "up", "sub", "none"] {
+                                            ui.selectable_value(
+                                                &mut self.anim_advanced.apng_pred,
+                                                p.to_string(),
+                                                p,
+                                            );
+                                        }
+                                    });
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_sized([82.0, 18.0], egui::Label::new("Compression"));
+                                ui.add(
+                                    egui::DragValue::new(
+                                        &mut self.anim_advanced.apng_compression_level,
+                                    )
+                                    .range(0..=9),
+                                );
+                            });
+                        }
+                    }
+
+                    if self.anim_format != AnimFormat::Gif {
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new("Extra FFmpeg args")
+                                .size(11.0)
+                                .color(Color32::from_rgb(154, 163, 178)),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.anim_advanced.extra_args)
+                                .desired_width(ui.available_width())
+                                .font(egui::TextStyle::Monospace)
+                                .hint_text("Optional extra FFmpeg flags"),
+                        );
+                    }
+
+                    if is_modified {
+                        ui.add_space(4.0);
+                        if ui.small_button("Reset to Preset Defaults").clicked() {
+                            self.anim_advanced = preset_defaults;
+                        }
+                    }
+                });
+        });
     }
 
     fn render_text_editor_controls(

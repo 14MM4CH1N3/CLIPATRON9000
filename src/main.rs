@@ -1,3 +1,4 @@
+mod anim_export;
 mod app;
 mod caption;
 mod export;

@@ -694,8 +694,8 @@ pub enum ExportEvent {
 }
 
 pub struct ExportHandle {
-    cancel_flag: Arc<AtomicBool>,
-    receiver: mpsc::Receiver<ExportEvent>,
+    pub(crate) cancel_flag: Arc<AtomicBool>,
+    pub(crate) receiver: mpsc::Receiver<ExportEvent>,
 }
 
 impl ExportHandle {
@@ -744,7 +744,7 @@ pub fn start_export(
 }
 
 #[derive(Debug)]
-enum ExportError {
+pub(crate) enum ExportError {
     Cancelled,
     Message(String),
 }
@@ -1282,7 +1282,7 @@ fn append_audio_encoder_args(
     }
 }
 
-fn extract_meaningful_ffmpeg_error(stderr: &str) -> String {
+pub(crate) fn extract_meaningful_ffmpeg_error(stderr: &str) -> String {
     let useful: Vec<&str> = stderr
         .lines()
         .map(str::trim)
@@ -1322,7 +1322,7 @@ fn extract_meaningful_ffmpeg_error(stderr: &str) -> String {
     }
 }
 
-fn run_ffmpeg_with_progress(
+pub(crate) fn run_ffmpeg_with_progress(
     cmd: &mut Command,
     expected_duration_secs: f64,
     progress_offset: f32,
