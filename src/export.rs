@@ -1104,9 +1104,7 @@ pub(crate) fn prepare_visual_layers(
 
     let mut specs: Vec<LayerSpec> = Vec::new();
     for ov in overlays {
-        if !ov.enabled
-            || (ov.opacity <= 0.005 && ov.keyframes.iter().all(|k| k.opacity <= 0.005))
-        {
+        if !ov.enabled || !ov.has_any_visible_opacity() {
             continue;
         }
         let window = if ov.has_custom_timing() {

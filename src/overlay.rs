@@ -44,6 +44,116 @@ impl OverlayTransformKind {
             OverlayTransformKind::Fade => "Opacity / Fade",
         }
     }
+
+    pub fn short_tag(self) -> &'static str {
+        match self {
+            OverlayTransformKind::Rotate => "Rot",
+            OverlayTransformKind::Move => "Move",
+            OverlayTransformKind::Scale => "Scale",
+            OverlayTransformKind::Fade => "Fade",
+        }
+    }
+}
+
+/// A tracked, individually toggleable/editable/removable timed transform applied to an overlay.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayTransformEffect {
+    pub id: u64,
+    pub kind: OverlayTransformKind,
+    pub enabled: bool,
+    pub from_secs: f64,
+    pub to_secs: f64,
+    pub start_a: f32,
+    pub start_b: f32,
+    pub end_a: f32,
+    pub end_b: f32,
+}
+
+impl OverlayTransformEffect {
+    pub fn summary(&self) -> String {
+        match self.kind {
+            OverlayTransformKind::Rotate => {
+                format!("Rotate {:.0}° → {:.0}°", self.start_a, self.end_a)
+            }
+            OverlayTransformKind::Move => format!(
+                "Move ({:.0}%,{:.0}%) → ({:.0}%,{:.0}%)",
+                self.start_a * 100.0,
+                self.start_b * 100.0,
+                self.end_a * 100.0,
+                self.end_b * 100.0
+            ),
+            OverlayTransformKind::Scale => format!(
+                "Scale {:.0}% → {:.0}%",
+                self.start_a * 100.0,
+                self.end_a * 100.0
+            ),
+            OverlayTransformKind::Fade => format!(
+                "Fade {:.0}% → {:.0}%",
+                self.start_a * 100.0,
+                self.end_a * 100.0
+            ),
+        }
+    }
+}
+
+/// Apply all enabled tracked `OverlayTransformEffect`s onto `pose` at timeline timestamp `t_secs`.
+/// Multiple transforms on different channels stack cleanly, and multiple transforms on the same
+/// channel chain chronologically by `from_secs`.
+pub fn apply_transform_effects_to_pose(
+    pose: &mut EvaluatedOverlayPose,
+    transforms: &[OverlayTransformEffect],
+    t_secs: f64,
+    min_scale: f32,
+    max_scale: f32,
+) {
+    for kind in OverlayTransformKind::ALL {
+        let mut active: Vec<&OverlayTransformEffect> = transforms
+            .iter()
+            .filter(|tr| tr.enabled && tr.kind == kind)
+            .collect();
+        if active.is_empty() {
+            continue;
+        }
+        active.sort_by(|a, b| {
+            a.from_secs
+                .partial_cmp(&b.from_secs)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        let (val_a, val_b) = if t_secs <= active[0].from_secs {
+            (active[0].start_a, active[0].start_b)
+        } else {
+            // Find the latest transform that has started at or before `t_secs`
+            let mut chosen = active[0];
+            for tr in &active {
+                if t_secs >= tr.from_secs {
+                    chosen = tr;
+                } else {
+                    break;
+                }
+            }
+            if t_secs >= chosen.to_secs {
+                (chosen.end_a, chosen.end_b)
+            } else {
+                let span = (chosen.to_secs - chosen.from_secs).max(1e-6);
+                let u = ((t_secs - chosen.from_secs) / span).clamp(0.0, 1.0) as f32;
+                (
+                    chosen.start_a + (chosen.end_a - chosen.start_a) * u,
+                    chosen.start_b + (chosen.end_b - chosen.start_b) * u,
+                )
+            }
+        };
+
+        match kind {
+            OverlayTransformKind::Rotate => pose.rotation_deg = val_a.clamp(-1440.0, 1440.0),
+            OverlayTransformKind::Move => {
+                pose.pos_x = val_a.clamp(-0.25, 1.25);
+                pose.pos_y = val_b.clamp(-0.25, 1.25);
+            }
+            OverlayTransformKind::Scale => pose.scale = val_a.clamp(min_scale, max_scale),
+            OverlayTransformKind::Fade => pose.opacity = val_a.clamp(0.0, 1.0),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -276,6 +386,7 @@ pub struct ImageOverlay {
     pub start_secs: Option<f64>, // None = visible from start of clip
     pub end_secs: Option<f64>,   // None = visible until end of clip selection
     pub keyframes: Vec<OverlayKeyframe>,
+    pub applied_transforms: Vec<OverlayTransformEffect>,
     pub fade_in_secs: f64,
     pub fade_out_secs: f64,
     pub image: Arc<RgbaImage>,
@@ -311,6 +422,7 @@ impl ImageOverlay {
             start_secs: None,
             end_secs: None,
             keyframes: Vec::new(),
+            applied_transforms: Vec::new(),
             fade_in_secs: 0.0,
             fade_out_secs: 0.0,
             image: Arc::new(rgba),
@@ -366,6 +478,7 @@ impl ImageOverlay {
                     start_secs: None,
                     end_secs: None,
                     keyframes: Vec::new(),
+                    applied_transforms: Vec::new(),
                     fade_in_secs: 0.0,
                     fade_out_secs: 0.0,
                     image: first,
@@ -407,6 +520,7 @@ impl ImageOverlay {
             start_secs: None,
             end_secs: None,
             keyframes: Vec::new(),
+            applied_transforms: Vec::new(),
             fade_in_secs: 0.0,
             fade_out_secs: 0.0,
             image: Arc::new(rgba),
@@ -502,11 +616,18 @@ impl ImageOverlay {
 
     /// Whether this image overlay should be shown at video timestamp `t_secs`,
     /// where unspecified `end_secs` defaults to `clip_end_secs`.
+    pub fn has_any_visible_opacity(&self) -> bool {
+        self.opacity > 0.005
+            || self.keyframes.iter().any(|k| k.opacity > 0.005)
+            || self.applied_transforms.iter().any(|t| {
+                t.enabled
+                    && t.kind == OverlayTransformKind::Fade
+                    && (t.start_a > 0.005 || t.end_a > 0.005)
+            })
+    }
+
     pub fn is_visible_at_in_clip(&self, t_secs: f64, clip_end_secs: f64) -> bool {
-        if !self.enabled {
-            return false;
-        }
-        if self.opacity <= 0.005 && self.keyframes.iter().all(|k| k.opacity <= 0.005) {
+        if !self.enabled || !self.has_any_visible_opacity() {
             return false;
         }
         if let Some(s) = self.start_secs {
@@ -569,16 +690,38 @@ impl ImageOverlay {
     }
 
     pub fn has_motion_animation(&self) -> bool {
-        self.keyframes.len() >= 2 || self.fade_in_secs > 0.005 || self.fade_out_secs > 0.005
+        self.keyframes.len() >= 2
+            || self.applied_transforms.iter().any(|t| t.enabled)
+            || self.fade_in_secs > 0.005
+            || self.fade_out_secs > 0.005
+    }
+
+    /// Summary tags of all active effects/transforms on this overlay (for layer list badges).
+    pub fn active_effect_tags(&self) -> Vec<&'static str> {
+        let mut tags: Vec<&'static str> = Vec::new();
+        for tr in &self.applied_transforms {
+            if tr.enabled {
+                let tag = tr.kind.short_tag();
+                if !tags.contains(&tag) {
+                    tags.push(tag);
+                }
+            }
+        }
+        if self.keyframes.len() >= 2 && !tags.contains(&"KF") {
+            tags.push("KF");
+        }
+        if (self.fade_in_secs > 0.005 || self.fade_out_secs > 0.005) && !tags.contains(&"Fade") {
+            tags.push("Fade");
+        }
+        tags
     }
 
     pub fn upsert_keyframe(&mut self, kf: OverlayKeyframe) {
         upsert_keyframe_in(&mut self.keyframes, kf);
     }
 
-    /// Apply a targeted timed transform (`from_secs` -> `to_secs`) to a single channel
-    /// (Rotate, Move, Scale, or Opacity/Fade) while preserving all other channels and existing
-    /// transforms on other properties so multiple timed transforms stack cleanly.
+    /// Add a tracked, individually toggleable/removable timed transform (`from_secs` -> `to_secs`)
+    /// to this image or video overlay. Multiple transforms stack cleanly without overwriting each other.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_timed_transform(
         &mut self,
@@ -589,31 +732,29 @@ impl ImageOverlay {
         start_b: f32,
         end_a: f32,
         end_b: f32,
-        clip_start_secs: f64,
-        clip_end_secs: f64,
+        _clip_start_secs: f64,
+        _clip_end_secs: f64,
     ) {
-        let base = EvaluatedOverlayPose {
-            pos_x: self.pos_x,
-            pos_y: self.pos_y,
-            scale: self.scale,
-            rotation_deg: self.rotation_deg,
-            opacity: self.opacity,
-        };
-        apply_timed_transform_to_keyframes(
-            base,
-            &mut self.keyframes,
+        let t0 = from_secs.max(0.0);
+        let t1 = to_secs.max(t0 + 0.05);
+        let next_id = self
+            .applied_transforms
+            .iter()
+            .map(|t| t.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        self.applied_transforms.push(OverlayTransformEffect {
+            id: next_id,
             kind,
-            from_secs,
-            to_secs,
+            enabled: true,
+            from_secs: t0,
+            to_secs: t1,
             start_a,
             start_b,
             end_a,
             end_b,
-            0.05,
-            4.0,
-            clip_start_secs,
-            clip_end_secs,
-        );
+        });
     }
 
     /// Evaluate animated `(pos_x, pos_y, scale, rotation_deg, opacity)` at timeline timestamp `t_secs`.
@@ -623,7 +764,8 @@ impl ImageOverlay {
         clip_start_secs: f64,
         clip_end_secs: f64,
     ) -> EvaluatedOverlayPose {
-        evaluate_keyframes_pose(
+        // 1) Base pose + manual keyframes (without fade_in/fade_out yet)
+        let mut pose = evaluate_keyframes_pose(
             EvaluatedOverlayPose {
                 pos_x: self.pos_x,
                 pos_y: self.pos_y,
@@ -632,14 +774,34 @@ impl ImageOverlay {
                 opacity: self.opacity,
             },
             &self.keyframes,
-            self.fade_in_secs,
-            self.fade_out_secs,
+            0.0,
+            0.0,
             self.start_secs,
             self.end_secs,
             t_secs,
             clip_start_secs,
             clip_end_secs,
-        )
+        );
+        // 2) Stack all enabled tracked timed transforms on top
+        apply_transform_effects_to_pose(&mut pose, &self.applied_transforms, t_secs, 0.05, 4.0);
+        // 3) Apply optional Fade-In / Fade-Out envelope
+        let ov_start = self.start_secs.unwrap_or(clip_start_secs);
+        let ov_end = self
+            .end_secs
+            .or_else(|| (clip_end_secs > 0.0).then_some(clip_end_secs));
+        let mut fade = 1.0_f32;
+        if self.fade_in_secs > 0.005 {
+            let dt = (t_secs - ov_start).max(0.0);
+            fade = fade.min((dt / self.fade_in_secs).clamp(0.0, 1.0) as f32);
+        }
+        if self.fade_out_secs > 0.005 {
+            if let Some(e) = ov_end {
+                let dt = (e - t_secs).max(0.0);
+                fade = fade.min((dt / self.fade_out_secs).clamp(0.0, 1.0) as f32);
+            }
+        }
+        pose.opacity = (pose.opacity * fade).clamp(0.0, 1.0);
+        pose
     }
 }
 
@@ -1516,6 +1678,7 @@ fn load_video_overlay(id: u64, name: String, path: PathBuf) -> Result<ImageOverl
         start_secs: None,
         end_secs: None,
         keyframes: Vec::new(),
+        applied_transforms: Vec::new(),
         fade_in_secs: 0.0,
         fade_out_secs: 0.0,
         image: first,
@@ -1736,5 +1899,50 @@ mod tests {
             render_keyframed_overlay_apng(&ov, 200, 120, 0.0, 1.0, 1.0, &apng).expect("apng");
         assert!(fps >= 10.0);
         assert!(std::fs::metadata(&apng).expect("meta").len() > 200);
+
+        // Verify tracked applied_transforms stack, toggle, and remove cleanly
+        let mut tracked = ImageOverlay::from_rgba_image(
+            2,
+            "sticker.png".to_string(),
+            PathBuf::from("sticker.png"),
+            RgbaImage::from_pixel(24, 24, Rgba([255, 255, 0, 255])),
+        );
+        tracked.apply_timed_transform(
+            OverlayTransformKind::Rotate,
+            1.0,
+            3.0,
+            0.0,
+            0.0,
+            360.0,
+            0.0,
+            0.0,
+            4.0,
+        );
+        tracked.apply_timed_transform(
+            OverlayTransformKind::Fade,
+            2.0,
+            4.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            4.0,
+        );
+        assert_eq!(tracked.applied_transforms.len(), 2);
+        assert_eq!(tracked.active_effect_tags(), vec!["Rot", "Fade"]);
+        let p_mid2 = tracked.evaluate_pose_at(2.0, 0.0, 4.0);
+        assert!((p_mid2.rotation_deg - 180.0).abs() < 1e-3);
+        assert!((p_mid2.opacity - 1.0).abs() < 1e-3);
+        let p_late = tracked.evaluate_pose_at(3.0, 0.0, 4.0);
+        assert!((p_late.rotation_deg - 360.0).abs() < 1e-3);
+        assert!((p_late.opacity - 0.5).abs() < 1e-3);
+
+        // Toggle Rotate OFF -> rotation returns to base 0°, Fade stays active!
+        tracked.applied_transforms[0].enabled = false;
+        assert_eq!(tracked.active_effect_tags(), vec!["Fade"]);
+        let p_disabled = tracked.evaluate_pose_at(3.0, 0.0, 4.0);
+        assert!((p_disabled.rotation_deg - 0.0).abs() < 1e-3);
+        assert!((p_disabled.opacity - 0.5).abs() < 1e-3);
     }
 }

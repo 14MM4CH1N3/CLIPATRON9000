@@ -3390,6 +3390,18 @@ impl ClipatronApp {
                 k.rotation_deg.to_bits().hash(&mut h);
                 k.opacity.to_bits().hash(&mut h);
             }
+            o.applied_transforms.len().hash(&mut h);
+            for tr in &o.applied_transforms {
+                tr.id.hash(&mut h);
+                tr.kind.hash(&mut h);
+                tr.enabled.hash(&mut h);
+                tr.from_secs.to_bits().hash(&mut h);
+                tr.to_secs.to_bits().hash(&mut h);
+                tr.start_a.to_bits().hash(&mut h);
+                tr.start_b.to_bits().hash(&mut h);
+                tr.end_a.to_bits().hash(&mut h);
+                tr.end_b.to_bits().hash(&mut h);
+            }
             o.audio_enabled.hash(&mut h);
             o.audio_volume.to_bits().hash(&mut h);
             o.audio_pitch_semitones.to_bits().hash(&mut h);
@@ -4647,9 +4659,9 @@ impl ClipatronApp {
     fn render_export_panel(&mut self, ctx: &egui::Context) {
         egui::SidePanel::right("export_panel")
             .resizable(true)
-            .default_width(316.0)
-            .min_width(280.0)
-            .max_width(430.0)
+            .default_width(340.0)
+            .min_width(296.0)
+            .max_width(480.0)
             .frame(
                 Frame::new()
                     .fill(theme::BG_VOID)
@@ -6863,15 +6875,22 @@ impl ClipatronApp {
                                 overlay_audio_dirty = true;
                             }
 
-                            let short_name = if self.overlays[rev_i].name.len() > 16 {
-                                format!("{}…", &self.overlays[rev_i].name[..15])
-                            } else {
-                                self.overlays[rev_i].name.clone()
-                            };
+                            let short_name = truncate_middle(&self.overlays[rev_i].name, 14);
                             let label_resp = ui.selectable_label(
                                 is_selected,
-                                RichText::new(short_name).size(12.0),
+                                RichText::new(short_name).size(11.5),
                             );
+                            let fx_lines: Vec<String> = self.overlays[rev_i]
+                                .applied_transforms
+                                .iter()
+                                .filter(|t| t.enabled)
+                                .map(|t| format!("• {} ({:.2}s–{:.2}s)", t.summary(), t.from_secs, t.to_secs))
+                                .collect();
+                            let fx_tip_suffix = if fx_lines.is_empty() {
+                                String::new()
+                            } else {
+                                format!("\nApplied transforms:\n{}", fx_lines.join("\n"))
+                            };
                             let hover_tip = if self.overlays[rev_i].is_video {
                                 let aud = if !self.overlays[rev_i].has_audio {
                                     "no audio"
@@ -6881,7 +6900,7 @@ impl ClipatronApp {
                                     "audio muted"
                                 };
                                 format!(
-                                    "{}\nVideo overlay ({}×{} • {:.2}s • {:.2}x • {aud})",
+                                    "{}\nVideo overlay ({}×{} • {:.2}s • {:.2}x • {aud}){fx_tip_suffix}",
                                     self.overlays[rev_i].path.display(),
                                     self.overlays[rev_i].src_width,
                                     self.overlays[rev_i].src_height,
@@ -6890,14 +6909,14 @@ impl ClipatronApp {
                                 )
                             } else if self.overlays[rev_i].is_animated_image() {
                                 format!(
-                                    "{}\nAnimated ({} frames • {:.2}s loop • {:.2}x)",
+                                    "{}\nAnimated ({} frames • {:.2}s loop • {:.2}x){fx_tip_suffix}",
                                     self.overlays[rev_i].path.display(),
                                     self.overlays[rev_i].anim_frames.len(),
                                     self.overlays[rev_i].anim_duration_secs,
                                     self.overlays[rev_i].playback_speed,
                                 )
                             } else {
-                                self.overlays[rev_i].path.display().to_string()
+                                format!("{}{fx_tip_suffix}", self.overlays[rev_i].path.display())
                             };
                             if label_resp.on_hover_text(hover_tip).clicked() {
                                 self.selected_overlay_id = Some(ov_id);
@@ -6905,9 +6924,9 @@ impl ClipatronApp {
                             if self.overlays[rev_i].is_video {
                                 let badge = if self.overlays[rev_i].has_audio {
                                     if self.overlays[rev_i].audio_enabled {
-                                        "VID+AUD"
+                                        "VID+A"
                                     } else {
-                                        "VID MUTE"
+                                        "VID"
                                     }
                                 } else {
                                     "VID"
@@ -6919,15 +6938,15 @@ impl ClipatronApp {
                                 } else {
                                     theme::TEXT_SECONDARY
                                 };
-                                ui.label(RichText::new(badge).monospace().size(9.5).color(col));
+                                ui.label(RichText::new(badge).monospace().size(9.0).color(col));
                             } else if self.overlays[rev_i].is_animated_image() {
                                 ui.label(
                                     RichText::new(format!(
-                                        "ANIM {}f",
+                                        "{}f",
                                         self.overlays[rev_i].anim_frames.len()
                                     ))
                                     .monospace()
-                                    .size(9.5)
+                                    .size(9.0)
                                     .color(theme::EMERALD_BRIGHT),
                                 );
                             }
@@ -6935,7 +6954,7 @@ impl ClipatronApp {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui
                                     .small_button("×")
-                                    .on_hover_text("Remove image")
+                                    .on_hover_text("Remove overlay")
                                     .clicked()
                                 {
                                     remove_idx = Some(rev_i);
@@ -6956,6 +6975,31 @@ impl ClipatronApp {
                                 }
                             });
                         });
+                        // Compact per-overlay applied effects tracker badge strip
+                        let active_tags = self.overlays[rev_i].active_effect_tags();
+                        if !active_tags.is_empty() {
+                            let enabled_tr_cnt = self.overlays[rev_i]
+                                .applied_transforms
+                                .iter()
+                                .filter(|t| t.enabled)
+                                .count();
+                            let count_note = if enabled_tr_cnt > 0 {
+                                format!(" ({enabled_tr_cnt})")
+                            } else {
+                                String::new()
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "FX{count_note}: {}",
+                                        active_tags.join(" • ")
+                                    ))
+                                    .monospace()
+                                    .size(9.5)
+                                    .color(theme::VIOLET),
+                                );
+                            });
+                        }
                     });
                 ui.add_space(3.0);
             }
@@ -7001,17 +7045,18 @@ impl ClipatronApp {
                     theme::well_frame().show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new(&ov.name)
+                                    RichText::new(truncate_middle(&ov.name, 20))
                                         .strong()
                                         .size(12.0)
                                         .color(Color32::from_rgb(210, 222, 244)),
-                                );
+                                )
+                                .on_hover_text(ov.path.display().to_string());
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(
                                         RichText::new(format!(
                                             "{}×{}",
-                                            ov.image.width(),
-                                            ov.image.height()
+                                            ov.src_width.max(ov.image.width()),
+                                            ov.src_height.max(ov.image.height())
                                         ))
                                         .monospace()
                                         .size(10.5)
@@ -7266,9 +7311,15 @@ impl ClipatronApp {
                                                 }
                                             });
                                             ui.horizontal(|ui| {
-                                                ui.add_sized([50.0, 18.0], egui::Label::new("Pitch"));
+                                                ui.add_sized([46.0, 18.0], egui::Label::new("Pitch"));
+                                                let reset_reserve = if ov.audio_pitch_semitones.abs() > 0.05 {
+                                                    26.0
+                                                } else {
+                                                    0.0
+                                                };
                                                 ui.spacing_mut().slider_width =
-                                                    (ui.available_width() - 90.0).max(52.0);
+                                                    (ui.available_width() - 78.0 - reset_reserve)
+                                                        .max(46.0);
                                                 let psl = ui.add(
                                                     egui::Slider::new(
                                                         &mut ov.audio_pitch_semitones,
@@ -7317,7 +7368,7 @@ impl ClipatronApp {
                                 ui.separator();
                                 ui.add_space(4.0);
 
-                                // ANIMATION: Timed Transforms ("Rotate / Move / Scale / Fade from X to Y") + Editable Keyframes
+                                // ANIMATION: Timed Transforms ("Rotate / Move / Scale / Fade from X to Y") + Tracked Effects List
                                 ui.label(
                                     RichText::new("TIMED TRANSFORMS & ANIMATION")
                                         .monospace()
@@ -7326,7 +7377,7 @@ impl ClipatronApp {
                                         .color(theme::VIOLET),
                                 );
                                 ui.add_space(3.0);
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label("Fade In");
                                     ui.add(
                                         egui::DragValue::new(&mut ov.fade_in_secs)
@@ -7336,7 +7387,7 @@ impl ClipatronApp {
                                             .max_decimals(2),
                                     )
                                     .on_hover_text("Smoothly fade overlay in from transparent");
-                                    ui.label("Fade Out");
+                                    ui.label("Out");
                                     ui.add(
                                         egui::DragValue::new(&mut ov.fade_out_secs)
                                             .range(0.0..=30.0)
@@ -7353,316 +7404,420 @@ impl ClipatronApp {
                                 let clip_s = self.trim_start_secs;
                                 let clip_e = self.trim_end_secs.max(clip_s + 0.1);
 
-                                // Quick "Transform from X time to Y time" builder (works on images AND overlayed videos!)
-                                theme::well_frame().show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new("APPLY TRANSFORM (FROM X → Y)")
+                                // Tracked list of applied transforms on this overlay (toggleable, editable, removable!)
+                                if !ov.applied_transforms.is_empty() {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "APPLIED TRANSFORMS ({})",
+                                                ov.applied_transforms.len()
+                                            ))
                                             .monospace()
                                             .strong()
                                             .size(9.5)
                                             .color(theme::CYAN),
-                                    );
-                                    ui.add_space(2.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        for k in OverlayTransformKind::ALL {
-                                            ui.selectable_value(&mut self.ov_xf_kind, k, k.label());
-                                        }
-                                    });
-                                    ui.add_space(3.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new("From").size(11.0));
-                                        ui.add(
-                                            egui::DragValue::new(&mut self.ov_xf_from_secs)
-                                                .range(0.0..=dur_max)
-                                                .speed(0.05)
-                                                .suffix("s")
-                                                .max_decimals(2),
                                         );
-                                        if ui
-                                            .small_button("Now")
-                                            .on_hover_text("Set From time to current playhead")
-                                            .clicked()
-                                        {
-                                            self.ov_xf_from_secs = play_t;
-                                            if self.ov_xf_to_secs <= self.ov_xf_from_secs + 0.05 {
-                                                self.ov_xf_to_secs =
-                                                    (play_t + 2.0).min(dur_max);
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if ui
+                                                .small_button("Clear")
+                                                .on_hover_text("Remove all applied transforms on this overlay")
+                                                .clicked()
+                                            {
+                                                ov.applied_transforms.clear();
                                             }
-                                        }
-                                        ui.label(RichText::new("To").size(11.0));
-                                        ui.add(
-                                            egui::DragValue::new(&mut self.ov_xf_to_secs)
-                                                .range(0.0..=dur_max)
-                                                .speed(0.05)
-                                                .suffix("s")
-                                                .max_decimals(2),
-                                        );
-                                        if ui
-                                            .small_button("Now")
-                                            .on_hover_text("Set To time to current playhead")
-                                            .clicked()
-                                        {
-                                            self.ov_xf_to_secs = play_t.max(self.ov_xf_from_secs + 0.05);
-                                        }
+                                        });
                                     });
                                     ui.add_space(2.0);
-
-                                    match self.ov_xf_kind {
-                                        OverlayTransformKind::Rotate => {
-                                            ui.horizontal(|ui| {
-                                                ui.label(RichText::new("Angle").size(11.0));
-                                                ui.add(
-                                                    egui::DragValue::new(&mut self.ov_xf_start_rot)
-                                                        .range(-1440.0..=1440.0)
-                                                        .speed(2.0)
-                                                        .suffix("°")
-                                                        .max_decimals(0),
-                                                );
-                                                ui.label("→");
-                                                ui.add(
-                                                    egui::DragValue::new(&mut self.ov_xf_end_rot)
-                                                        .range(-1440.0..=1440.0)
-                                                        .speed(2.0)
-                                                        .suffix("°")
-                                                        .max_decimals(0),
-                                                );
-                                            });
-                                            ui.horizontal_wrapped(|ui| {
-                                                for (lbl, delta) in [
-                                                    ("+90°", 90.0_f32),
-                                                    ("+180°", 180.0),
-                                                    ("+360°", 360.0),
-                                                    ("-360°", -360.0),
-                                                ] {
-                                                    if ui.small_button(lbl).clicked() {
-                                                        self.ov_xf_start_rot = ov.rotation_deg;
-                                                        self.ov_xf_end_rot =
-                                                            (ov.rotation_deg + delta)
-                                                                .clamp(-1440.0, 1440.0);
+                                    let mut del_tr: Option<usize> = None;
+                                    for (ti, tr) in ov.applied_transforms.iter_mut().enumerate() {
+                                        Frame::new()
+                                            .fill(if tr.enabled {
+                                                theme::VIOLET_DIM_BG
+                                            } else {
+                                                theme::BG_MONITOR
+                                            })
+                                            .stroke(Stroke::new(
+                                                1.0_f32,
+                                                if tr.enabled {
+                                                    theme::VIOLET
+                                                } else {
+                                                    theme::BORDER_WELL
+                                                },
+                                            ))
+                                            .corner_radius(CornerRadius::same(4))
+                                            .inner_margin(Margin::symmetric(5, 3))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.checkbox(&mut tr.enabled, "");
+                                                    ui.label(
+                                                        RichText::new(tr.summary())
+                                                            .monospace()
+                                                            .size(10.0)
+                                                            .color(if tr.enabled {
+                                                                theme::TEXT_PRIMARY
+                                                            } else {
+                                                                theme::TEXT_MUTED
+                                                            }),
+                                                    );
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            if ui
+                                                                .small_button("×")
+                                                                .on_hover_text("Remove this transform")
+                                                                .clicked()
+                                                            {
+                                                                del_tr = Some(ti);
+                                                            }
+                                                            if ui
+                                                                .small_button("Go")
+                                                                .on_hover_text("Jump playhead to start")
+                                                                .clicked()
+                                                            {
+                                                                jump_to_overlay_secs = Some(tr.from_secs);
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.label(
+                                                        RichText::new("Time")
+                                                            .size(10.0)
+                                                            .color(theme::TEXT_MUTED),
+                                                    );
+                                                    ui.add(
+                                                        egui::DragValue::new(&mut tr.from_secs)
+                                                            .range(0.0..=dur_max)
+                                                            .speed(0.05)
+                                                            .suffix("s")
+                                                            .max_decimals(2),
+                                                    );
+                                                    ui.label("→");
+                                                    if ui
+                                                        .add(
+                                                            egui::DragValue::new(&mut tr.to_secs)
+                                                                .range(0.0..=dur_max)
+                                                                .speed(0.05)
+                                                                .suffix("s")
+                                                                .max_decimals(2),
+                                                        )
+                                                        .changed()
+                                                        && tr.to_secs <= tr.from_secs + 0.05
+                                                    {
+                                                        tr.to_secs =
+                                                            (tr.from_secs + 0.05).min(dur_max);
                                                     }
-                                                }
+                                                });
                                             });
-                                        }
-                                        OverlayTransformKind::Move => {
-                                            ui.horizontal(|ui| {
-                                                ui.label(RichText::new("Start").size(11.0));
-                                                let mut sx = self.ov_xf_start_x * 100.0;
-                                                let mut sy = self.ov_xf_start_y * 100.0;
-                                                if ui
-                                                    .add(
-                                                        egui::DragValue::new(&mut sx)
-                                                            .range(-25.0..=125.0)
-                                                            .speed(1.0)
-                                                            .prefix("X:")
-                                                            .suffix("%")
-                                                            .max_decimals(0),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    self.ov_xf_start_x = sx / 100.0;
-                                                }
-                                                if ui
-                                                    .add(
-                                                        egui::DragValue::new(&mut sy)
-                                                            .range(-25.0..=125.0)
-                                                            .speed(1.0)
-                                                            .prefix("Y:")
-                                                            .suffix("%")
-                                                            .max_decimals(0),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    self.ov_xf_start_y = sy / 100.0;
-                                                }
-                                                if ui
-                                                    .small_button("Cur")
-                                                    .on_hover_text("Copy overlay's current position")
-                                                    .clicked()
-                                                {
-                                                    self.ov_xf_start_x = ov.pos_x;
-                                                    self.ov_xf_start_y = ov.pos_y;
-                                                }
-                                            });
-                                            ui.horizontal(|ui| {
-                                                ui.label(RichText::new("End  ").size(11.0));
-                                                let mut ex = self.ov_xf_end_x * 100.0;
-                                                let mut ey = self.ov_xf_end_y * 100.0;
-                                                if ui
-                                                    .add(
-                                                        egui::DragValue::new(&mut ex)
-                                                            .range(-25.0..=125.0)
-                                                            .speed(1.0)
-                                                            .prefix("X:")
-                                                            .suffix("%")
-                                                            .max_decimals(0),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    self.ov_xf_end_x = ex / 100.0;
-                                                }
-                                                if ui
-                                                    .add(
-                                                        egui::DragValue::new(&mut ey)
-                                                            .range(-25.0..=125.0)
-                                                            .speed(1.0)
-                                                            .prefix("Y:")
-                                                            .suffix("%")
-                                                            .max_decimals(0),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    self.ov_xf_end_y = ey / 100.0;
-                                                }
-                                                if ui
-                                                    .small_button("Cur")
-                                                    .on_hover_text("Copy overlay's current position")
-                                                    .clicked()
-                                                {
-                                                    self.ov_xf_end_x = ov.pos_x;
-                                                    self.ov_xf_end_y = ov.pos_y;
-                                                }
-                                            });
-                                        }
-                                        OverlayTransformKind::Scale => {
-                                            ui.horizontal(|ui| {
-                                                ui.label(RichText::new("Size").size(11.0));
-                                                let mut s0 = self.ov_xf_start_scale * 100.0;
-                                                let mut s1 = self.ov_xf_end_scale * 100.0;
-                                                if ui
-                                                    .add(
-                                                        egui::DragValue::new(&mut s0)
-                                                            .range(5.0..=400.0)
-                                                            .speed(1.0)
-                                                            .suffix("%")
-                                                            .max_decimals(0),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    self.ov_xf_start_scale = s0 / 100.0;
-                                                }
-                                                ui.label("→");
-                                                if ui
-                                                    .add(
-                                                        egui::DragValue::new(&mut s1)
-                                                            .range(5.0..=400.0)
-                                                            .speed(1.0)
-                                                            .suffix("%")
-                                                            .max_decimals(0),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    self.ov_xf_end_scale = s1 / 100.0;
-                                                }
-                                            });
-                                        }
-                                        OverlayTransformKind::Fade => {
-                                            ui.horizontal(|ui| {
-                                                ui.label(RichText::new("Opacity").size(11.0));
-                                                let mut o0 = self.ov_xf_start_opacity * 100.0;
-                                                let mut o1 = self.ov_xf_end_opacity * 100.0;
-                                                if ui
-                                                    .add(
-                                                        egui::DragValue::new(&mut o0)
-                                                            .range(0.0..=100.0)
-                                                            .speed(1.0)
-                                                            .suffix("%")
-                                                            .max_decimals(0),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    self.ov_xf_start_opacity = o0 / 100.0;
-                                                }
-                                                ui.label("→");
-                                                if ui
-                                                    .add(
-                                                        egui::DragValue::new(&mut o1)
-                                                            .range(0.0..=100.0)
-                                                            .speed(1.0)
-                                                            .suffix("%")
-                                                            .max_decimals(0),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    self.ov_xf_end_opacity = o1 / 100.0;
-                                                }
-                                                if ui.small_button("In").clicked() {
-                                                    self.ov_xf_start_opacity = 0.0;
-                                                    self.ov_xf_end_opacity = 1.0;
-                                                }
-                                                if ui.small_button("Out").clicked() {
-                                                    self.ov_xf_start_opacity = 1.0;
-                                                    self.ov_xf_end_opacity = 0.0;
-                                                }
-                                            });
-                                        }
+                                        ui.add_space(2.0);
                                     }
+                                    if let Some(ti) = del_tr {
+                                        ov.applied_transforms.remove(ti);
+                                    }
+                                    ui.add_space(4.0);
+                                }
 
-                                    ui.add_space(3.0);
-                                    let (sa, sb, ea, eb) = match self.ov_xf_kind {
-                                        OverlayTransformKind::Rotate => (
-                                            self.ov_xf_start_rot,
-                                            0.0,
-                                            self.ov_xf_end_rot,
-                                            0.0,
-                                        ),
-                                        OverlayTransformKind::Move => (
-                                            self.ov_xf_start_x,
-                                            self.ov_xf_start_y,
-                                            self.ov_xf_end_x,
-                                            self.ov_xf_end_y,
-                                        ),
-                                        OverlayTransformKind::Scale => (
-                                            self.ov_xf_start_scale,
-                                            0.0,
-                                            self.ov_xf_end_scale,
-                                            0.0,
-                                        ),
-                                        OverlayTransformKind::Fade => (
-                                            self.ov_xf_start_opacity,
-                                            0.0,
-                                            self.ov_xf_end_opacity,
-                                            0.0,
-                                        ),
-                                    };
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(format!(
-                                                    "Apply {} ({:.2}s → {:.2}s)",
-                                                    self.ov_xf_kind.label(),
-                                                    self.ov_xf_from_secs,
-                                                    self.ov_xf_to_secs.max(self.ov_xf_from_secs + 0.05)
-                                                ))
-                                                .size(11.0)
-                                                .strong(),
-                                            )
-                                            .fill(theme::VIOLET_DIM_BG),
-                                        )
-                                        .on_hover_text(
-                                            "Animate this image or video overlay between From and To timestamps (stacks cleanly with other transforms!)",
-                                        )
-                                        .clicked()
-                                    {
-                                        ov.apply_timed_transform(
-                                            self.ov_xf_kind,
-                                            self.ov_xf_from_secs,
-                                            self.ov_xf_to_secs,
-                                            sa,
-                                            sb,
-                                            ea,
-                                            eb,
-                                            clip_s,
-                                            clip_e,
-                                        );
+                                // Quick "Add Transform (From X -> Y)" builder (compact wrapping, zero horizontal clip!)
+                                ui.label(
+                                    RichText::new("ADD TRANSFORM (FROM X → Y)")
+                                        .monospace()
+                                        .strong()
+                                        .size(9.5)
+                                        .color(theme::CYAN),
+                                );
+                                ui.add_space(2.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    for k in OverlayTransformKind::ALL {
+                                        ui.selectable_value(&mut self.ov_xf_kind, k, k.label());
                                     }
                                 });
+                                ui.add_space(3.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new("From").size(10.5));
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.ov_xf_from_secs)
+                                            .range(0.0..=dur_max)
+                                            .speed(0.05)
+                                            .suffix("s")
+                                            .max_decimals(2),
+                                    );
+                                    if ui
+                                        .small_button("Now")
+                                        .on_hover_text("Set From time to current playhead")
+                                        .clicked()
+                                    {
+                                        self.ov_xf_from_secs = play_t;
+                                        if self.ov_xf_to_secs <= self.ov_xf_from_secs + 0.05 {
+                                            self.ov_xf_to_secs = (play_t + 2.0).min(dur_max);
+                                        }
+                                    }
+                                    ui.label(RichText::new("To").size(10.5));
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.ov_xf_to_secs)
+                                            .range(0.0..=dur_max)
+                                            .speed(0.05)
+                                            .suffix("s")
+                                            .max_decimals(2),
+                                    );
+                                    if ui
+                                        .small_button("Now")
+                                        .on_hover_text("Set To time to current playhead")
+                                        .clicked()
+                                    {
+                                        self.ov_xf_to_secs =
+                                            play_t.max(self.ov_xf_from_secs + 0.05);
+                                    }
+                                });
+                                ui.add_space(2.0);
+
+                                match self.ov_xf_kind {
+                                    OverlayTransformKind::Rotate => {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(RichText::new("Angle").size(10.5));
+                                            ui.add(
+                                                egui::DragValue::new(&mut self.ov_xf_start_rot)
+                                                    .range(-1440.0..=1440.0)
+                                                    .speed(2.0)
+                                                    .suffix("°")
+                                                    .max_decimals(0),
+                                            );
+                                            ui.label("→");
+                                            ui.add(
+                                                egui::DragValue::new(&mut self.ov_xf_end_rot)
+                                                    .range(-1440.0..=1440.0)
+                                                    .speed(2.0)
+                                                    .suffix("°")
+                                                    .max_decimals(0),
+                                            );
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            for (lbl, delta) in [
+                                                ("+90°", 90.0_f32),
+                                                ("+180°", 180.0),
+                                                ("+360°", 360.0),
+                                                ("-360°", -360.0),
+                                            ] {
+                                                if ui.small_button(lbl).clicked() {
+                                                    self.ov_xf_start_rot = ov.rotation_deg;
+                                                    self.ov_xf_end_rot = (ov.rotation_deg + delta)
+                                                        .clamp(-1440.0, 1440.0);
+                                                }
+                                            }
+                                        });
+                                    }
+                                    OverlayTransformKind::Move => {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(RichText::new("Start").size(10.5));
+                                            let mut sx = self.ov_xf_start_x * 100.0;
+                                            let mut sy = self.ov_xf_start_y * 100.0;
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut sx)
+                                                        .range(-25.0..=125.0)
+                                                        .speed(1.0)
+                                                        .prefix("X:")
+                                                        .suffix("%")
+                                                        .max_decimals(0),
+                                                )
+                                                .changed()
+                                            {
+                                                self.ov_xf_start_x = sx / 100.0;
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut sy)
+                                                        .range(-25.0..=125.0)
+                                                        .speed(1.0)
+                                                        .prefix("Y:")
+                                                        .suffix("%")
+                                                        .max_decimals(0),
+                                                )
+                                                .changed()
+                                            {
+                                                self.ov_xf_start_y = sy / 100.0;
+                                            }
+                                            if ui
+                                                .small_button("Cur")
+                                                .on_hover_text("Copy overlay's current position")
+                                                .clicked()
+                                            {
+                                                self.ov_xf_start_x = ov.pos_x;
+                                                self.ov_xf_start_y = ov.pos_y;
+                                            }
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(RichText::new("End  ").size(10.5));
+                                            let mut ex = self.ov_xf_end_x * 100.0;
+                                            let mut ey = self.ov_xf_end_y * 100.0;
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut ex)
+                                                        .range(-25.0..=125.0)
+                                                        .speed(1.0)
+                                                        .prefix("X:")
+                                                        .suffix("%")
+                                                        .max_decimals(0),
+                                                )
+                                                .changed()
+                                            {
+                                                self.ov_xf_end_x = ex / 100.0;
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut ey)
+                                                        .range(-25.0..=125.0)
+                                                        .speed(1.0)
+                                                        .prefix("Y:")
+                                                        .suffix("%")
+                                                        .max_decimals(0),
+                                                )
+                                                .changed()
+                                            {
+                                                self.ov_xf_end_y = ey / 100.0;
+                                            }
+                                            if ui
+                                                .small_button("Cur")
+                                                .on_hover_text("Copy overlay's current position")
+                                                .clicked()
+                                            {
+                                                self.ov_xf_end_x = ov.pos_x;
+                                                self.ov_xf_end_y = ov.pos_y;
+                                            }
+                                        });
+                                    }
+                                    OverlayTransformKind::Scale => {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(RichText::new("Size").size(10.5));
+                                            let mut s0 = self.ov_xf_start_scale * 100.0;
+                                            let mut s1 = self.ov_xf_end_scale * 100.0;
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut s0)
+                                                        .range(5.0..=400.0)
+                                                        .speed(1.0)
+                                                        .suffix("%")
+                                                        .max_decimals(0),
+                                                )
+                                                .changed()
+                                            {
+                                                self.ov_xf_start_scale = s0 / 100.0;
+                                            }
+                                            ui.label("→");
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut s1)
+                                                        .range(5.0..=400.0)
+                                                        .speed(1.0)
+                                                        .suffix("%")
+                                                        .max_decimals(0),
+                                                )
+                                                .changed()
+                                            {
+                                                self.ov_xf_end_scale = s1 / 100.0;
+                                            }
+                                        });
+                                    }
+                                    OverlayTransformKind::Fade => {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(RichText::new("Opacity").size(10.5));
+                                            let mut o0 = self.ov_xf_start_opacity * 100.0;
+                                            let mut o1 = self.ov_xf_end_opacity * 100.0;
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut o0)
+                                                        .range(0.0..=100.0)
+                                                        .speed(1.0)
+                                                        .suffix("%")
+                                                        .max_decimals(0),
+                                                )
+                                                .changed()
+                                            {
+                                                self.ov_xf_start_opacity = o0 / 100.0;
+                                            }
+                                            ui.label("→");
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut o1)
+                                                        .range(0.0..=100.0)
+                                                        .speed(1.0)
+                                                        .suffix("%")
+                                                        .max_decimals(0),
+                                                )
+                                                .changed()
+                                            {
+                                                self.ov_xf_end_opacity = o1 / 100.0;
+                                            }
+                                            if ui.small_button("In").clicked() {
+                                                self.ov_xf_start_opacity = 0.0;
+                                                self.ov_xf_end_opacity = 1.0;
+                                            }
+                                            if ui.small_button("Out").clicked() {
+                                                self.ov_xf_start_opacity = 1.0;
+                                                self.ov_xf_end_opacity = 0.0;
+                                            }
+                                        });
+                                    }
+                                }
+
+                                ui.add_space(3.0);
+                                let (sa, sb, ea, eb) = match self.ov_xf_kind {
+                                    OverlayTransformKind::Rotate => {
+                                        (self.ov_xf_start_rot, 0.0, self.ov_xf_end_rot, 0.0)
+                                    }
+                                    OverlayTransformKind::Move => (
+                                        self.ov_xf_start_x,
+                                        self.ov_xf_start_y,
+                                        self.ov_xf_end_x,
+                                        self.ov_xf_end_y,
+                                    ),
+                                    OverlayTransformKind::Scale => {
+                                        (self.ov_xf_start_scale, 0.0, self.ov_xf_end_scale, 0.0)
+                                    }
+                                    OverlayTransformKind::Fade => (
+                                        self.ov_xf_start_opacity,
+                                        0.0,
+                                        self.ov_xf_end_opacity,
+                                        0.0,
+                                    ),
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(format!(
+                                                "+ Add {} ({:.2}s → {:.2}s)",
+                                                self.ov_xf_kind.label(),
+                                                self.ov_xf_from_secs,
+                                                self.ov_xf_to_secs.max(self.ov_xf_from_secs + 0.05)
+                                            ))
+                                            .size(11.0)
+                                            .strong(),
+                                        )
+                                        .fill(theme::VIOLET_DIM_BG),
+                                    )
+                                    .on_hover_text(
+                                        "Add a tracked transform to this image or video overlay (stacks cleanly and can be toggled or removed individually)",
+                                    )
+                                    .clicked()
+                                {
+                                    ov.apply_timed_transform(
+                                        self.ov_xf_kind,
+                                        self.ov_xf_from_secs,
+                                        self.ov_xf_to_secs,
+                                        sa,
+                                        sb,
+                                        ea,
+                                        eb,
+                                        clip_s,
+                                        clip_e,
+                                    );
+                                }
 
                                 ui.add_space(4.0);
                                 ui.horizontal_wrapped(|ui| {
                                     if ui
                                         .small_button("+ Keyframe at Playhead")
                                         .on_hover_text(
-                                            "Record the overlay's current Position, Size, Rotation, and Opacity at the current playhead timestamp. Add 2+ keyframes to animate motion, spin, and fading!",
+                                            "Record the overlay's current Position, Size, Rotation, and Opacity at the current playhead timestamp.",
                                         )
                                         .clicked()
                                     {
@@ -7684,7 +7839,7 @@ impl ClipatronApp {
                                     if !ov.keyframes.is_empty()
                                         && ui
                                             .small_button("Clear KFs")
-                                            .on_hover_text("Remove all keyframes on this overlay")
+                                            .on_hover_text("Remove all manual keyframes on this overlay")
                                             .clicked()
                                     {
                                         ov.keyframes.clear();
@@ -7695,7 +7850,7 @@ impl ClipatronApp {
                                     let mut del_kf: Option<usize> = None;
                                     let mut resort_kfs = false;
                                     for (ki, kf) in ov.keyframes.iter_mut().enumerate() {
-                                        ui.horizontal(|ui| {
+                                        ui.horizontal_wrapped(|ui| {
                                             ui.label(
                                                 RichText::new(format!("#{}", ki + 1))
                                                     .monospace()
@@ -18671,7 +18826,7 @@ fn render_timed_text_transform_controls(
     .id_salt(id_salt)
     .default_open(!keyframes.is_empty())
     .show(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Fade In").size(10.5));
             ui.add(
                 egui::DragValue::new(fade_in_secs)
@@ -18695,7 +18850,7 @@ fn render_timed_text_transform_controls(
                 ui.selectable_value(&mut xf.kind, k, k.label());
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("From").size(10.5));
             ui.add(
                 egui::DragValue::new(&mut xf.from_secs)
@@ -18725,7 +18880,7 @@ fn render_timed_text_transform_controls(
 
         match xf.kind {
             OverlayTransformKind::Rotate => {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Angle").size(10.5));
                     ui.add(
                         egui::DragValue::new(&mut xf.start_rot)
@@ -18758,7 +18913,7 @@ fn render_timed_text_transform_controls(
                 });
             }
             OverlayTransformKind::Move => {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Start").size(10.5));
                     let mut sx = xf.start_x * 100.0;
                     let mut sy = xf.start_y * 100.0;
@@ -18793,7 +18948,7 @@ fn render_timed_text_transform_controls(
                         xf.start_y = base_pose.pos_y;
                     }
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("End  ").size(10.5));
                     let mut ex = xf.end_x * 100.0;
                     let mut ey = xf.end_y * 100.0;
@@ -18830,7 +18985,7 @@ fn render_timed_text_transform_controls(
                 });
             }
             OverlayTransformKind::Scale => {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Scale").size(10.5));
                     ui.add(
                         egui::DragValue::new(&mut xf.start_scale)
@@ -18850,7 +19005,7 @@ fn render_timed_text_transform_controls(
                 });
             }
             OverlayTransformKind::Fade => {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Opacity").size(10.5));
                     let mut o0 = xf.start_opacity * 100.0;
                     let mut o1 = xf.end_opacity * 100.0;
@@ -18968,7 +19123,7 @@ fn render_timed_text_transform_controls(
             let mut del_kf: Option<usize> = None;
             let mut resort = false;
             for (ki, kf) in keyframes.iter_mut().enumerate() {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(format!("#{}", ki + 1))
                             .monospace()
