@@ -53,6 +53,7 @@ pub struct ClipatronApp {
     scrubbing: bool,
     scrub_value: f64,
     was_playing_before_scrub: bool,
+    hovered_seek_secs: Option<f64>,
 
     // Trim state
     trim_start_secs: f64,
@@ -118,6 +119,7 @@ impl ClipatronApp {
             scrubbing: false,
             scrub_value: 0.0,
             was_playing_before_scrub: false,
+            hovered_seek_secs: None,
             trim_start_secs: 0.0,
             trim_end_secs: 0.0,
             trim_start_input: "00:00.000".to_string(),
@@ -1622,6 +1624,7 @@ impl ClipatronApp {
 
                         // Timeline seek row
                         let mut slider_rect = None;
+                        let mut current_hover_secs: Option<f64> = None;
                         ui.horizontal(|ui| {
                             let displayed_pos = if self.scrubbing {
                                 self.scrub_value
@@ -1641,7 +1644,11 @@ impl ClipatronApp {
                             ));
 
                             let mut slider_val = displayed_pos;
-                            let slider_width = (ui.available_width() - 96.0).max(120.0);
+                            let hover_pill_width = 148.0;
+                            let duration_width = 86.0;
+                            let slider_width =
+                                (ui.available_width() - duration_width - hover_pill_width - 20.0)
+                                    .max(120.0);
                             ui.spacing_mut().slider_width = slider_width;
 
                             let slider_resp = ui.add_enabled(
@@ -1675,7 +1682,7 @@ impl ClipatronApp {
                                 self.player.seek_to(slider_val, ctx);
                             }
 
-                            // Instant (0ms delay) YouTube-style hover thumbnail + timestamp popup
+                            // Instant (0ms delay) hover thumbnail popup + compute hovered timestamp
                             if has_media && duration > 0.0 && (slider_resp.hovered() || self.scrubbing) {
                                 let rect = slider_resp.rect;
                                 if rect.width() > 0.0 {
@@ -1690,6 +1697,7 @@ impl ClipatronApp {
                                         (rect.left(), 0.0)
                                     };
 
+                                    current_hover_secs = Some(hover_secs);
                                     self.player.request_hover_thumb(hover_secs, ctx);
 
                                     // Vertical hover indicator tick on the seek bar
@@ -1707,12 +1715,15 @@ impl ClipatronApp {
                                         .min(1.0);
                                     let disp_w = (tw as f32 * thumb_scale).max(110.0);
                                     let disp_h = (th as f32 * thumb_scale).max(62.0);
-                                    let card_w = disp_w + 12.0;
-                                    let card_h = disp_h + 32.0;
+                                    let card_w = disp_w + 10.0;
+                                    let card_h = disp_h + 10.0;
 
                                     let screen = ctx.screen_rect();
                                     let popup_x = (hover_x - card_w * 0.5)
-                                        .clamp(screen.left() + 12.0, (screen.right() - card_w - 12.0).max(screen.left() + 12.0));
+                                        .clamp(
+                                            screen.left() + 12.0,
+                                            (screen.right() - card_w - 12.0).max(screen.left() + 12.0),
+                                        );
                                     let popup_y = (rect.top() - card_h - 10.0).max(screen.top() + 12.0);
 
                                     egui::Area::new(Id::new("seekbar_hover_thumb_popup"))
@@ -1724,7 +1735,7 @@ impl ClipatronApp {
                                                 .fill(Color32::from_rgb(18, 21, 28))
                                                 .stroke(Stroke::new(1.0_f32, Color32::from_rgb(64, 78, 104)))
                                                 .corner_radius(CornerRadius::same(7))
-                                                .inner_margin(Margin::same(6))
+                                                .inner_margin(Margin::same(5))
                                                 .shadow(egui::Shadow {
                                                     offset: [0, 4],
                                                     blur: 14,
@@ -1732,51 +1743,79 @@ impl ClipatronApp {
                                                     color: Color32::from_black_alpha(150),
                                                 })
                                                 .show(ui, |ui| {
-                                                    ui.vertical_centered(|ui| {
-                                                        let (thumb_rect, _) = ui.allocate_exact_size(
-                                                            Vec2::new(disp_w, disp_h),
-                                                            Sense::hover(),
-                                                        );
-                                                        let p = ui.painter();
-                                                        p.rect_filled(
+                                                    let (thumb_rect, _) = ui.allocate_exact_size(
+                                                        Vec2::new(disp_w, disp_h),
+                                                        Sense::hover(),
+                                                    );
+                                                    let p = ui.painter();
+                                                    p.rect_filled(
+                                                        thumb_rect,
+                                                        CornerRadius::same(4),
+                                                        Color32::from_rgb(10, 11, 14),
+                                                    );
+                                                    if let Some(tex) = self.player.hover_texture() {
+                                                        p.image(
+                                                            tex.id(),
                                                             thumb_rect,
-                                                            CornerRadius::same(4),
-                                                            Color32::from_rgb(10, 11, 14),
+                                                            egui::Rect::from_min_max(
+                                                                egui::pos2(0.0, 0.0),
+                                                                egui::pos2(1.0, 1.0),
+                                                            ),
+                                                            Color32::WHITE,
                                                         );
-                                                        if let Some(tex) = self.player.hover_texture() {
-                                                            p.image(
-                                                                tex.id(),
-                                                                thumb_rect,
-                                                                egui::Rect::from_min_max(
-                                                                    egui::pos2(0.0, 0.0),
-                                                                    egui::pos2(1.0, 1.0),
-                                                                ),
-                                                                Color32::WHITE,
-                                                            );
-                                                        } else {
-                                                            p.text(
-                                                                thumb_rect.center(),
-                                                                Align2::CENTER_CENTER,
-                                                                "Preview...",
-                                                                egui::FontId::proportional(11.0),
-                                                                Color32::from_rgb(130, 138, 154),
-                                                            );
-                                                        }
-                                                        ui.add_space(4.0);
-                                                        ui.label(
-                                                            RichText::new(format_timestamp(hover_secs, true))
-                                                                .monospace()
-                                                                .strong()
-                                                                .size(12.0)
-                                                                .color(Color32::from_rgb(235, 240, 248)),
+                                                    } else {
+                                                        p.text(
+                                                            thumb_rect.center(),
+                                                            Align2::CENTER_CENTER,
+                                                            "Preview...",
+                                                            egui::FontId::proportional(11.0),
+                                                            Color32::from_rgb(130, 138, 154),
                                                         );
-                                                    });
+                                                    }
                                                 });
                                         });
                                 }
                             }
 
+                            self.hovered_seek_secs = current_hover_secs;
+
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                // Dedicated fixed-position hovered timestamp UI badge
+                                let (badge_bg, badge_stroke, text_color, hover_text) =
+                                    if let Some(secs) = self.hovered_seek_secs {
+                                        (
+                                            Color32::from_rgb(24, 38, 62),
+                                            Color32::from_rgb(79, 140, 255),
+                                            Color32::from_rgb(218, 234, 255),
+                                            format!("Hover {}", format_timestamp(secs, true)),
+                                        )
+                                    } else {
+                                        (
+                                            Color32::from_rgb(20, 23, 30),
+                                            Color32::from_rgb(42, 47, 58),
+                                            Color32::from_rgb(104, 112, 128),
+                                            "Hover --:--.---".to_string(),
+                                        )
+                                    };
+
+                                Frame::new()
+                                    .fill(badge_bg)
+                                    .stroke(Stroke::new(1.0_f32, badge_stroke))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .inner_margin(Margin::symmetric(8, 3))
+                                    .show(ui, |ui| {
+                                        ui.add_sized(
+                                            [hover_pill_width - 18.0, 16.0],
+                                            egui::Label::new(
+                                                RichText::new(hover_text)
+                                                    .monospace()
+                                                    .size(11.5)
+                                                    .color(text_color),
+                                            ),
+                                        );
+                                    });
+
+                                ui.add_space(6.0);
                                 ui.monospace(format_timestamp(duration, true));
                             });
                         });
