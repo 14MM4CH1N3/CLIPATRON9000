@@ -761,6 +761,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "url",
+ "winit",
 ]
 
 [[package]]
