@@ -4468,4 +4468,101 @@ mod tests {
             right_late.0
         );
     }
+
+    #[test]
+    fn exports_all_four_pixel_fx_grayscale_blur_invert_and_rgb_split() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_mp4 = dir.path().join("testsrc.mp4");
+        let st = crate::platform::tool_command("ffmpeg")
+            .args([
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=s=240x160:d=3.0:r=15",
+                "-c:v", "mpeg4", "-q:v", "2", "-pix_fmt", "yuv420p",
+            ])
+            .arg(&src_mp4)
+            .status()
+            .expect("gen testsrc");
+        assert!(st.success());
+
+        let media = probe_media(&src_mp4, None, None, false).expect("probe");
+        let avail = AvailableEncoders::detect();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let noop = |_: ExportEvent| {};
+
+        let grab = |path: &Path, ts: f64| -> image::RgbaImage {
+            let out = crate::platform::tool_command("ffmpeg")
+                .args(["-v", "error", "-nostdin", "-ss", &format!("{ts:.2}"), "-i"])
+                .arg(path)
+                .args(["-frames:v", "1", "-c:v", "png", "-f", "image2pipe", "pipe:1"])
+                .output()
+                .expect("extract");
+            assert!(out.status.success());
+            image::load_from_memory(&out.stdout).expect("decode").to_rgba8()
+        };
+
+        let mean_diff = |a: &image::RgbaImage, b: &image::RgbaImage| -> f64 {
+            let n = a.as_raw().len().min(b.as_raw().len()).max(1);
+            let s: u64 = a
+                .as_raw()
+                .iter()
+                .zip(b.as_raw().iter())
+                .map(|(&x, &y)| x.abs_diff(y) as u64)
+                .sum();
+            s as f64 / n as f64
+        };
+
+        // Baseline export (no FX)
+        let base_out = dir.path().join("base.mp4");
+        let mut req = ExportRequest {
+            media: media.clone(),
+            segments: Vec::new(),
+            output_path: base_out,
+            start_secs: 0.0,
+            end_secs: 2.0,
+            speed: 1.0,
+            codec: CodecPreset::H264,
+            advanced: AdvancedExportSettings::from_preset(
+                CodecPreset::H264,
+                QualityPreset::Medium,
+                &avail,
+            ),
+            resolution: ResolutionPreset::Original,
+            aspect_ratio: AspectRatioMode::Original,
+            custom_aspect: None,
+            aspect_fit: AspectFitMode::Crop,
+            custom_width: None,
+            custom_height: None,
+            audio_track: None,
+            source_audio: SourceAudioSettings::default(),
+            external_audios: Vec::new(),
+            subtitle_track: None,
+            caption: CaptionConfig::default(),
+            overlays: Vec::new(),
+            effects: Vec::new(),
+            web_optimize: false,
+            target_size_mb: None,
+        };
+        let (base_p, _) = run_export_sync(&req, &avail, dir.path(), &cancel, &noop).expect("base");
+        let base_mid = grab(&base_p, 1.0);
+
+        for (name, kind) in [
+            ("grayscale", crate::effects::EffectKind::Grayscale),
+            ("blur", crate::effects::EffectKind::Blur),
+            ("invert", crate::effects::EffectKind::Invert),
+            ("rgbsplit", crate::effects::EffectKind::RgbSplit),
+        ] {
+            let mut fx = crate::effects::VideoEffect::new(1, kind, 0.5, 2.0);
+            fx.end_secs = 1.6;
+            req.output_path = dir.path().join(format!("fx_{name}.mp4"));
+            req.effects = vec![fx];
+            let (fx_p, _) = run_export_sync(&req, &avail, dir.path(), &cancel, &noop)
+                .unwrap_or_else(|e| panic!("export {name} failed: {e:?}"));
+            let fx_mid = grab(&fx_p, 1.0);
+            let diff = mean_diff(&base_mid, &fx_mid);
+            assert!(
+                diff > 10.0,
+                "FX '{name}' should visibly alter exported frames at t=1.0s (mean_diff={diff:.2})"
+            );
+        }
+    }
 }

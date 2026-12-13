@@ -9,7 +9,8 @@ use image::imageops::FilterType;
 use image::{AnimationDecoder, ColorType, ImageEncoder, Rgba, RgbaImage};
 
 pub const OVERLAY_VIDEO_EXTENSIONS: &[&str] = &[
-    "mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "ts",
+    "mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "ts", "mpeg", "mpg", "m2ts", "ogv",
+    "3gp", "avif",
 ];
 
 #[derive(Debug, Clone)]

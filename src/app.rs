@@ -63,10 +63,56 @@ const AUDIO_EXTENSIONS: &[&str] = &[
 ];
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif", "apng"];
 const OVERLAY_MEDIA_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "webp", "bmp", "gif", "apng", "mp4", "mkv", "mov", "avi", "m4v", "flv",
-    "wmv", "ts", "webm",
+    "png", "jpg", "jpeg", "webp", "bmp", "gif", "apng", "avif", "tif", "tiff", "jfif", "mp4",
+    "mkv", "mov", "avi", "m4v", "flv", "wmv", "ts", "webm", "mpeg", "mpg", "m2ts", "ogv", "3gp",
 ];
-const DROP_IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
+const DROP_IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif", "apng", "avif"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SingleClipDropAction {
+    LoadInitialSource(PathBuf),
+    AddMedia {
+        overlays: Vec<PathBuf>,
+        audios: Vec<PathBuf>,
+    },
+    Unsupported,
+}
+
+fn classify_single_clip_drop(has_loaded_source: bool, paths: &[PathBuf]) -> SingleClipDropAction {
+    if paths.is_empty() {
+        return SingleClipDropAction::Unsupported;
+    }
+    if !has_loaded_source {
+        return SingleClipDropAction::LoadInitialSource(paths[0].clone());
+    }
+    // When a source clip is already loaded, drag-and-drop NEVER replaces it:
+    // images, GIFs, animated images, and videos are added as on-screen overlays,
+    // and audio files are added as external audio tracks.
+    let mut overlays = Vec::new();
+    let mut audios = Vec::new();
+    for p in paths {
+        let lower = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(
+            lower.as_str(),
+            "mp3" | "wav" | "flac" | "ogg" | "opus" | "m4a" | "aac" | "wma"
+        ) {
+            audios.push(p.clone());
+        } else if OVERLAY_MEDIA_EXTENSIONS.contains(&lower.as_str())
+            || DROP_IMAGE_EXTENSIONS.contains(&lower.as_str())
+        {
+            overlays.push(p.clone());
+        }
+    }
+    if overlays.is_empty() && audios.is_empty() {
+        SingleClipDropAction::Unsupported
+    } else {
+        SingleClipDropAction::AddMedia { overlays, audios }
+    }
+}
 
 enum BannerState {
     Hidden,
@@ -3896,43 +3942,31 @@ impl ClipatronApp {
                     }
                     return;
                 }
-                if self.player.has_media() {
-                    // When a source clip is already loaded, drag-and-drop NEVER replaces it:
-                    // images, animated GIFs/WebPs/APNGs, and videos are added as on-screen overlays,
-                    // and audio files are added as external audio tracks. (Use Browse / Source bar to replace the source clip.)
-                    let mut audio_paths = Vec::new();
-                    let mut overlay_paths = Vec::new();
-                    for p in paths {
-                        if !p.is_file() {
-                            continue;
+                let has_loaded_source = self.player.has_media()
+                    || !self.segments.is_empty()
+                    || self.active_load.is_some();
+                let file_paths: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
+                match classify_single_clip_drop(has_loaded_source, &file_paths) {
+                    SingleClipDropAction::AddMedia { overlays, audios } => {
+                        if !overlays.is_empty() {
+                            self.add_image_overlay_paths(overlays, ctx);
                         }
-                        let lower = p
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(|e| e.to_ascii_lowercase())
-                            .unwrap_or_default();
-                        if matches!(
-                            lower.as_str(),
-                            "mp3" | "wav" | "flac" | "ogg" | "opus" | "m4a" | "aac" | "wma"
-                        ) {
-                            audio_paths.push(p);
-                        } else if OVERLAY_MEDIA_EXTENSIONS.contains(&lower.as_str())
-                            || DROP_IMAGE_EXTENSIONS.contains(&lower.as_str())
-                            || matches!(lower.as_str(), "gif" | "apng" | "avif")
-                        {
-                            overlay_paths.push(p);
+                        if !audios.is_empty() {
+                            self.add_external_audio_paths(audios, ctx);
                         }
                     }
-                    if !overlay_paths.is_empty() {
-                        self.add_image_overlay_paths(overlay_paths, ctx);
+                    SingleClipDropAction::LoadInitialSource(first) => {
+                        let path_str = first.display().to_string();
+                        self.source_input = path_str.clone();
+                        self.trigger_load(path_str, ctx);
                     }
-                    if !audio_paths.is_empty() {
-                        self.add_external_audio_paths(audio_paths, ctx);
+                    SingleClipDropAction::Unsupported => {
+                        if has_loaded_source && !file_paths.is_empty() {
+                            self.banner = BannerState::Error(
+                                "Unsupported dropped file type. Use Browse in the Source bar to replace the source clip.".to_string(),
+                            );
+                        }
                     }
-                } else {
-                    let path_str = paths[0].display().to_string();
-                    self.source_input = path_str.clone();
-                    self.trigger_load(path_str, ctx);
                 }
             }
         }
@@ -19022,5 +19056,42 @@ mod tests {
         assert!((normalize_deg_signed(270.0) - (-90.0)).abs() < 1e-4);
         assert!((normalize_deg_signed(-270.0) - 90.0).abs() < 1e-4);
         assert!((normalize_deg_signed(180.0) - 180.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn drag_drop_never_replaces_loaded_source_clip() {
+        let vid = PathBuf::from("/tmp/overlay_clip.mp4");
+        let gif = PathBuf::from("/tmp/reaction.gif");
+        let png = PathBuf::from("/tmp/sticker.png");
+        let mp3 = PathBuf::from("/tmp/sfx.mp3");
+
+        // Empty viewport -> loads initial source
+        assert_eq!(
+            classify_single_clip_drop(false, std::slice::from_ref(&vid)),
+            SingleClipDropAction::LoadInitialSource(vid.clone())
+        );
+
+        // Source already loaded -> dropping a video, GIF, image, or audio NEVER replaces source!
+        assert_eq!(
+            classify_single_clip_drop(true, std::slice::from_ref(&vid)),
+            SingleClipDropAction::AddMedia {
+                overlays: vec![vid.clone()],
+                audios: vec![],
+            }
+        );
+        assert_eq!(
+            classify_single_clip_drop(true, std::slice::from_ref(&gif)),
+            SingleClipDropAction::AddMedia {
+                overlays: vec![gif.clone()],
+                audios: vec![],
+            }
+        );
+        assert_eq!(
+            classify_single_clip_drop(true, &[vid.clone(), gif.clone(), png.clone(), mp3.clone()]),
+            SingleClipDropAction::AddMedia {
+                overlays: vec![vid, gif, png],
+                audios: vec![mp3],
+            }
+        );
     }
 }

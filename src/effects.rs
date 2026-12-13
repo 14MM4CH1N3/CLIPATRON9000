@@ -233,11 +233,11 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
                 out.invert = !out.invert;
             }
             EffectKind::Blur => {
-                let r = (5.0 * inten).round().clamp(1.0, 14.0) as u32;
+                let r = (6.0 * inten).round().clamp(1.0, 20.0) as u32;
                 out.blur_radius = out.blur_radius.max(r);
             }
             EffectKind::RgbSplit => {
-                let s = (7.0 * inten).round().clamp(2.0, 24.0) as i32;
+                let s = (10.0 * inten).round().clamp(3.0, 32.0) as i32;
                 out.rgb_split_px = out.rgb_split_px.max(s);
             }
         }
@@ -282,9 +282,12 @@ pub fn apply_pixel_effects_preview(
         }
     }
 
-    // 3) RGB Split (chromatic aberration shift matching FFmpeg rgbashift)
+    // 3) RGB Split (chromatic aberration shift matching FFmpeg rgbashift, scaled to preview width)
     if fx.rgb_split_px > 0 {
-        let shift = fx.rgb_split_px;
+        let width_scale = (width as f32 / 640.0).clamp(0.5, 2.0);
+        let shift = ((fx.rgb_split_px as f32) * width_scale)
+            .round()
+            .clamp(2.0, 48.0) as i32;
         let vshift = (shift / 2).max(1);
         let src = buf.clone();
         let wi = width as i32;
@@ -292,9 +295,10 @@ pub fn apply_pixel_effects_preview(
         for y in 0..height {
             let yi = y as i32;
             let ry = (yi - vshift).clamp(0, hi - 1) as usize;
+            let by = (yi + vshift).clamp(0, hi - 1) as usize;
             let row_out = y * width * 4;
             let row_r = ry * width * 4;
-            let row_b = y * width * 4;
+            let row_b = by * width * 4;
             for x in 0..width {
                 let xi = x as i32;
                 let rx = (xi - shift).clamp(0, wi - 1) as usize;
@@ -306,70 +310,74 @@ pub fn apply_pixel_effects_preview(
         }
     }
 
-    // 4) Fast O(W*H) separable 2-pass box blur
+    // 4) Fast O(W*H) 2-iteration separable box blur (matching FFmpeg boxblur luma_power=2)
     if fx.blur_radius > 0 {
-        let r = fx.blur_radius.min(14) as i32;
+        let width_scale = (width as f32 / 640.0).clamp(0.5, 2.0);
+        let max_safe = ((width.min(height) / 4).max(1)).min(24) as i32;
+        let r = (((fx.blur_radius as f32) * width_scale).round() as i32).clamp(1, max_safe);
         let win = (2 * r + 1) as u32;
         let mut tmp = vec![0u8; expected];
         let wi = width as i32;
         let hi = height as i32;
 
-        // Horizontal pass
-        for y in 0..height {
-            let row = y * width * 4;
-            let mut sr = 0u32;
-            let mut sg = 0u32;
-            let mut sb = 0u32;
-            for dx in -r..=r {
-                let sx = dx.clamp(0, wi - 1) as usize;
-                let o = row + sx * 4;
-                sr += buf[o] as u32;
-                sg += buf[o + 1] as u32;
-                sb += buf[o + 2] as u32;
-            }
-            for x in 0..width {
-                let o = row + x * 4;
-                tmp[o] = (sr / win) as u8;
-                tmp[o + 1] = (sg / win) as u8;
-                tmp[o + 2] = (sb / win) as u8;
-                tmp[o + 3] = buf[o + 3];
-
-                let old_x = (x as i32 - r).clamp(0, wi - 1) as usize;
-                let new_x = (x as i32 + r + 1).clamp(0, wi - 1) as usize;
-                let oo = row + old_x * 4;
-                let no = row + new_x * 4;
-                sr = sr + buf[no] as u32 - buf[oo] as u32;
-                sg = sg + buf[no + 1] as u32 - buf[oo + 1] as u32;
-                sb = sb + buf[no + 2] as u32 - buf[oo + 2] as u32;
-            }
-        }
-
-        // Vertical pass
-        for x in 0..width {
-            let mut sr = 0u32;
-            let mut sg = 0u32;
-            let mut sb = 0u32;
-            for dy in -r..=r {
-                let sy = dy.clamp(0, hi - 1) as usize;
-                let o = (sy * width + x) * 4;
-                sr += tmp[o] as u32;
-                sg += tmp[o + 1] as u32;
-                sb += tmp[o + 2] as u32;
-            }
+        for _pass in 0..2 {
+            // Horizontal pass
             for y in 0..height {
-                let o = (y * width + x) * 4;
-                buf[o] = (sr / win) as u8;
-                buf[o + 1] = (sg / win) as u8;
-                buf[o + 2] = (sb / win) as u8;
-                buf[o + 3] = tmp[o + 3];
+                let row = y * width * 4;
+                let mut sr = 0u32;
+                let mut sg = 0u32;
+                let mut sb = 0u32;
+                for dx in -r..=r {
+                    let sx = dx.clamp(0, wi - 1) as usize;
+                    let o = row + sx * 4;
+                    sr += buf[o] as u32;
+                    sg += buf[o + 1] as u32;
+                    sb += buf[o + 2] as u32;
+                }
+                for x in 0..width {
+                    let o = row + x * 4;
+                    tmp[o] = (sr / win) as u8;
+                    tmp[o + 1] = (sg / win) as u8;
+                    tmp[o + 2] = (sb / win) as u8;
+                    tmp[o + 3] = buf[o + 3];
 
-                let old_y = (y as i32 - r).clamp(0, hi - 1) as usize;
-                let new_y = (y as i32 + r + 1).clamp(0, hi - 1) as usize;
-                let oo = (old_y * width + x) * 4;
-                let no = (new_y * width + x) * 4;
-                sr = sr + tmp[no] as u32 - tmp[oo] as u32;
-                sg = sg + tmp[no + 1] as u32 - tmp[oo + 1] as u32;
-                sb = sb + tmp[no + 2] as u32 - tmp[oo + 2] as u32;
+                    let old_x = (x as i32 - r).clamp(0, wi - 1) as usize;
+                    let new_x = (x as i32 + r + 1).clamp(0, wi - 1) as usize;
+                    let oo = row + old_x * 4;
+                    let no = row + new_x * 4;
+                    sr = sr + buf[no] as u32 - buf[oo] as u32;
+                    sg = sg + buf[no + 1] as u32 - buf[oo + 1] as u32;
+                    sb = sb + buf[no + 2] as u32 - buf[oo + 2] as u32;
+                }
+            }
+
+            // Vertical pass
+            for x in 0..width {
+                let mut sr = 0u32;
+                let mut sg = 0u32;
+                let mut sb = 0u32;
+                for dy in -r..=r {
+                    let sy = dy.clamp(0, hi - 1) as usize;
+                    let o = (sy * width + x) * 4;
+                    sr += tmp[o] as u32;
+                    sg += tmp[o + 1] as u32;
+                    sb += tmp[o + 2] as u32;
+                }
+                for y in 0..height {
+                    let o = (y * width + x) * 4;
+                    buf[o] = (sr / win) as u8;
+                    buf[o + 1] = (sg / win) as u8;
+                    buf[o + 2] = (sb / win) as u8;
+                    buf[o + 3] = tmp[o + 3];
+
+                    let old_y = (y as i32 - r).clamp(0, hi - 1) as usize;
+                    let new_y = (y as i32 + r + 1).clamp(0, hi - 1) as usize;
+                    let oo = (old_y * width + x) * 4;
+                    let no = (new_y * width + x) * 4;
+                    sr = sr + tmp[no] as u32 - tmp[oo] as u32;
+                    sg = sg + tmp[no + 1] as u32 - tmp[oo + 1] as u32;
+                    sb = sb + tmp[no + 2] as u32 - tmp[oo + 2] as u32;
+                }
             }
         }
     }
@@ -491,10 +499,10 @@ pub fn compile_effects_ffmpeg_filters(
                 ));
             }
             EffectKind::RgbSplit => {
-                let shift = (8.0 * inten).round().clamp(2.0, 32.0) as i32;
+                let shift = (10.0 * inten).round().clamp(3.0, 36.0) as i32;
+                let vshift = (shift / 2).max(1);
                 filters.push(format!(
-                    "format=rgba,rgbashift=rh={shift}:bh=-{shift}:rv={}:enable='between(t,{rs:.4},{re:.4})'",
-                    (shift / 2).max(1)
+                    "format=rgba,rgbashift=rh={shift}:bh=-{shift}:rv={vshift}:bv=-{vshift}:enable='between(t,{rs:.4},{re:.4})'"
                 ));
             }
         }
@@ -539,5 +547,54 @@ mod tests {
         let inv_filters = compile_effects_ffmpeg_filters(&[inv], 0.0, 4.0, 1.0, 640, 360);
         assert_eq!(inv_filters.len(), 1);
         assert!(inv_filters[0].contains("negate=negate_alpha=0:enable='between(t,"));
+
+        // Verify ALL 4 live pixel preview FX (Invert, Grayscale, Blur, RGB Split) on a sharp colorful frame
+        let (w, h) = (64usize, 32usize);
+        let mut pattern = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let o = (y * w + x) * 4;
+                if x < w / 2 {
+                    pattern[o..o + 4].copy_from_slice(&[240, 20, 10, 255]); // Red left half
+                } else {
+                    pattern[o..o + 4].copy_from_slice(&[10, 40, 245, 255]); // Blue right half
+                }
+            }
+        }
+
+        // Grayscale collapses saturation to 0
+        let mut gs = VideoEffect::new(4, EffectKind::Grayscale, 0.0, 4.0);
+        gs.end_secs = 2.0;
+        let eval_gs = evaluate_effects_preview(&[gs], 1.0);
+        assert!(eval_gs.has_pixel_fx());
+        let out_gs = apply_pixel_effects_preview(&pattern, w, h, &eval_gs);
+        assert_eq!(out_gs[0], out_gs[1]);
+        assert_eq!(out_gs[1], out_gs[2]);
+
+        // Blur softens the sharp red/blue edge at x = w/2
+        let mut bl = VideoEffect::new(5, EffectKind::Blur, 0.0, 4.0);
+        bl.end_secs = 2.0;
+        let eval_bl = evaluate_effects_preview(&[bl], 1.0);
+        assert!(eval_bl.has_pixel_fx());
+        let out_bl = apply_pixel_effects_preview(&pattern, w, h, &eval_bl);
+        let seam_o = ((h / 2) * w + (w / 2)) * 4;
+        assert!(
+            out_bl[seam_o] > 60 && out_bl[seam_o + 2] > 60,
+            "blur should blend red and blue across seam, got {:?}",
+            &out_bl[seam_o..seam_o + 4]
+        );
+
+        // RGB Split separates red & blue channels near the seam
+        let mut rgb = VideoEffect::new(6, EffectKind::RgbSplit, 0.0, 4.0);
+        rgb.end_secs = 2.0;
+        let eval_rgb = evaluate_effects_preview(&[rgb], 1.0);
+        assert!(eval_rgb.has_pixel_fx());
+        let out_rgb = apply_pixel_effects_preview(&pattern, w, h, &eval_rgb);
+        let seam_right = ((h / 2) * w + (w / 2 + 1)) * 4;
+        assert!(
+            out_rgb[seam_right] > 200 && out_rgb[seam_right + 2] > 200,
+            "rgb split should bleed red into blue side near seam, got {:?}",
+            &out_rgb[seam_right..seam_right + 4]
+        );
     }
 }
