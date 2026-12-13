@@ -19,6 +19,25 @@ pub struct AnimatedOverlayFrame {
     pub duration_secs: f64,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayKeyframe {
+    pub time_secs: f64,
+    pub pos_x: f32,
+    pub pos_y: f32,
+    pub scale: f32,
+    pub rotation_deg: f32,
+    pub opacity: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EvaluatedOverlayPose {
+    pub pos_x: f32,
+    pub pos_y: f32,
+    pub scale: f32,
+    pub rotation_deg: f32,
+    pub opacity: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct ImageOverlay {
     pub id: u64,
@@ -27,11 +46,14 @@ pub struct ImageOverlay {
     pub enabled: bool,
     pub pos_x: f32,              // 0.0..=1.0 normalized center X on video
     pub pos_y: f32,              // 0.0..=1.0 normalized center Y on video
-    pub scale: f32,              // width as fraction of video width (0.05..=2.5)
+    pub scale: f32,              // width as fraction of video width (0.05..=4.0)
     pub rotation_deg: f32,       // clockwise rotation in degrees around center
     pub opacity: f32,            // 0.0..=1.0
     pub start_secs: Option<f64>, // None = visible from start of clip
     pub end_secs: Option<f64>,   // None = visible until end of clip selection
+    pub keyframes: Vec<OverlayKeyframe>,
+    pub fade_in_secs: f64,
+    pub fade_out_secs: f64,
     pub image: Arc<RgbaImage>,
     pub anim_frames: Vec<AnimatedOverlayFrame>,
     pub anim_duration_secs: f64,
@@ -63,6 +85,9 @@ impl ImageOverlay {
             opacity: 1.0,
             start_secs: None,
             end_secs: None,
+            keyframes: Vec::new(),
+            fade_in_secs: 0.0,
+            fade_out_secs: 0.0,
             image: Arc::new(rgba),
             anim_frames: Vec::new(),
             anim_duration_secs: 0.0,
@@ -114,6 +139,9 @@ impl ImageOverlay {
                     opacity: 1.0,
                     start_secs: None,
                     end_secs: None,
+                    keyframes: Vec::new(),
+                    fade_in_secs: 0.0,
+                    fade_out_secs: 0.0,
                     image: first,
                     anim_frames: frames,
                     anim_duration_secs: total_dur,
@@ -151,6 +179,9 @@ impl ImageOverlay {
             opacity: 1.0,
             start_secs: None,
             end_secs: None,
+            keyframes: Vec::new(),
+            fade_in_secs: 0.0,
+            fade_out_secs: 0.0,
             image: Arc::new(rgba),
             anim_frames: Vec::new(),
             anim_duration_secs: 0.0,
@@ -286,12 +317,229 @@ impl ImageOverlay {
     /// Compute `(left, top, width, height)` inside a canvas of `(canvas_w, canvas_h)`.
     /// Shared by both the live egui viewport and the export compositor for exact 1:1 parity.
     pub fn rect_in_canvas(&self, canvas_w: f32, canvas_h: f32) -> (f32, f32, f32, f32) {
-        let draw_w = (canvas_w * self.scale.clamp(0.05, 2.5)).max(8.0);
+        let draw_w = (canvas_w * self.scale.clamp(0.05, 4.0)).max(8.0);
         let draw_h = (draw_w / self.aspect().max(0.05)).max(8.0);
         let cx = self.pos_x * canvas_w;
         let cy = self.pos_y * canvas_h;
         (cx - draw_w * 0.5, cy - draw_h * 0.5, draw_w, draw_h)
     }
+
+    pub fn rect_in_canvas_for_pose(
+        &self,
+        canvas_w: f32,
+        canvas_h: f32,
+        pose: EvaluatedOverlayPose,
+    ) -> (f32, f32, f32, f32) {
+        let draw_w = (canvas_w * pose.scale.clamp(0.05, 4.0)).max(8.0);
+        let draw_h = (draw_w / self.aspect().max(0.05)).max(8.0);
+        let cx = pose.pos_x * canvas_w;
+        let cy = pose.pos_y * canvas_h;
+        (cx - draw_w * 0.5, cy - draw_h * 0.5, draw_w, draw_h)
+    }
+
+    pub fn has_motion_animation(&self) -> bool {
+        self.keyframes.len() >= 2 || self.fade_in_secs > 0.005 || self.fade_out_secs > 0.005
+    }
+
+    pub fn upsert_keyframe(&mut self, kf: OverlayKeyframe) {
+        if let Some(existing) = self
+            .keyframes
+            .iter_mut()
+            .find(|k| (k.time_secs - kf.time_secs).abs() <= 0.03)
+        {
+            *existing = kf;
+        } else {
+            self.keyframes.push(kf);
+        }
+        self.keyframes.sort_by(|a, b| {
+            a.time_secs
+                .partial_cmp(&b.time_secs)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+
+    /// Evaluate animated `(pos_x, pos_y, scale, rotation_deg, opacity)` at timeline timestamp `t_secs`.
+    pub fn evaluate_pose_at(
+        &self,
+        t_secs: f64,
+        clip_start_secs: f64,
+        clip_end_secs: f64,
+    ) -> EvaluatedOverlayPose {
+        let mut pose = if self.keyframes.is_empty() {
+            EvaluatedOverlayPose {
+                pos_x: self.pos_x,
+                pos_y: self.pos_y,
+                scale: self.scale,
+                rotation_deg: self.rotation_deg,
+                opacity: self.opacity,
+            }
+        } else if self.keyframes.len() == 1 || t_secs <= self.keyframes[0].time_secs {
+            let k = &self.keyframes[0];
+            EvaluatedOverlayPose {
+                pos_x: k.pos_x,
+                pos_y: k.pos_y,
+                scale: k.scale,
+                rotation_deg: k.rotation_deg,
+                opacity: k.opacity,
+            }
+        } else if t_secs >= self.keyframes[self.keyframes.len() - 1].time_secs {
+            let k = &self.keyframes[self.keyframes.len() - 1];
+            EvaluatedOverlayPose {
+                pos_x: k.pos_x,
+                pos_y: k.pos_y,
+                scale: k.scale,
+                rotation_deg: k.rotation_deg,
+                opacity: k.opacity,
+            }
+        } else {
+            let hi_idx = self
+                .keyframes
+                .partition_point(|k| k.time_secs <= t_secs)
+                .clamp(1, self.keyframes.len() - 1);
+            let a = &self.keyframes[hi_idx - 1];
+            let b = &self.keyframes[hi_idx];
+            let span = (b.time_secs - a.time_secs).max(1e-6);
+            let u = ((t_secs - a.time_secs) / span).clamp(0.0, 1.0) as f32;
+            EvaluatedOverlayPose {
+                pos_x: a.pos_x + (b.pos_x - a.pos_x) * u,
+                pos_y: a.pos_y + (b.pos_y - a.pos_y) * u,
+                scale: a.scale + (b.scale - a.scale) * u,
+                rotation_deg: a.rotation_deg + (b.rotation_deg - a.rotation_deg) * u,
+                opacity: a.opacity + (b.opacity - a.opacity) * u,
+            }
+        };
+
+        // Apply optional smooth Fade-In and Fade-Out ramps relative to overlay visibility window
+        let ov_start = self.start_secs.unwrap_or(clip_start_secs);
+        let ov_end = self
+            .end_secs
+            .or_else(|| (clip_end_secs > 0.0).then_some(clip_end_secs));
+        let mut fade = 1.0_f32;
+        if self.fade_in_secs > 0.005 {
+            let dt = (t_secs - ov_start).max(0.0);
+            fade = fade.min((dt / self.fade_in_secs).clamp(0.0, 1.0) as f32);
+        }
+        if self.fade_out_secs > 0.005 {
+            if let Some(e) = ov_end {
+                let dt = (e - t_secs).max(0.0);
+                fade = fade.min((dt / self.fade_out_secs).clamp(0.0, 1.0) as f32);
+            }
+        }
+        pose.opacity = (pose.opacity * fade).clamp(0.0, 1.0);
+        pose
+    }
+}
+
+/// Render a keyframed / fading overlay (static image or animated GIF/WebP/APNG) into a lossless
+/// tight-bounded APNG aligned with the active clip segment `[ov_start, ov_end]` at `speed`.
+/// Returns `(box_x, box_y, fps)` for direct placement in FFmpeg's `overlay=x=box_x:y=box_y`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_keyframed_overlay_apng(
+    overlay: &ImageOverlay,
+    canvas_w: u32,
+    canvas_h: u32,
+    clip_start: f64,
+    clip_end: f64,
+    speed: f64,
+    out_path: &Path,
+) -> Result<(i32, i32, f64), String> {
+    let spd = speed.clamp(0.0625, 32.0);
+    let ov_s = overlay.start_secs.unwrap_or(clip_start).max(clip_start);
+    let ov_e = overlay.end_secs.unwrap_or(clip_end).min(clip_end);
+    let active_src_dur = (ov_e - ov_s).max(0.05);
+    let active_out_dur = (active_src_dur / spd).max(0.05);
+
+    // Choose smooth sample rate (24 fps, capped at 360 frames so memory & export time stay snappy)
+    let mut fps = 24.0_f64;
+    let mut n_frames = (active_out_dur * fps).ceil().max(2.0) as usize;
+    if n_frames > 360 {
+        n_frames = 360;
+        fps = (n_frames as f64 / active_out_dur).clamp(4.0, 24.0);
+    }
+    let delay_ms = ((1000.0 / fps).round() as u16).clamp(16, 500);
+
+    // 1) Pre-evaluate poses and compute union tight bounding box on canvas
+    let mut poses = Vec::with_capacity(n_frames);
+    let mut min_x = canvas_w as i32;
+    let mut min_y = canvas_h as i32;
+    let mut max_x = 0i32;
+    let mut max_y = 0i32;
+
+    for i in 0..n_frames {
+        let u = if n_frames <= 1 {
+            0.0
+        } else {
+            i as f64 / (n_frames - 1) as f64
+        };
+        let t_src = ov_s + u * active_src_dur;
+        let pose = overlay.evaluate_pose_at(t_src, clip_start, clip_end);
+        let (left, top, dw, dh) =
+            overlay.rect_in_canvas_for_pose(canvas_w as f32, canvas_h as f32, pose);
+        let cx = left + dw * 0.5;
+        let cy = top + dh * 0.5;
+        let rad = pose.rotation_deg.to_radians();
+        let c = rad.cos().abs();
+        let s = rad.sin().abs();
+        let ex = (dw * 0.5) * c + (dh * 0.5) * s + 2.0;
+        let ey = (dw * 0.5) * s + (dh * 0.5) * c + 2.0;
+        min_x = min_x.min((cx - ex).floor() as i32);
+        min_y = min_y.min((cy - ey).floor() as i32);
+        max_x = max_x.max((cx + ex).ceil() as i32);
+        max_y = max_y.max((cy + ey).ceil() as i32);
+        poses.push((t_src, pose));
+    }
+
+    let box_x = min_x.clamp(0, (canvas_w as i32 - 2).max(0));
+    let box_y = min_y.clamp(0, (canvas_h as i32 - 2).max(0));
+    let box_x1 = max_x.clamp(box_x + 2, canvas_w as i32);
+    let box_y1 = max_y.clamp(box_y + 2, canvas_h as i32);
+    let box_w = (box_x1 - box_x).max(2) as u32;
+    let box_h = (box_y1 - box_y).max(2) as u32;
+
+    // 2) Render each frame into the tight box and collect PNG chunks
+    let mut encoded_frames: Vec<(Vec<u8>, Vec<Vec<u8>>, u16)> = Vec::with_capacity(n_frames);
+    for (t_src, pose) in poses {
+        let mut frame_canvas = RgbaImage::from_pixel(box_w, box_h, Rgba([0, 0, 0, 0]));
+        if pose.opacity > 0.005 {
+            let src_img: &RgbaImage = if overlay.is_animated_image() {
+                let fi = overlay.frame_index_at(t_src, clip_start);
+                &overlay.anim_frames[fi].image
+            } else {
+                &overlay.image
+            };
+            let (left, top, dw, dh) =
+                overlay.rect_in_canvas_for_pose(canvas_w as f32, canvas_h as f32, pose);
+            let target_w = dw.round().max(1.0) as u32;
+            let target_h = dh.round().max(1.0) as u32;
+            let resized = if src_img.width() == target_w && src_img.height() == target_h {
+                src_img.clone()
+            } else {
+                image::imageops::resize(src_img, target_w, target_h, FilterType::Triangle)
+            };
+            let norm_rot = pose.rotation_deg.rem_euclid(360.0);
+            if norm_rot.abs() < 0.05 || (360.0 - norm_rot).abs() < 0.05 {
+                let dst_x = left.round() as i32 - box_x;
+                let dst_y = top.round() as i32 - box_y;
+                blend_rgba_over(&mut frame_canvas, &resized, dst_x, dst_y, pose.opacity);
+            } else {
+                let cx = left + dw * 0.5 - box_x as f32;
+                let cy = top + dh * 0.5 - box_y as f32;
+                blend_rgba_over_rotated(
+                    &mut frame_canvas,
+                    &resized,
+                    cx,
+                    cy,
+                    pose.rotation_deg.to_radians(),
+                    pose.opacity,
+                );
+            }
+        }
+        let (ihdr, idats) = encode_rgba_png_chunks(&frame_canvas)?;
+        encoded_frames.push((ihdr, idats, delay_ms));
+    }
+
+    write_apng_from_chunks(box_w, box_h, &encoded_frames, 1, out_path)?;
+    Ok((box_x, box_y, fps))
 }
 
 /// Composite all enabled image overlays (and optional on-video text image on top)
@@ -899,6 +1147,9 @@ fn load_video_overlay(id: u64, name: String, path: PathBuf) -> Result<ImageOverl
         opacity: 1.0,
         start_secs: None,
         end_secs: None,
+        keyframes: Vec::new(),
+        fade_in_secs: 0.0,
+        fade_out_secs: 0.0,
         image: first,
         anim_frames: frames,
         anim_duration_secs: duration_secs,
@@ -1078,5 +1329,43 @@ mod tests {
 
         // Center gap remains transparent
         assert_eq!(combined.get_pixel(100, 50)[3], 0);
+    }
+
+    #[test]
+    fn keyframe_interpolation_fade_and_apng_rendering_work() {
+        let img = RgbaImage::from_pixel(24, 24, Rgba([255, 40, 40, 255]));
+        let mut ov = ImageOverlay::from_rgba_image(1, "kf.png".into(), PathBuf::from("kf.png"), img);
+        ov.fade_in_secs = 0.5;
+        ov.upsert_keyframe(OverlayKeyframe {
+            time_secs: 0.0,
+            pos_x: 0.2,
+            pos_y: 0.5,
+            scale: 0.2,
+            rotation_deg: 0.0,
+            opacity: 1.0,
+        });
+        ov.upsert_keyframe(OverlayKeyframe {
+            time_secs: 2.0,
+            pos_x: 0.8,
+            pos_y: 0.5,
+            scale: 0.4,
+            rotation_deg: 180.0,
+            opacity: 0.5,
+        });
+        assert!(ov.has_motion_animation());
+
+        let p0 = ov.evaluate_pose_at(0.0, 0.0, 2.0);
+        assert!(p0.opacity < 0.01, "fade-in starts transparent");
+        let p_mid = ov.evaluate_pose_at(1.0, 0.0, 2.0);
+        assert!((p_mid.pos_x - 0.5).abs() < 0.01);
+        assert!((p_mid.rotation_deg - 90.0).abs() < 0.1);
+        assert!((p_mid.opacity - 0.75).abs() < 0.01);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let apng = dir.path().join("motion.apng");
+        let (_, _, fps) =
+            render_keyframed_overlay_apng(&ov, 200, 120, 0.0, 1.0, 1.0, &apng).expect("apng");
+        assert!(fps >= 10.0);
+        assert!(std::fs::metadata(&apng).expect("meta").len() > 200);
     }
 }

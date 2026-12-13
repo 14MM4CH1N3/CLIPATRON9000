@@ -5,6 +5,7 @@ mod app;
 mod batch;
 mod caption;
 mod combine;
+mod effects;
 mod export;
 mod loader;
 mod media;

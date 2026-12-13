@@ -28,13 +28,17 @@ pub enum CombineLayout {
     SideBySide,
     StackedVertical,
     OverlayOnTop,
+    Grid,
+    Freeform,
 }
 
 impl CombineLayout {
-    pub const ALL: [CombineLayout; 3] = [
+    pub const ALL: [CombineLayout; 5] = [
         CombineLayout::SideBySide,
         CombineLayout::StackedVertical,
         CombineLayout::OverlayOnTop,
+        CombineLayout::Grid,
+        CombineLayout::Freeform,
     ];
 
     pub fn label(self) -> &'static str {
@@ -42,6 +46,32 @@ impl CombineLayout {
             CombineLayout::SideBySide => "Side by Side",
             CombineLayout::StackedVertical => "Stacked (Top / Bottom)",
             CombineLayout::OverlayOnTop => "On Top (Layered)",
+            CombineLayout::Grid => "Grid",
+            CombineLayout::Freeform => "Freeform Canvas",
+        }
+    }
+
+    pub fn supports_free_drag(self) -> bool {
+        matches!(self, CombineLayout::OverlayOnTop | CombineLayout::Freeform)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CombineLayoutOptions {
+    /// Columns for `CombineLayout::Grid` (`0` = Auto `ceil(sqrt(N))`).
+    pub grid_columns: u32,
+    /// Fixed canvas width for `CombineLayout::Freeform`.
+    pub canvas_width: u32,
+    /// Fixed canvas height for `CombineLayout::Freeform`.
+    pub canvas_height: u32,
+}
+
+impl Default for CombineLayoutOptions {
+    fn default() -> Self {
+        Self {
+            grid_columns: 0,
+            canvas_width: 800,
+            canvas_height: 600,
         }
     }
 }
@@ -368,12 +398,13 @@ pub fn apply_item_transforms(
     out
 }
 
-/// Composite one frame of all enabled items according to `layout`, `gap_px`, and `bg_rgba`.
+/// Composite one frame of all enabled items according to `layout`, `opts`, `gap_px`, and `bg_rgba`.
 /// Used identically by both Live Preview and Final Export!
 pub fn composite_combine_frame(
     items: &[&CombineItem],
     frames: &[RgbaImage],
     layout: CombineLayout,
+    opts: CombineLayoutOptions,
     gap_px: u32,
     bg_rgba: [u8; 4],
 ) -> Option<RgbaImage> {
@@ -485,6 +516,76 @@ pub fn composite_combine_frame(
             }
             Some(canvas)
         }
+        CombineLayout::Grid => {
+            let n = items.len();
+            let cols = if opts.grid_columns > 0 {
+                (opts.grid_columns as usize).min(n).max(1)
+            } else {
+                (n as f64).sqrt().ceil().max(1.0) as usize
+            };
+            let rows = n.div_ceil(cols).max(1);
+            let cell_w = frames
+                .iter()
+                .map(|f| f.width())
+                .max()
+                .unwrap_or(64)
+                .max(2);
+            let cell_h = frames
+                .iter()
+                .map(|f| f.height())
+                .max()
+                .unwrap_or(64)
+                .max(2);
+            let total_w = (cols as u32) * cell_w + ((cols.saturating_sub(1)) as u32) * gap_px;
+            let total_h = (rows as u32) * cell_h + ((rows.saturating_sub(1)) as u32) * gap_px;
+            let out_w = (total_w.max(2) + 1) & !1;
+            let out_h = (total_h.max(2) + 1) & !1;
+            let mut canvas = RgbaImage::from_pixel(out_w, out_h, Rgba(bg_rgba));
+
+            for (idx, (item, img)) in items.iter().zip(frames.iter()).enumerate() {
+                let col = idx % cols;
+                let row = idx / cols;
+                let cell_x = (col as u32) * (cell_w + gap_px);
+                let cell_y = (row as u32) * (cell_h + gap_px);
+                let fit_s = ((cell_w as f32) / (img.width().max(1) as f32))
+                    .min((cell_h as f32) / (img.height().max(1) as f32));
+                let dw = ((img.width() as f32) * fit_s).round().max(2.0) as u32;
+                let dh = ((img.height() as f32) * fit_s).round().max(2.0) as u32;
+                let resized = if img.width() == dw && img.height() == dh {
+                    img.clone()
+                } else {
+                    image::imageops::resize(img, dw, dh, FilterType::Lanczos3)
+                };
+                let left = cell_x as i32 + ((cell_w as i32 - dw as i32) / 2);
+                let top = cell_y as i32 + ((cell_h as i32 - dh as i32) / 2);
+                blend_rgba_over(&mut canvas, &resized, left, top, item.opacity.clamp(0.0, 1.0));
+            }
+            Some(canvas)
+        }
+        CombineLayout::Freeform => {
+            let out_w = (opts.canvas_width.clamp(32, 4096) + 1) & !1;
+            let out_h = (opts.canvas_height.clamp(32, 4096) + 1) & !1;
+            let mut canvas = RgbaImage::from_pixel(out_w, out_h, Rgba(bg_rgba));
+
+            for (item, img) in items.iter().zip(frames.iter()) {
+                let fit_s = ((out_w as f32) / (img.width().max(1) as f32))
+                    .min((out_h as f32) / (img.height().max(1) as f32));
+                let s = fit_s * item.scale.clamp(0.05, 4.0);
+                let dw = ((img.width() as f32) * s).round().max(2.0) as u32;
+                let dh = ((img.height() as f32) * s).round().max(2.0) as u32;
+                let resized = if img.width() == dw && img.height() == dh {
+                    img.clone()
+                } else {
+                    image::imageops::resize(img, dw, dh, FilterType::Lanczos3)
+                };
+                let cx = item.pos_x * (out_w as f32);
+                let cy = item.pos_y * (out_h as f32);
+                let left = (cx - (dw as f32) * 0.5).round() as i32;
+                let top = (cy - (dh as f32) * 0.5).round() as i32;
+                blend_rgba_over(&mut canvas, &resized, left, top, item.opacity.clamp(0.0, 1.0));
+            }
+            Some(canvas)
+        }
     }
 }
 
@@ -492,6 +593,7 @@ pub fn composite_combine_frame(
 pub struct CombineExportRequest {
     pub items: Vec<CombineItem>,
     pub layout: CombineLayout,
+    pub layout_opts: CombineLayoutOptions,
     pub sync_mode: LoopSyncMode,
     pub master_speed: f64,
     pub gap_px: u32,
@@ -641,6 +743,7 @@ pub fn run_combine_export_sync(
                 &item_refs,
                 &per_item_imgs,
                 req.layout,
+                req.layout_opts,
                 req.gap_px,
                 bg_rgba,
             )
@@ -1445,6 +1548,7 @@ mod tests {
         let req_sbs = CombineExportRequest {
             items: vec![item_a.clone(), item_b.clone()],
             layout: CombineLayout::SideBySide,
+            layout_opts: CombineLayoutOptions::default(),
             sync_mode: LoopSyncMode::MatchLongest,
             master_speed: 1.0,
             gap_px: 0,
@@ -1491,5 +1595,68 @@ mod tests {
         assert!(sz_top > 100);
         let probed_top = probe_media(&p_top, None, None, false).expect("probe ontop");
         assert_eq!((probed_top.width, probed_top.height), (80, 60));
+    }
+
+    #[test]
+    fn grid_and_freeform_canvas_layouts_composite_exact_dimensions() {
+        let mk = |id: u64, rgba: [u8; 4]| {
+            let img = RgbaImage::from_pixel(40, 30, Rgba(rgba));
+            let item = CombineItem {
+                id,
+                path: PathBuf::from("m.png"),
+                name: format!("m{id}"),
+                enabled: true,
+                src_width: 40,
+                src_height: 30,
+                duration_secs: 0.0,
+                is_animated: false,
+                flip_h: false,
+                flip_v: false,
+                mirror: MirrorMode::Off,
+                manual_speed: 1.0,
+                pos_x: 0.25 * id as f32,
+                pos_y: 0.5,
+                scale: 0.5,
+                opacity: 1.0,
+                preview_frames: vec![DecodedCombineFrame {
+                    image: Arc::new(img.clone()),
+                    start_secs: 0.0,
+                }],
+            };
+            (item, img)
+        };
+        let (i1, f1) = mk(1, [255, 0, 0, 255]);
+        let (i2, f2) = mk(2, [0, 255, 0, 255]);
+        let (i3, f3) = mk(3, [0, 0, 255, 255]);
+        let items = [&i1, &i2, &i3];
+        let frames = vec![f1, f2, f3];
+
+        // Grid (auto 2x2 for 3 items, gap=4): width = 2*40+4 = 84, height = 2*30+4 = 64
+        let grid = composite_combine_frame(
+            &items,
+            &frames,
+            CombineLayout::Grid,
+            CombineLayoutOptions::default(),
+            4,
+            [0, 0, 0, 0],
+        )
+        .expect("grid");
+        assert_eq!(grid.dimensions(), (84, 64));
+
+        // Freeform Canvas with explicit 320x200 size
+        let free = composite_combine_frame(
+            &items,
+            &frames,
+            CombineLayout::Freeform,
+            CombineLayoutOptions {
+                grid_columns: 0,
+                canvas_width: 320,
+                canvas_height: 200,
+            },
+            0,
+            [10, 10, 10, 255],
+        )
+        .expect("freeform");
+        assert_eq!(free.dimensions(), (320, 200));
     }
 }

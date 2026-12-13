@@ -236,6 +236,12 @@ pub fn probe_media(
         return Err(format!("File not found: {}", path.display()));
     }
 
+    // Handle static still images (PNG without APNG, JPG/JPEG, BMP, static WebP) directly
+    // so images can be loaded as first-class timed clips in the sequence timeline.
+    if let Some(still_info) = try_probe_still_image(path, source.clone(), title.clone(), is_remote) {
+        return Ok(still_info);
+    }
+
     let output = crate::platform::tool_command("ffprobe")
         .args([
             "-v",
@@ -390,6 +396,103 @@ pub fn probe_media(
 
 pub fn is_animated_image_codec(codec: &str) -> bool {
     matches!(codec, "gif" | "webp" | "apng")
+}
+
+/// Returns true for static still images loaded as timed clips into the timeline.
+pub fn is_still_image_codec(codec: &str) -> bool {
+    codec == "still_image"
+}
+
+/// One clip (video, animated GIF/WebP/APNG, or static still image) in a multi-clip sequence.
+#[derive(Debug, Clone)]
+pub struct ClipSegment {
+    #[allow(dead_code)]
+    pub id: u64,
+    pub media: MediaInfo,
+    pub is_still_image: bool,
+    pub still_duration_secs: f64,
+    pub audio_track: Option<usize>,
+    pub subtitle_track: Option<usize>,
+}
+
+impl ClipSegment {
+    pub fn from_media(id: u64, media: MediaInfo) -> Self {
+        let is_still = is_still_image_codec(&media.video_codec);
+        let default_audio = if media.audio_tracks.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
+        let still_dur = if is_still {
+            media.duration_secs.clamp(0.2, 3600.0)
+        } else {
+            3.0
+        };
+        Self {
+            id,
+            media,
+            is_still_image: is_still,
+            still_duration_secs: still_dur,
+            audio_track: default_audio,
+            subtitle_track: None,
+        }
+    }
+
+    pub fn duration_secs(&self) -> f64 {
+        if self.is_still_image {
+            self.still_duration_secs.max(0.1)
+        } else {
+            self.media.duration_secs.max(0.05)
+        }
+    }
+
+    pub fn display_name(&self) -> &str {
+        if !self.media.title.trim().is_empty() {
+            &self.media.title
+        } else {
+            self.media
+                .path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Clip")
+        }
+    }
+}
+
+/// Total duration across all clips played back-to-back.
+pub fn sequence_total_duration(segments: &[ClipSegment]) -> f64 {
+    segments.iter().map(|s| s.duration_secs()).sum()
+}
+
+/// Return `(index, global_start, global_end)` for each segment in order.
+pub fn sequence_spans(segments: &[ClipSegment]) -> Vec<(usize, f64, f64)> {
+    let mut out = Vec::with_capacity(segments.len());
+    let mut cursor = 0.0;
+    for (idx, seg) in segments.iter().enumerate() {
+        let dur = seg.duration_secs();
+        out.push((idx, cursor, cursor + dur));
+        cursor += dur;
+    }
+    out
+}
+
+/// Map a global timeline timestamp `global_t` to `(segment_index, local_t_secs, segment_global_start)`.
+pub fn locate_in_sequence(segments: &[ClipSegment], global_t: f64) -> Option<(usize, f64, f64)> {
+    if segments.is_empty() {
+        return None;
+    }
+    let t = global_t.max(0.0);
+    let mut cursor = 0.0;
+    for (idx, seg) in segments.iter().enumerate() {
+        let dur = seg.duration_secs();
+        let end = cursor + dur;
+        if t < end || idx + 1 == segments.len() {
+            let local_t = (t - cursor).clamp(0.0, (dur - 0.001).max(0.0));
+            return Some((idx, local_t, cursor));
+        }
+        cursor = end;
+    }
+    None
 }
 
 /// Quickly probe the duration of an audio (or media) file in seconds using bundled `ffprobe`.
@@ -553,6 +656,67 @@ fn probe_packet_duration_fallback(path: &Path, fallback_fps: f64) -> Option<f64>
     } else {
         None
     }
+}
+
+fn try_probe_still_image(
+    path: &Path,
+    source: Option<String>,
+    title: Option<String>,
+    is_remote: bool,
+) -> Option<MediaInfo> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp") {
+        return None;
+    }
+
+    if ext == "png" {
+        if let Ok(file) = std::fs::File::open(path) {
+            if let Ok(dec) = image::codecs::png::PngDecoder::new(std::io::BufReader::new(file)) {
+                if dec.is_apng().unwrap_or(false) {
+                    return None; // Animated APNG -> probe normally
+                }
+            }
+        }
+    } else if ext == "webp" {
+        if let Ok(file) = std::fs::File::open(path) {
+            if let Ok(dec) = image::codecs::webp::WebPDecoder::new(std::io::BufReader::new(file)) {
+                if dec.has_animation() {
+                    return None; // Animated WebP -> probe normally
+                }
+            }
+        }
+    }
+
+    let (w, h) = image::image_dimensions(path).ok().or_else(|| {
+        image::open(path).ok().map(|img| (img.width(), img.height()))
+    })?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+
+    let fallback_title = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Image".to_string());
+
+    Some(MediaInfo {
+        path: path.to_path_buf(),
+        source: source.unwrap_or_else(|| path.display().to_string()),
+        title: title.unwrap_or(fallback_title),
+        duration_secs: 3.0,
+        width: w,
+        height: h,
+        fps: 30.0,
+        video_codec: "still_image".to_string(),
+        audio_tracks: Vec::new(),
+        subtitle_tracks: Vec::new(),
+        is_remote,
+    })
 }
 
 #[cfg(test)]

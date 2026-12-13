@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use ab_glyph::{point, Font, FontVec, GlyphId, PxScale, ScaleFont};
 use image::{Rgba, RgbaImage};
@@ -11,6 +11,47 @@ const FONT_CONDENSED_BOLD: &[u8] = include_bytes!("../assets/fonts/NotoSans-Cond
 const FONT_IMPACT_BLACK: &[u8] = include_bytes!("../assets/fonts/NotoSans-CondensedBlack.ttf");
 const FONT_MODERN_BOLD: &[u8] = include_bytes!("../assets/fonts/NotoSans-Bold.ttf");
 const FONT_CLASSIC_SERIF: &[u8] = include_bytes!("../assets/fonts/Caladea-Bold.ttf");
+const FONT_EMOJI_FALLBACK: &[u8] = include_bytes!("../assets/fonts/NotoEmoji-Regular.ttf");
+const FONT_SYMBOLS_FALLBACK: &[u8] = include_bytes!("../assets/fonts/NotoSansSymbols2-Regular.ttf");
+
+static EMOJI_FONT_VEC: OnceLock<FontVec> = OnceLock::new();
+static SYMBOLS_FONT_VEC: OnceLock<FontVec> = OnceLock::new();
+
+fn emoji_fallback_font() -> &'static FontVec {
+    EMOJI_FONT_VEC.get_or_init(|| {
+        FontVec::try_from_vec(FONT_EMOJI_FALLBACK.to_vec())
+            .expect("embedded NotoEmoji fallback font must be valid")
+    })
+}
+
+fn symbols_fallback_font() -> &'static FontVec {
+    SYMBOLS_FONT_VEC.get_or_init(|| {
+        FontVec::try_from_vec(FONT_SYMBOLS_FALLBACK.to_vec())
+            .expect("embedded NotoSansSymbols2 fallback font must be valid")
+    })
+}
+
+fn is_ignorable_text_char(ch: char) -> bool {
+    matches!(ch, '\u{FE0E}' | '\u{FE0F}' | '\u{200D}' | '\u{200B}')
+}
+
+fn resolve_glyph_for_char<'a>(primary: &'a FontVec, ch: char) -> (&'a FontVec, GlyphId) {
+    let gid = primary.glyph_id(ch);
+    if gid != GlyphId(0) {
+        return (primary, gid);
+    }
+    let emoji = emoji_fallback_font();
+    let egid = emoji.glyph_id(ch);
+    if egid != GlyphId(0) {
+        return (emoji, egid);
+    }
+    let sym = symbols_fallback_font();
+    let sgid = sym.glyph_id(ch);
+    if sgid != GlyphId(0) {
+        return (sym, sgid);
+    }
+    (primary, GlyphId(0))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CaptionMode {
@@ -79,6 +120,14 @@ impl FontChoice {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct TextStyleFlags {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct FloatingTextItem {
     pub id: u64,
@@ -89,6 +138,11 @@ pub struct FloatingTextItem {
     pub rotation_deg: f32, // clockwise degrees (-180..=180)
     pub text_color: [u8; 3],
     pub enabled: bool,
+    pub style: TextStyleFlags,
+    /// Optional per-text timeline visibility (OFF by default -> visible for entire clip).
+    pub timed: bool,
+    pub start_secs: Option<f64>,
+    pub end_secs: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -106,6 +160,10 @@ pub struct FloatingTextBox {
 pub struct CaptionConfig {
     pub mode: CaptionMode,
     pub last_active_mode: CaptionMode,
+    /// Independent layer flags allowing multiple text types (Above Banner + Top/Bottom + Free Floating) simultaneously.
+    pub above_enabled: bool,
+    pub top_bottom_enabled: bool,
+    pub free_enabled: bool,
     pub caption_text: String,
     pub top_text: String,
     pub bottom_text: String,
@@ -117,6 +175,13 @@ pub struct CaptionConfig {
     pub free_rotation_deg: f32,
     pub extra_free_texts: Vec<FloatingTextItem>,
     pub uppercase: bool,
+    pub style: TextStyleFlags,
+    pub top_bottom_timed: bool,
+    pub top_bottom_start_secs: Option<f64>,
+    pub top_bottom_end_secs: Option<f64>,
+    pub free_primary_timed: bool,
+    pub free_primary_start_secs: Option<f64>,
+    pub free_primary_end_secs: Option<f64>,
     pub font: FontChoice,
     pub size_scale: f32,
     pub text_color: [u8; 3],
@@ -131,6 +196,9 @@ impl Default for CaptionConfig {
         Self {
             mode: CaptionMode::Off,
             last_active_mode: CaptionMode::AboveContent,
+            above_enabled: false,
+            top_bottom_enabled: false,
+            free_enabled: false,
             caption_text: String::new(),
             top_text: String::new(),
             bottom_text: String::new(),
@@ -142,6 +210,13 @@ impl Default for CaptionConfig {
             free_rotation_deg: 0.0,
             extra_free_texts: Vec::new(),
             uppercase: false,
+            style: TextStyleFlags::default(),
+            top_bottom_timed: false,
+            top_bottom_start_secs: None,
+            top_bottom_end_secs: None,
+            free_primary_timed: false,
+            free_primary_start_secs: None,
+            free_primary_end_secs: None,
             font: FontChoice::Builtin(BuiltinFont::CondensedBold),
             size_scale: 1.0,
             text_color: [16, 16, 16],
@@ -227,6 +302,7 @@ impl CaptionConfig {
     }
 
     /// Toggle between Top/Bottom placement and Free Position anywhere on screen, carrying text over.
+    #[allow(dead_code)]
     pub fn set_free_position(&mut self, enabled: bool) {
         if self.free_position == enabled {
             return;
@@ -251,28 +327,69 @@ impl CaptionConfig {
         }
     }
 
-    pub fn is_active(&self) -> bool {
-        match self.mode {
-            CaptionMode::Off => false,
-            CaptionMode::AboveContent => !self.caption_text.trim().is_empty(),
-            CaptionMode::OnContent => {
-                if self.free_position {
-                    !self.free_text.trim().is_empty()
-                        || self
-                            .extra_free_texts
-                            .iter()
-                            .any(|it| it.enabled && !it.text.trim().is_empty())
-                } else {
-                    !self.top_text.trim().is_empty() || !self.bottom_text.trim().is_empty()
-                }
-            }
-        }
+    pub fn is_above_enabled(&self) -> bool {
+        self.mode != CaptionMode::Off
+            && (self.above_enabled || self.mode == CaptionMode::AboveContent)
     }
 
-    /// Stable hash for dirty-checking live preview re-renders.
+    pub fn is_top_bottom_enabled(&self) -> bool {
+        self.mode != CaptionMode::Off
+            && (self.top_bottom_enabled
+                || (self.mode == CaptionMode::OnContent && !self.free_position))
+    }
+
+    pub fn is_free_enabled(&self) -> bool {
+        self.mode != CaptionMode::Off
+            && (self.free_enabled
+                || (self.mode == CaptionMode::OnContent && self.free_position)
+                || self
+                    .extra_free_texts
+                    .iter()
+                    .any(|it| it.enabled && !it.text.trim().is_empty()))
+    }
+
+    pub fn has_any_timed_text(&self) -> bool {
+        if self.mode == CaptionMode::Off {
+            return false;
+        }
+        (self.is_top_bottom_enabled() && self.top_bottom_timed)
+            || (self.is_free_enabled() && self.free_primary_timed)
+            || self.extra_free_texts.iter().any(|it| it.enabled && it.timed)
+    }
+
+    pub fn is_active(&self) -> bool {
+        if self.mode == CaptionMode::Off {
+            return false;
+        }
+        let above = self.is_above_enabled() && !self.caption_text.trim().is_empty();
+        let tb = self.is_top_bottom_enabled()
+            && (!self.top_text.trim().is_empty() || !self.bottom_text.trim().is_empty());
+        let free = self.is_free_enabled()
+            && (!self.free_text.trim().is_empty()
+                || self
+                    .extra_free_texts
+                    .iter()
+                    .any(|it| it.enabled && !it.text.trim().is_empty()));
+        above || tb || free
+    }
+
+    /// Stable hash for dirty-checking live preview re-renders (including optional playhead visibility).
     pub fn render_key(&self, video_w: u32, video_h: u32) -> u64 {
+        self.render_key_at(video_w, video_h, None, 0.0)
+    }
+
+    pub fn render_key_at(
+        &self,
+        video_w: u32,
+        video_h: u32,
+        time_secs: Option<f64>,
+        clip_end_secs: f64,
+    ) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.mode.hash(&mut h);
+        self.above_enabled.hash(&mut h);
+        self.top_bottom_enabled.hash(&mut h);
+        self.free_enabled.hash(&mut h);
         self.caption_text.hash(&mut h);
         self.top_text.hash(&mut h);
         self.bottom_text.hash(&mut h);
@@ -282,6 +399,23 @@ impl CaptionConfig {
         self.pos_x.to_bits().hash(&mut h);
         self.pos_y.to_bits().hash(&mut h);
         self.free_rotation_deg.to_bits().hash(&mut h);
+        self.style.hash(&mut h);
+        let tb_vis = is_text_block_visible_at(
+            self.top_bottom_timed,
+            self.top_bottom_start_secs,
+            self.top_bottom_end_secs,
+            time_secs,
+            clip_end_secs,
+        );
+        tb_vis.hash(&mut h);
+        let fp_vis = is_text_block_visible_at(
+            self.free_primary_timed,
+            self.free_primary_start_secs,
+            self.free_primary_end_secs,
+            time_secs,
+            clip_end_secs,
+        );
+        fp_vis.hash(&mut h);
         self.extra_free_texts.len().hash(&mut h);
         for it in &self.extra_free_texts {
             it.id.hash(&mut h);
@@ -292,6 +426,15 @@ impl CaptionConfig {
             it.size_scale.to_bits().hash(&mut h);
             it.rotation_deg.to_bits().hash(&mut h);
             it.text_color.hash(&mut h);
+            it.style.hash(&mut h);
+            let it_vis = is_text_block_visible_at(
+                it.timed,
+                it.start_secs,
+                it.end_secs,
+                time_secs,
+                clip_end_secs,
+            );
+            it_vis.hash(&mut h);
         }
         self.uppercase.hash(&mut h);
         self.font.hash(&mut h);
@@ -305,6 +448,33 @@ impl CaptionConfig {
         video_h.hash(&mut h);
         h.finish()
     }
+}
+
+pub fn is_text_block_visible_at(
+    timed: bool,
+    start_secs: Option<f64>,
+    end_secs: Option<f64>,
+    time_secs: Option<f64>,
+    clip_end_secs: f64,
+) -> bool {
+    if !timed {
+        return true;
+    }
+    let Some(t) = time_secs else {
+        return true;
+    };
+    if let Some(s) = start_secs {
+        if t + 1e-4 < s {
+            return false;
+        }
+    }
+    let eff_end = end_secs.or_else(|| (clip_end_secs > 0.0).then_some(clip_end_secs));
+    if let Some(e) = eff_end {
+        if t - 1e-4 > e {
+            return false;
+        }
+    }
+    true
 }
 
 pub struct FontCatalog {
@@ -323,6 +493,12 @@ impl FontCatalog {
 
     pub fn system_fonts(&self) -> &[FontChoice] {
         &self.system_fonts
+    }
+
+    /// Re-scan OS system font directories and return the number of discovered fonts.
+    pub fn rescan_system_fonts(&mut self) -> usize {
+        self.system_fonts = scan_system_fonts();
+        self.system_fonts.len()
     }
 
     pub fn resolve_font(&mut self, choice: &FontChoice) -> Arc<FontVec> {
@@ -433,6 +609,28 @@ fn collect_fonts_recursive(
 pub struct RenderedCaption {
     pub mode: CaptionMode,
     pub image: RgbaImage,
+    #[allow(dead_code)]
+    pub font_px: f32,
+    #[allow(dead_code)]
+    pub floating_boxes: Vec<FloatingTextBox>,
+}
+
+pub struct TimedCaptionLayer {
+    pub image: RgbaImage,
+    pub start_secs: Option<f64>,
+    pub end_secs: Option<f64>,
+}
+
+pub struct RenderedCaptionLayers {
+    pub banner: Option<RgbaImage>,
+    pub on_video_layers: Vec<TimedCaptionLayer>,
+    #[allow(dead_code)]
+    pub font_px: f32,
+}
+
+pub struct RenderedCaptionPreview {
+    pub banner: Option<RgbaImage>,
+    pub on_video: Option<RgbaImage>,
     pub font_px: f32,
     pub floating_boxes: Vec<FloatingTextBox>,
 }
@@ -445,265 +643,514 @@ pub fn compute_dynamic_font_px(video_w: u32, video_h: u32, size_scale: f32) -> f
     (base * size_scale.clamp(0.1, 20.0)).clamp(10.0, 1200.0)
 }
 
-/// Render the caption banner (`AboveContent`) or full-frame transparent text overlay (`OnContent`).
-/// Both the live preview viewport and FFmpeg export call this exact function for 1:1 visual parity.
+fn render_above_banner_only(
+    config: &CaptionConfig,
+    font: &FontVec,
+    video_w: u32,
+    video_h: u32,
+) -> Option<(RgbaImage, f32)> {
+    if !config.is_above_enabled() || config.caption_text.trim().is_empty() {
+        return None;
+    }
+    let max_text_w = (video_w as f32 * 0.90).max(24.0);
+    let desired_px = compute_dynamic_font_px(video_w, video_h, config.size_scale);
+    let text = apply_case(&config.caption_text, config.uppercase);
+    let (font_px, lines) = if config.banner_grow_height {
+        let wrapped = wrap_text_break_long_words(font, desired_px, &text, max_text_w);
+        (desired_px, wrapped)
+    } else {
+        fit_wrapped_lines(
+            font,
+            &text,
+            desired_px,
+            max_text_w,
+            Some((video_h as f32 * 0.24).max(40.0)),
+        )
+    };
+    if lines.is_empty() {
+        return None;
+    }
+
+    let stroke_px = if config.outline_enabled {
+        ((font_px * 0.065 * config.outline_thickness.clamp(0.3, 2.5)).round() as i32).clamp(1, 36)
+    } else {
+        0
+    };
+
+    let scaled = font.as_scaled(PxScale::from(font_px));
+    let ascent = scaled.ascent();
+    let descent = scaled.descent();
+    let line_h = (ascent - descent + scaled.line_gap()).max(font_px * 1.12);
+    let pad_y = (font_px * 0.36).max(10.0) + stroke_px as f32;
+    let raw_h = (pad_y * 2.0 + line_h * lines.len() as f32).ceil() as u32;
+    let banner_h = ((raw_h + 1) & !1).max(2);
+
+    let w = video_w as usize;
+    let h = banner_h as usize;
+    let mut fill_alpha = vec![0u8; w * h];
+
+    let block_h = line_h * lines.len() as f32;
+    let start_y = ((banner_h as f32 - block_h) * 0.5).max(pad_y * 0.5);
+
+    for (idx, line) in lines.iter().enumerate() {
+        let line_w = measure_line_width(font, font_px, line);
+        let x = ((video_w as f32 - line_w) * 0.5).max(4.0);
+        let baseline_y = start_y + idx as f32 * line_h + ascent;
+        rasterize_line_into_mask(
+            font,
+            font_px,
+            line,
+            x,
+            baseline_y,
+            w,
+            h,
+            &mut fill_alpha,
+            config.style,
+        );
+    }
+
+    let outline_alpha = if stroke_px > 0 {
+        Some(dilate_alpha_disk(&fill_alpha, w, h, stroke_px))
+    } else {
+        None
+    };
+
+    let bg = config.banner_bg_color;
+    let mut img = RgbaImage::from_pixel(video_w, banner_h, Rgba([bg[0], bg[1], bg[2], 255]));
+    composite_text_onto_image(
+        &mut img,
+        &fill_alpha,
+        outline_alpha.as_deref(),
+        config.text_color,
+        config.outline_color,
+        true,
+    );
+    Some((img, font_px))
+}
+
+fn render_top_bottom_only(
+    config: &CaptionConfig,
+    font: &FontVec,
+    video_w: u32,
+    video_h: u32,
+) -> Option<(RgbaImage, f32)> {
+    if !config.is_top_bottom_enabled() {
+        return None;
+    }
+    let top_clean = apply_case(&config.top_text, config.uppercase);
+    let bottom_clean = apply_case(&config.bottom_text, config.uppercase);
+    let has_top = !top_clean.trim().is_empty();
+    let has_bottom = !bottom_clean.trim().is_empty();
+    if !has_top && !has_bottom {
+        return None;
+    }
+
+    let max_text_w = (video_w as f32 * 0.90).max(24.0);
+    let desired_px = compute_dynamic_font_px(video_w, video_h, config.size_scale);
+    let w = video_w as usize;
+    let h = video_h as usize;
+    let mut fill_alpha = vec![0u8; w * h];
+
+    let max_block_h = if has_top && has_bottom {
+        Some(video_h as f32 * 0.43)
+    } else {
+        Some(video_h as f32 * 0.85)
+    };
+
+    let (top_px, top_lines) = if has_top {
+        fit_wrapped_lines(font, &top_clean, desired_px, max_text_w, max_block_h)
+    } else {
+        (desired_px, Vec::new())
+    };
+    let (bottom_px, bottom_lines) = if has_bottom {
+        fit_wrapped_lines(font, &bottom_clean, desired_px, max_text_w, max_block_h)
+    } else {
+        (desired_px, Vec::new())
+    };
+
+    let effective_px = match (has_top, has_bottom) {
+        (true, true) => top_px.min(bottom_px),
+        (true, false) => top_px,
+        (false, true) => bottom_px,
+        (false, false) => desired_px,
+    };
+
+    let stroke_px = if config.outline_enabled {
+        ((effective_px * 0.075 * config.outline_thickness.clamp(0.3, 2.5)).round() as i32)
+            .clamp(1, 36)
+    } else {
+        0
+    };
+
+    let margin_y = (video_h as f32 * 0.035).max(8.0) + stroke_px as f32;
+
+    if !top_lines.is_empty() {
+        let scaled = font.as_scaled(PxScale::from(top_px));
+        let ascent = scaled.ascent();
+        let line_h = (ascent - scaled.descent() + scaled.line_gap()).max(top_px * 1.12);
+        for (idx, line) in top_lines.iter().enumerate() {
+            let line_w = measure_line_width(font, top_px, line);
+            let x = ((video_w as f32 - line_w) * 0.5).max(4.0);
+            let baseline_y = margin_y + idx as f32 * line_h + ascent;
+            rasterize_line_into_mask(
+                font,
+                top_px,
+                line,
+                x,
+                baseline_y,
+                w,
+                h,
+                &mut fill_alpha,
+                config.style,
+            );
+        }
+    }
+
+    if !bottom_lines.is_empty() {
+        let scaled = font.as_scaled(PxScale::from(bottom_px));
+        let ascent = scaled.ascent();
+        let line_h = (ascent - scaled.descent() + scaled.line_gap()).max(bottom_px * 1.12);
+        let block_h = line_h * bottom_lines.len() as f32;
+        let start_y = (video_h as f32 - margin_y - block_h).max(margin_y);
+        for (idx, line) in bottom_lines.iter().enumerate() {
+            let line_w = measure_line_width(font, bottom_px, line);
+            let x = ((video_w as f32 - line_w) * 0.5).max(4.0);
+            let baseline_y = start_y + idx as f32 * line_h + ascent;
+            rasterize_line_into_mask(
+                font,
+                bottom_px,
+                line,
+                x,
+                baseline_y,
+                w,
+                h,
+                &mut fill_alpha,
+                config.style,
+            );
+        }
+    }
+
+    let outline_alpha = if stroke_px > 0 {
+        Some(dilate_alpha_disk(&fill_alpha, w, h, stroke_px))
+    } else {
+        None
+    };
+
+    let mut img = RgbaImage::from_pixel(video_w, video_h, Rgba([0, 0, 0, 0]));
+    composite_text_onto_image(
+        &mut img,
+        &fill_alpha,
+        outline_alpha.as_deref(),
+        config.text_color,
+        config.outline_color,
+        false,
+    );
+    Some((img, effective_px))
+}
+
+/// Render simultaneous multi-type text layers (Above Video Banner + untimed/timed Top/Bottom + Free Floating)
+/// for export pipelines, separating timed text blocks so FFmpeg enables them over their exact time windows.
+pub fn render_caption_layers(
+    config: &CaptionConfig,
+    font: &FontVec,
+    video_w: u32,
+    video_h: u32,
+) -> Option<RenderedCaptionLayers> {
+    if !config.is_active() || video_w < 16 || video_h < 16 {
+        return None;
+    }
+    let mut font_px = compute_dynamic_font_px(video_w, video_h, config.size_scale);
+    let banner = render_above_banner_only(config, font, video_w, video_h).map(|(img, px)| {
+        font_px = px;
+        img
+    });
+
+    let mut untimed_canvas: Option<RgbaImage> = None;
+    let mut timed_layers: Vec<TimedCaptionLayer> = Vec::new();
+
+    if let Some((tb_img, px)) = render_top_bottom_only(config, font, video_w, video_h) {
+        font_px = px;
+        if config.top_bottom_timed {
+            timed_layers.push(TimedCaptionLayer {
+                image: tb_img,
+                start_secs: config.top_bottom_start_secs,
+                end_secs: config.top_bottom_end_secs,
+            });
+        } else {
+            let dst = untimed_canvas
+                .get_or_insert_with(|| RgbaImage::from_pixel(video_w, video_h, Rgba([0, 0, 0, 0])));
+            crate::overlay::blend_rgba_over(dst, &tb_img, 0, 0, 1.0);
+        }
+    }
+
+    if config.is_free_enabled() {
+        // Primary free-floating text (id = 0)
+        if !config.free_text.trim().is_empty() {
+            if config.free_primary_timed {
+                let mut layer = RgbaImage::from_pixel(video_w, video_h, Rgba([0, 0, 0, 0]));
+                if let Some((_, px)) = render_floating_text_block(
+                    &mut layer,
+                    font,
+                    0,
+                    &apply_case(&config.free_text, config.uppercase),
+                    config.pos_x,
+                    config.pos_y,
+                    config.size_scale,
+                    config.free_rotation_deg,
+                    config.text_color,
+                    config.outline_enabled,
+                    config.outline_thickness,
+                    config.outline_color,
+                    config.style,
+                ) {
+                    font_px = px;
+                    timed_layers.push(TimedCaptionLayer {
+                        image: layer,
+                        start_secs: config.free_primary_start_secs,
+                        end_secs: config.free_primary_end_secs,
+                    });
+                }
+            } else {
+                let dst = untimed_canvas.get_or_insert_with(|| {
+                    RgbaImage::from_pixel(video_w, video_h, Rgba([0, 0, 0, 0]))
+                });
+                if let Some((_, px)) = render_floating_text_block(
+                    dst,
+                    font,
+                    0,
+                    &apply_case(&config.free_text, config.uppercase),
+                    config.pos_x,
+                    config.pos_y,
+                    config.size_scale,
+                    config.free_rotation_deg,
+                    config.text_color,
+                    config.outline_enabled,
+                    config.outline_thickness,
+                    config.outline_color,
+                    config.style,
+                ) {
+                    font_px = px;
+                }
+            }
+        }
+
+        // Extra free-floating text items
+        for item in &config.extra_free_texts {
+            if !item.enabled || item.text.trim().is_empty() {
+                continue;
+            }
+            if item.timed {
+                let mut layer = RgbaImage::from_pixel(video_w, video_h, Rgba([0, 0, 0, 0]));
+                if render_floating_text_block(
+                    &mut layer,
+                    font,
+                    item.id,
+                    &apply_case(&item.text, config.uppercase),
+                    item.pos_x,
+                    item.pos_y,
+                    item.size_scale,
+                    item.rotation_deg,
+                    item.text_color,
+                    config.outline_enabled,
+                    config.outline_thickness,
+                    config.outline_color,
+                    item.style,
+                )
+                .is_some()
+                {
+                    timed_layers.push(TimedCaptionLayer {
+                        image: layer,
+                        start_secs: item.start_secs,
+                        end_secs: item.end_secs,
+                    });
+                }
+            } else {
+                let dst = untimed_canvas.get_or_insert_with(|| {
+                    RgbaImage::from_pixel(video_w, video_h, Rgba([0, 0, 0, 0]))
+                });
+                let _ = render_floating_text_block(
+                    dst,
+                    font,
+                    item.id,
+                    &apply_case(&item.text, config.uppercase),
+                    item.pos_x,
+                    item.pos_y,
+                    item.size_scale,
+                    item.rotation_deg,
+                    item.text_color,
+                    config.outline_enabled,
+                    config.outline_thickness,
+                    config.outline_color,
+                    item.style,
+                );
+            }
+        }
+    }
+
+    let mut on_video_layers = Vec::new();
+    if let Some(img) = untimed_canvas {
+        on_video_layers.push(TimedCaptionLayer {
+            image: img,
+            start_secs: None,
+            end_secs: None,
+        });
+    }
+    on_video_layers.extend(timed_layers);
+
+    if banner.is_none() && on_video_layers.is_empty() {
+        return None;
+    }
+
+    Some(RenderedCaptionLayers {
+        banner,
+        on_video_layers,
+        font_px,
+    })
+}
+
+/// Render live preview textures (simultaneous optional Above Video banner + composited On-Video text
+/// visible at `time_secs`) plus interactive hit-boxes for all visible Free Floating text items.
+pub fn render_caption_preview_at(
+    config: &CaptionConfig,
+    font: &FontVec,
+    video_w: u32,
+    video_h: u32,
+    time_secs: Option<f64>,
+    clip_end_secs: f64,
+) -> Option<RenderedCaptionPreview> {
+    if !config.is_active() || video_w < 16 || video_h < 16 {
+        return None;
+    }
+    let mut font_px = compute_dynamic_font_px(video_w, video_h, config.size_scale);
+    let banner = render_above_banner_only(config, font, video_w, video_h).map(|(img, px)| {
+        font_px = px;
+        img
+    });
+
+    let mut canvas: Option<RgbaImage> = None;
+    let mut floating_boxes = Vec::new();
+
+    if is_text_block_visible_at(
+        config.top_bottom_timed,
+        config.top_bottom_start_secs,
+        config.top_bottom_end_secs,
+        time_secs,
+        clip_end_secs,
+    ) {
+        if let Some((tb_img, px)) = render_top_bottom_only(config, font, video_w, video_h) {
+            font_px = px;
+            let dst = canvas
+                .get_or_insert_with(|| RgbaImage::from_pixel(video_w, video_h, Rgba([0, 0, 0, 0])));
+            crate::overlay::blend_rgba_over(dst, &tb_img, 0, 0, 1.0);
+        }
+    }
+
+    if config.is_free_enabled() {
+        if !config.free_text.trim().is_empty()
+            && is_text_block_visible_at(
+                config.free_primary_timed,
+                config.free_primary_start_secs,
+                config.free_primary_end_secs,
+                time_secs,
+                clip_end_secs,
+            )
+        {
+            let dst = canvas
+                .get_or_insert_with(|| RgbaImage::from_pixel(video_w, video_h, Rgba([0, 0, 0, 0])));
+            if let Some((fbox, px)) = render_floating_text_block(
+                dst,
+                font,
+                0,
+                &apply_case(&config.free_text, config.uppercase),
+                config.pos_x,
+                config.pos_y,
+                config.size_scale,
+                config.free_rotation_deg,
+                config.text_color,
+                config.outline_enabled,
+                config.outline_thickness,
+                config.outline_color,
+                config.style,
+            ) {
+                font_px = px;
+                floating_boxes.push(fbox);
+            }
+        }
+
+        for item in &config.extra_free_texts {
+            if !item.enabled || item.text.trim().is_empty() {
+                continue;
+            }
+            if !is_text_block_visible_at(
+                item.timed,
+                item.start_secs,
+                item.end_secs,
+                time_secs,
+                clip_end_secs,
+            ) {
+                continue;
+            }
+            let dst = canvas
+                .get_or_insert_with(|| RgbaImage::from_pixel(video_w, video_h, Rgba([0, 0, 0, 0])));
+            if let Some((fbox, _)) = render_floating_text_block(
+                dst,
+                font,
+                item.id,
+                &apply_case(&item.text, config.uppercase),
+                item.pos_x,
+                item.pos_y,
+                item.size_scale,
+                item.rotation_deg,
+                item.text_color,
+                config.outline_enabled,
+                config.outline_thickness,
+                config.outline_color,
+                item.style,
+            ) {
+                floating_boxes.push(fbox);
+            }
+        }
+    }
+
+    if banner.is_none() && canvas.is_none() {
+        return None;
+    }
+
+    Some(RenderedCaptionPreview {
+        banner,
+        on_video: canvas,
+        font_px,
+        floating_boxes,
+    })
+}
+
+/// Legacy single-image caption entry point (kept for batch mode & existing unit tests).
 pub fn render_caption_image(
     config: &CaptionConfig,
     font: &FontVec,
     video_w: u32,
     video_h: u32,
 ) -> Option<RenderedCaption> {
-    if !config.is_active() || video_w < 16 || video_h < 16 {
-        return None;
-    }
-
-    let max_text_w = (video_w as f32 * 0.90).max(24.0);
-    let desired_px = compute_dynamic_font_px(video_w, video_h, config.size_scale);
-
-    match config.mode {
-        CaptionMode::Off => None,
-        CaptionMode::AboveContent => {
-            let text = apply_case(&config.caption_text, config.uppercase);
-            let (font_px, lines) = if config.banner_grow_height {
-                // Grow banner height freely without auto-shrinking the chosen font size.
-                let wrapped = wrap_text_break_long_words(font, desired_px, &text, max_text_w);
-                (desired_px, wrapped)
-            } else {
-                // Keep top banner compact by auto-shrinking font to stay within ~24% of video height.
-                fit_wrapped_lines(
-                    font,
-                    &text,
-                    desired_px,
-                    max_text_w,
-                    Some((video_h as f32 * 0.24).max(40.0)),
-                )
-            };
-            if lines.is_empty() {
-                return None;
-            }
-
-            let stroke_px = if config.outline_enabled {
-                ((font_px * 0.065 * config.outline_thickness.clamp(0.3, 2.5)).round() as i32)
-                    .clamp(1, 36)
-            } else {
-                0
-            };
-
-            let scaled = font.as_scaled(PxScale::from(font_px));
-            let ascent = scaled.ascent();
-            let descent = scaled.descent();
-            let line_h = (ascent - descent + scaled.line_gap()).max(font_px * 1.12);
-            let pad_y = (font_px * 0.36).max(10.0) + stroke_px as f32;
-            let raw_h = (pad_y * 2.0 + line_h * lines.len() as f32).ceil() as u32;
-            // Ensure even height so FFmpeg yuv420p vstack never fails on odd dimensions
-            let banner_h = ((raw_h + 1) & !1).max(2);
-
-            let w = video_w as usize;
-            let h = banner_h as usize;
-            let mut fill_alpha = vec![0u8; w * h];
-
-            let block_h = line_h * lines.len() as f32;
-            let start_y = ((banner_h as f32 - block_h) * 0.5).max(pad_y * 0.5);
-
-            for (idx, line) in lines.iter().enumerate() {
-                let line_w = measure_line_width(font, font_px, line);
-                let x = ((video_w as f32 - line_w) * 0.5).max(4.0);
-                let baseline_y = start_y + idx as f32 * line_h + ascent;
-                rasterize_line_into_mask(font, font_px, line, x, baseline_y, w, h, &mut fill_alpha);
-            }
-
-            let outline_alpha = if stroke_px > 0 {
-                Some(dilate_alpha_disk(&fill_alpha, w, h, stroke_px))
-            } else {
-                None
-            };
-
-            let bg = config.banner_bg_color;
-            let mut img = RgbaImage::from_pixel(video_w, banner_h, Rgba([bg[0], bg[1], bg[2], 255]));
-            composite_text_onto_image(
-                &mut img,
-                &fill_alpha,
-                outline_alpha.as_deref(),
-                config.text_color,
-                config.outline_color,
-                true,
-            );
-
-            Some(RenderedCaption {
+    let preview = render_caption_preview_at(config, font, video_w, video_h, None, 0.0)?;
+    if let Some(banner) = preview.banner {
+        if config.mode == CaptionMode::AboveContent && preview.on_video.is_none() {
+            return Some(RenderedCaption {
                 mode: CaptionMode::AboveContent,
-                image: img,
-                font_px,
+                image: banner,
+                font_px: preview.font_px,
                 floating_boxes: Vec::new(),
-            })
-        }
-        CaptionMode::OnContent => {
-            let w = video_w as usize;
-            let h = video_h as usize;
-
-            if config.free_position {
-                let mut canvas = RgbaImage::from_pixel(video_w, video_h, Rgba([0, 0, 0, 0]));
-                let mut floating_boxes = Vec::new();
-                let mut primary_px = desired_px;
-
-                // Render primary free-floating text block (id = 0)
-                if !config.free_text.trim().is_empty() {
-                    if let Some((fbox, px)) = render_floating_text_block(
-                        &mut canvas,
-                        font,
-                        0,
-                        &apply_case(&config.free_text, config.uppercase),
-                        config.pos_x,
-                        config.pos_y,
-                        config.size_scale,
-                        config.free_rotation_deg,
-                        config.text_color,
-                        config.outline_enabled,
-                        config.outline_thickness,
-                        config.outline_color,
-                    ) {
-                        primary_px = px;
-                        floating_boxes.push(fbox);
-                    }
-                }
-
-                // Render any additional independent free-floating text blocks
-                for item in &config.extra_free_texts {
-                    if !item.enabled || item.text.trim().is_empty() {
-                        continue;
-                    }
-                    if let Some((fbox, _)) = render_floating_text_block(
-                        &mut canvas,
-                        font,
-                        item.id,
-                        &apply_case(&item.text, config.uppercase),
-                        item.pos_x,
-                        item.pos_y,
-                        item.size_scale,
-                        item.rotation_deg,
-                        item.text_color,
-                        config.outline_enabled,
-                        config.outline_thickness,
-                        config.outline_color,
-                    ) {
-                        floating_boxes.push(fbox);
-                    }
-                }
-
-                if floating_boxes.is_empty() {
-                    return None;
-                }
-
-                return Some(RenderedCaption {
-                    mode: CaptionMode::OnContent,
-                    image: canvas,
-                    font_px: primary_px,
-                    floating_boxes,
-                });
-            }
-
-            let mut fill_alpha = vec![0u8; w * h];
-
-            let top_clean = apply_case(&config.top_text, config.uppercase);
-            let bottom_clean = apply_case(&config.bottom_text, config.uppercase);
-            let has_top = !top_clean.trim().is_empty();
-            let has_bottom = !bottom_clean.trim().is_empty();
-            if !has_top && !has_bottom {
-                return None;
-            }
-
-            let max_block_h = if has_top && has_bottom {
-                Some(video_h as f32 * 0.43)
-            } else {
-                Some(video_h as f32 * 0.85)
-            };
-
-            let (top_px, top_lines) = if has_top {
-                fit_wrapped_lines(font, &top_clean, desired_px, max_text_w, max_block_h)
-            } else {
-                (desired_px, Vec::new())
-            };
-            let (bottom_px, bottom_lines) = if has_bottom {
-                fit_wrapped_lines(font, &bottom_clean, desired_px, max_text_w, max_block_h)
-            } else {
-                (desired_px, Vec::new())
-            };
-
-            let effective_px = match (has_top, has_bottom) {
-                (true, true) => top_px.min(bottom_px),
-                (true, false) => top_px,
-                (false, true) => bottom_px,
-                (false, false) => desired_px,
-            };
-
-            let stroke_px = if config.outline_enabled {
-                ((effective_px * 0.075 * config.outline_thickness.clamp(0.3, 2.5)).round() as i32)
-                    .clamp(1, 36)
-            } else {
-                0
-            };
-
-            let margin_y = (video_h as f32 * 0.035).max(8.0) + stroke_px as f32;
-
-            if !top_lines.is_empty() {
-                let scaled = font.as_scaled(PxScale::from(top_px));
-                let ascent = scaled.ascent();
-                let line_h = (ascent - scaled.descent() + scaled.line_gap()).max(top_px * 1.12);
-                for (idx, line) in top_lines.iter().enumerate() {
-                    let line_w = measure_line_width(font, top_px, line);
-                    let x = ((video_w as f32 - line_w) * 0.5).max(4.0);
-                    let baseline_y = margin_y + idx as f32 * line_h + ascent;
-                    rasterize_line_into_mask(font, top_px, line, x, baseline_y, w, h, &mut fill_alpha);
-                }
-            }
-
-            if !bottom_lines.is_empty() {
-                let scaled = font.as_scaled(PxScale::from(bottom_px));
-                let ascent = scaled.ascent();
-                let line_h =
-                    (ascent - scaled.descent() + scaled.line_gap()).max(bottom_px * 1.12);
-                let block_h = line_h * bottom_lines.len() as f32;
-                let start_y = (video_h as f32 - margin_y - block_h).max(margin_y);
-                for (idx, line) in bottom_lines.iter().enumerate() {
-                    let line_w = measure_line_width(font, bottom_px, line);
-                    let x = ((video_w as f32 - line_w) * 0.5).max(4.0);
-                    let baseline_y = start_y + idx as f32 * line_h + ascent;
-                    rasterize_line_into_mask(
-                        font,
-                        bottom_px,
-                        line,
-                        x,
-                        baseline_y,
-                        w,
-                        h,
-                        &mut fill_alpha,
-                    );
-                }
-            }
-
-            let outline_alpha = if stroke_px > 0 {
-                Some(dilate_alpha_disk(&fill_alpha, w, h, stroke_px))
-            } else {
-                None
-            };
-
-            let mut img = RgbaImage::from_pixel(video_w, video_h, Rgba([0, 0, 0, 0]));
-            composite_text_onto_image(
-                &mut img,
-                &fill_alpha,
-                outline_alpha.as_deref(),
-                config.text_color,
-                config.outline_color,
-                false,
-            );
-
-            Some(RenderedCaption {
-                mode: CaptionMode::OnContent,
-                image: img,
-                font_px: effective_px,
-                floating_boxes: Vec::new(),
-            })
+            });
         }
     }
+    if let Some(on_vid) = preview.on_video {
+        return Some(RenderedCaption {
+            mode: CaptionMode::OnContent,
+            image: on_vid,
+            font_px: preview.font_px,
+            floating_boxes: preview.floating_boxes,
+        });
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -720,6 +1167,7 @@ fn render_floating_text_block(
     outline_enabled: bool,
     outline_thickness: f32,
     outline_color: [u8; 3],
+    style: TextStyleFlags,
 ) -> Option<(FloatingTextBox, f32)> {
     if text.trim().is_empty() {
         return None;
@@ -755,7 +1203,8 @@ fn render_floating_text_block(
         .fold(0.0f32, f32::max)
         .max(8.0);
 
-    let pad = stroke_px as f32 + 6.0;
+    let italic_pad = if style.italic { (font_px * 0.25).ceil() } else { 0.0 };
+    let pad = stroke_px as f32 + 6.0 + italic_pad;
     let box_w = (max_line_w + pad * 2.0).ceil().max(8.0) as u32;
     let box_h = (block_h + pad * 2.0).ceil().max(8.0) as u32;
     let bw = box_w as usize;
@@ -766,7 +1215,17 @@ fn render_floating_text_block(
         let line_w = measure_line_width(font, font_px, line);
         let x = ((box_w as f32 - line_w) * 0.5).max(0.0);
         let baseline_y = pad + idx as f32 * line_h + ascent;
-        rasterize_line_into_mask(font, font_px, line, x, baseline_y, bw, bh, &mut fill_alpha);
+        rasterize_line_into_mask(
+            font,
+            font_px,
+            line,
+            x,
+            baseline_y,
+            bw,
+            bh,
+            &mut fill_alpha,
+            style,
+        );
     }
 
     let outline_alpha = if stroke_px > 0 {
@@ -891,16 +1350,28 @@ fn apply_case(text: &str, uppercase: bool) -> String {
 }
 
 fn measure_line_width(font: &FontVec, font_px: f32, line: &str) -> f32 {
-    let scaled = font.as_scaled(PxScale::from(font_px));
+    let scale = PxScale::from(font_px);
+    let primary_scaled = font.as_scaled(scale);
     let mut width = 0.0f32;
-    let mut prev: Option<GlyphId> = None;
+    let mut prev: Option<(*const FontVec, GlyphId)> = None;
     for ch in line.chars() {
-        let gid = font.glyph_id(ch);
-        if let Some(p) = prev {
-            width += scaled.kern(p, gid);
+        if is_ignorable_text_char(ch) {
+            continue;
+        }
+        let (use_font, gid) = resolve_glyph_for_char(font, ch);
+        let font_ptr = use_font as *const FontVec;
+        let scaled = if std::ptr::eq(use_font, font) {
+            primary_scaled
+        } else {
+            use_font.as_scaled(scale)
+        };
+        if let Some((prev_ptr, p)) = prev {
+            if prev_ptr == font_ptr {
+                width += scaled.kern(p, gid);
+            }
         }
         width += scaled.h_advance(gid);
-        prev = Some(gid);
+        prev = Some((font_ptr, gid));
     }
     width
 }
@@ -1000,35 +1471,111 @@ fn rasterize_line_into_mask(
     width: usize,
     height: usize,
     mask: &mut [u8],
+    style: TextStyleFlags,
 ) {
-    let scaled = font.as_scaled(PxScale::from(font_px));
+    let scale = PxScale::from(font_px);
+    let primary_scaled = font.as_scaled(scale);
+    let ascent = primary_scaled.ascent();
     let mut caret_x = start_x;
-    let mut prev: Option<GlyphId> = None;
+    let mut prev: Option<(*const FontVec, GlyphId)> = None;
+
+    let bold_radius: i32 = if style.bold {
+        (font_px * 0.042).round().clamp(1.0, 4.0) as i32
+    } else {
+        0
+    };
+    let italic_shear: f32 = if style.italic { 0.22 } else { 0.0 };
+
+    let mut stamp = |px: i32, py: i32, a: u8| {
+        if bold_radius == 0 {
+            if px >= 0 && py >= 0 && (px as usize) < width && (py as usize) < height {
+                let idx = (py as usize) * width + (px as usize);
+                if a > mask[idx] {
+                    mask[idx] = a;
+                }
+            }
+        } else {
+            for dy in -bold_radius..=bold_radius {
+                for dx in -bold_radius..=bold_radius {
+                    if dx * dx + dy * dy <= bold_radius * bold_radius + 1 {
+                        let nx = px + dx;
+                        let ny = py + dy;
+                        if nx >= 0 && ny >= 0 && (nx as usize) < width && (ny as usize) < height {
+                            let idx = (ny as usize) * width + (nx as usize);
+                            if a > mask[idx] {
+                                mask[idx] = a;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
 
     for ch in line.chars() {
-        let gid = font.glyph_id(ch);
-        if let Some(p) = prev {
-            caret_x += scaled.kern(p, gid);
+        if is_ignorable_text_char(ch) {
+            continue;
         }
-        let glyph = gid.with_scale_and_position(PxScale::from(font_px), point(caret_x, baseline_y));
-        if let Some(outlined) = font.outline_glyph(glyph) {
+        let (use_font, gid) = resolve_glyph_for_char(font, ch);
+        let font_ptr = use_font as *const FontVec;
+        let scaled = if std::ptr::eq(use_font, font) {
+            primary_scaled
+        } else {
+            use_font.as_scaled(scale)
+        };
+        if let Some((prev_ptr, p)) = prev {
+            if prev_ptr == font_ptr {
+                caret_x += scaled.kern(p, gid);
+            }
+        }
+        let glyph = gid.with_scale_and_position(scale, point(caret_x, baseline_y));
+        if let Some(outlined) = use_font.outline_glyph(glyph) {
             let bounds = outlined.px_bounds();
             let min_x = bounds.min.x.floor() as i32;
             let min_y = bounds.min.y.floor() as i32;
             outlined.draw(|gx, gy, cov| {
-                let px = min_x + gx as i32;
-                let py = min_y + gy as i32;
-                if px >= 0 && py >= 0 && (px as usize) < width && (py as usize) < height {
-                    let a = (cov.clamp(0.0, 1.0) * 255.0).round() as u8;
-                    let idx = (py as usize) * width + (px as usize);
-                    if a > mask[idx] {
-                        mask[idx] = a;
-                    }
+                let a = (cov.clamp(0.0, 1.0) * 255.0).round() as u8;
+                if a == 0 {
+                    return;
                 }
+                let py = min_y + gy as i32;
+                let shear_dx = if italic_shear > 0.0 {
+                    ((baseline_y - py as f32) * italic_shear).round() as i32
+                } else {
+                    0
+                };
+                let px = min_x + gx as i32 + shear_dx;
+                stamp(px, py, a);
             });
         }
         caret_x += scaled.h_advance(gid);
-        prev = Some(gid);
+        prev = Some((font_ptr, gid));
+    }
+
+    // Crisp horizontal rules for Underline and Strikethrough (automatically wrapped by outline!)
+    let end_x = caret_x;
+    if end_x > start_x + 1.0 {
+        let bar_h = (font_px * if style.bold { 0.085 } else { 0.062 })
+            .round()
+            .max(2.0) as i32;
+        let x0 = start_x.floor().max(0.0) as usize;
+        let x1 = (end_x.ceil() as usize).min(width);
+        let mut draw_bar = |y_center: f32| {
+            let y0 = (y_center - bar_h as f32 * 0.5).round() as i32;
+            let y1 = y0 + bar_h;
+            for py in y0.max(0)..y1.min(height as i32) {
+                let row = (py as usize) * width;
+                for px in x0..x1 {
+                    mask[row + px] = 255;
+                }
+            }
+        };
+        if style.underline {
+            draw_bar(baseline_y + (font_px * 0.13).max(2.0));
+        }
+        if style.strikethrough {
+            draw_bar(baseline_y - ascent * 0.36);
+        }
     }
 }
 
@@ -1234,10 +1781,73 @@ mod tests {
             rotation_deg: 20.0,
             text_color: [255, 220, 40],
             enabled: true,
+            style: TextStyleFlags::default(),
+            timed: false,
+            start_secs: None,
+            end_secs: None,
         });
         let multi = render_caption_image(&free_cfg, &free_font, 640, 360).expect("multi floating");
         assert_eq!(multi.floating_boxes.len(), 2);
         assert_eq!(multi.floating_boxes[0].item_id, 0);
         assert_eq!(multi.floating_boxes[1].item_id, 1);
+    }
+
+    #[test]
+    fn renders_emoji_fallback_formatting_styles_and_simultaneous_multi_type_timed_texts() {
+        let mut catalog = FontCatalog::discover();
+        let font = catalog.resolve_font(&FontChoice::Builtin(BuiltinFont::ModernBold));
+
+        // 1) Emoji fallback renders non-empty pixels instead of failing or returning blank
+        let mut emoji_cfg = CaptionConfig::default();
+        emoji_cfg.switch_mode(CaptionMode::OnContent);
+        emoji_cfg.top_text = "🔥😂❤️".to_string();
+        let emoji_img = render_caption_image(&emoji_cfg, &font, 480, 240).expect("emoji render");
+        let opaque_px = emoji_img
+            .image
+            .pixels()
+            .filter(|p| p[3] > 180)
+            .count();
+        assert!(opaque_px > 200, "emoji glyphs should render visible pixels via fallback font");
+
+        // 2) Bold / Italic / Underline / Strikethrough alter rendered pixels cleanly
+        let mut plain_cfg = CaptionConfig::default();
+        plain_cfg.switch_mode(CaptionMode::OnContent);
+        plain_cfg.top_text = "HELLO".to_string();
+        plain_cfg.outline_enabled = false;
+        let plain_img = render_caption_image(&plain_cfg, &font, 480, 240).expect("plain");
+        let mut styled_cfg = plain_cfg.clone();
+        styled_cfg.style = TextStyleFlags {
+            bold: true,
+            italic: true,
+            underline: true,
+            strikethrough: true,
+        };
+        let styled_img = render_caption_image(&styled_cfg, &font, 480, 240).expect("styled");
+        assert_ne!(plain_img.image.as_raw(), styled_img.image.as_raw());
+
+        // 3) Simultaneous Above Banner + Top/Bottom + Timed Free Floating texts
+        let mut combo = CaptionConfig::default();
+        combo.mode = CaptionMode::OnContent;
+        combo.above_enabled = true;
+        combo.top_bottom_enabled = true;
+        combo.free_enabled = true;
+        combo.caption_text = "BANNER".to_string();
+        combo.top_text = "TOP LINE".to_string();
+        combo.free_text = "POPUP".to_string();
+        combo.free_primary_timed = true;
+        combo.free_primary_start_secs = Some(2.0);
+        combo.free_primary_end_secs = Some(4.0);
+
+        let layers = render_caption_layers(&combo, &font, 480, 270).expect("combo layers");
+        assert!(layers.banner.is_some());
+        assert_eq!(layers.on_video_layers.len(), 2); // 1 untimed Top/Bottom + 1 timed Free Floating
+
+        let prev_early =
+            render_caption_preview_at(&combo, &font, 480, 270, Some(0.5), 5.0).expect("early");
+        assert!(prev_early.banner.is_some());
+        assert!(prev_early.floating_boxes.is_empty(), "timed popup hidden at 0.5s");
+        let prev_mid =
+            render_caption_preview_at(&combo, &font, 480, 270, Some(3.0), 5.0).expect("mid");
+        assert_eq!(prev_mid.floating_boxes.len(), 1, "timed popup visible at 3.0s");
     }
 }

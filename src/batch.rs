@@ -810,6 +810,7 @@ fn export_single_batch_item(
 
     let req = AnimExportRequest {
         media,
+        segments: Vec::new(),
         output_path: output_path.to_path_buf(),
         start_secs: 0.0,
         end_secs,
@@ -825,6 +826,7 @@ fn export_single_batch_item(
         subtitle_track: None,
         caption: resolved_caption,
         overlays: resolved_overlays,
+        effects: Vec::new(),
         target_size_mb: settings.target_size_mb,
     };
 

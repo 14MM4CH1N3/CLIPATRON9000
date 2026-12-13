@@ -16,11 +16,11 @@ use crate::caption::CaptionConfig;
 use crate::export::{
     append_overlay_layer_filter, attach_overlay_layer_input, build_resize_filter,
     compute_target_video_size, extract_meaningful_ffmpeg_error, format_file_size,
-    prepare_visual_layers, run_ffmpeg_with_progress, split_extra_args, AspectFitMode,
-    AspectRatioMode, AvailableEncoders, ExportError, ExportEvent, ExportHandle,
-    PreparedVisualLayers, QualityPreset, ResolutionPreset, TimedOverlayLayer,
+    prepare_visual_layers, resolve_active_clip_slices, run_ffmpeg_with_progress, split_extra_args,
+    ActiveClipSlice, AspectFitMode, AspectRatioMode, AvailableEncoders, ExportError, ExportEvent,
+    ExportHandle, PreparedVisualLayers, QualityPreset, ResolutionPreset, TimedOverlayLayer,
 };
-use crate::media::MediaInfo;
+use crate::media::{ClipSegment, MediaInfo};
 use crate::overlay::ImageOverlay;
 use crate::player::escape_ffmpeg_filter_path;
 
@@ -274,6 +274,8 @@ impl AnimAdvancedSettings {
 #[derive(Debug, Clone)]
 pub struct AnimExportRequest {
     pub media: MediaInfo,
+    /// Optional multi-clip sequence played back-to-back. If empty, falls back to single `media`.
+    pub segments: Vec<ClipSegment>,
     pub output_path: PathBuf,
     pub start_secs: f64,
     pub end_secs: f64,
@@ -289,6 +291,7 @@ pub struct AnimExportRequest {
     pub subtitle_track: Option<usize>,
     pub caption: CaptionConfig,
     pub overlays: Vec<ImageOverlay>,
+    pub effects: Vec<crate::effects::VideoEffect>,
     pub target_size_mb: Option<f64>,
 }
 
@@ -542,11 +545,80 @@ pub(crate) fn run_anim_export_sync(
     Ok((req.output_path.clone(), size_bytes))
 }
 
+fn attach_anim_source_inputs(
+    cmd: &mut Command,
+    req: &AnimExportRequest,
+    clip_duration: f64,
+    fps: f64,
+) -> (Vec<ActiveClipSlice>, usize) {
+    if req.media.video_codec == "image_sequence" {
+        cmd.args(["-f", "concat", "-safe", "0"])
+            .arg("-i")
+            .arg(&req.media.path);
+        let mut s = ClipSegment::from_media(1, req.media.clone());
+        s.subtitle_track = req.subtitle_track;
+        return (
+            vec![ActiveClipSlice {
+                seg: s,
+                local_start: req.start_secs,
+                local_dur: clip_duration,
+            }],
+            1,
+        );
+    }
+
+    let slices = resolve_active_clip_slices(
+        &req.segments,
+        &req.media,
+        None,
+        req.subtitle_track,
+        req.start_secs,
+        req.end_secs,
+    );
+    let is_multi_or_still = slices.len() > 1 || slices[0].seg.is_still_image;
+    let src_fps = fps.clamp(1.0, 60.0);
+    if is_multi_or_still {
+        for sl in &slices {
+            if sl.seg.is_still_image {
+                cmd.args([
+                    "-loop",
+                    "1",
+                    "-framerate",
+                    &format!("{src_fps:.4}"),
+                    "-t",
+                    &format!("{:.6}", sl.local_dur),
+                ])
+                .arg("-i")
+                .arg(&sl.seg.media.path);
+            } else if crate::media::is_animated_image_codec(&sl.seg.media.video_codec) {
+                cmd.arg("-i").arg(&sl.seg.media.path);
+            } else {
+                cmd.args(["-ss", &format!("{:.6}", sl.local_start)])
+                    .args(["-t", &format!("{:.6}", sl.local_dur)])
+                    .arg("-i")
+                    .arg(&sl.seg.media.path);
+            }
+        }
+        let n = slices.len();
+        (slices, n)
+    } else {
+        let sl0 = &slices[0];
+        if !crate::media::is_animated_image_codec(&sl0.seg.media.video_codec) {
+            cmd.args(["-ss", &format!("{:.6}", sl0.local_start)])
+                .args(["-t", &format!("{:.6}", sl0.local_dur)]);
+        }
+        cmd.arg("-i").arg(&sl0.seg.media.path);
+        (slices, 1)
+    }
+}
+
 /// Build the shared video filter_complex that handles subtitles, speed, fps, optional alpha trim
-/// crop, exact scale/aspect, optional image/text overlays, optional top banner, and optional
+/// crop, exact scale/aspect, multi-clip concat, optional overlays, optional top banner, and optional
 /// ping-pong bounce -> `[vpre]`.
+#[allow(clippy::too_many_arguments)]
 fn build_anim_video_graph(
     req: &AnimExportRequest,
+    slices: &[ActiveClipSlice],
     speed: f64,
     fps: f64,
     alpha_crop: Option<AlphaCropBox>,
@@ -555,6 +627,9 @@ fn build_anim_video_graph(
     overlay_inputs: &[(usize, &TimedOverlayLayer)],
 ) -> String {
     let speed_changed = (speed - 1.0).abs() > 0.001;
+    let is_image_seq = req.media.video_codec == "image_sequence";
+    let is_multi_or_still = !is_image_seq && (slices.len() > 1 || slices[0].seg.is_still_image);
+
     let resize_filter = build_resize_filter(
         layers.out_w,
         layers.out_h,
@@ -565,59 +640,155 @@ fn build_anim_video_graph(
     let crop_then_resize = if let Some(c) = alpha_crop {
         format!("crop={}:{}:{}:{},{resize_filter}", c.w, c.h, c.x, c.y)
     } else {
-        resize_filter
+        resize_filter.clone()
     };
-    let selected_sub = req
-        .subtitle_track
-        .and_then(|idx| req.media.subtitle_tracks.get(idx));
 
-    let base_chain = match selected_sub {
-        Some(track) if track.is_bitmap_subtitle() => {
-            let mut c = format!("[0:v:0][0:s:{}]overlay=eof_action=pass", track.track_index);
-            if speed_changed {
-                c.push_str(&format!(",setpts=(PTS-STARTPTS)/{speed:.6}"));
-            }
-            c.push_str(&format!(",fps={fps:.4},{crop_then_resize}[vbase]"));
-            c
+    let mut parts: Vec<String> = Vec::new();
+
+    if is_multi_or_still {
+        let slice_resize = if req.aspect_ratio == AspectRatioMode::Original {
+            format!(
+                "scale={0}:{1}:force_original_aspect_ratio=decrease:flags=lanczos,pad={0}:{1}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,setsar=1",
+                layers.out_w, layers.out_h
+            )
+        } else {
+            resize_filter
+        };
+        let mut seg_labels = Vec::with_capacity(slices.len());
+        for (si, sl) in slices.iter().enumerate() {
+            let lbl = format!("[sv{si}]");
+            let sub = sl
+                .seg
+                .subtitle_track
+                .and_then(|idx| sl.seg.media.subtitle_tracks.get(idx));
+            let chain = match sub {
+                Some(track) if track.is_bitmap_subtitle() => {
+                    format!(
+                        "[{si}:v:0][{si}:s:{}]overlay=eof_action=pass,fps={fps:.4},{slice_resize},format=rgba,setpts=PTS-STARTPTS{lbl}",
+                        track.track_index
+                    )
+                }
+                Some(track) => {
+                    let escaped = escape_ffmpeg_filter_path(&sl.seg.media.path);
+                    let sub_f = format!("subtitles=filename={escaped}:si={}", track.track_index);
+                    let mut f = Vec::new();
+                    if sl.local_start > 0.0001 {
+                        f.push(format!("setpts=PTS+{:.6}/TB", sl.local_start));
+                    }
+                    f.push(sub_f);
+                    f.push("setpts=PTS-STARTPTS".to_string());
+                    f.push(format!("fps={fps:.4}"));
+                    f.push(slice_resize.clone());
+                    f.push("format=rgba".to_string());
+                    format!("[{si}:v:0]{}{lbl}", f.join(","))
+                }
+                None => {
+                    let mut f = Vec::new();
+                    if !sl.seg.is_still_image
+                        && crate::media::is_animated_image_codec(&sl.seg.media.video_codec)
+                    {
+                        f.push(format!(
+                            "trim=start={:.6}:duration={:.6},setpts=PTS-STARTPTS",
+                            sl.local_start, sl.local_dur
+                        ));
+                    }
+                    f.push(format!("fps={fps:.4}"));
+                    f.push(slice_resize.clone());
+                    f.push("format=rgba".to_string());
+                    f.push("setpts=PTS-STARTPTS".to_string());
+                    format!("[{si}:v:0]{}{lbl}", f.join(","))
+                }
+            };
+            parts.push(chain);
+            seg_labels.push(lbl);
         }
-        Some(track) => {
-            let escaped = escape_ffmpeg_filter_path(&req.media.path);
-            let sub_filter = format!("subtitles=filename={escaped}:si={}", track.track_index);
-            let mut f = Vec::new();
-            if req.start_secs > 0.0001 {
-                f.push(format!("setpts=PTS+{:.6}/TB", req.start_secs));
-            }
-            f.push(sub_filter);
+        if seg_labels.len() == 1 {
             if speed_changed {
-                f.push(format!("setpts=(PTS-STARTPTS)/{speed:.6}"));
-            } else if req.start_secs > 0.0001 {
-                f.push("setpts=PTS-STARTPTS".to_string());
-            }
-            f.push(format!("fps={fps:.4}"));
-            f.push(crop_then_resize);
-            format!("[0:v:0]{}[vbase]", f.join(","))
-        }
-        None => {
-            let mut f = Vec::new();
-            let is_image_seq = req.media.video_codec == "image_sequence";
-            if !is_image_seq && crate::media::is_animated_image_codec(&req.media.video_codec) {
-                let clip_duration = (req.end_secs - req.start_secs).max(0.05);
-                f.push(format!(
-                    "trim=start={:.6}:duration={clip_duration:.6},setpts=PTS-STARTPTS",
-                    req.start_secs
+                parts.push(format!(
+                    "{}setpts=(PTS-STARTPTS)/{speed:.6},fps={fps:.4}[vbase]",
+                    seg_labels[0]
                 ));
+            } else {
+                parts.push(format!("{}null[vbase]", seg_labels[0]));
             }
-            if !is_image_seq && speed_changed {
-                f.push(format!("setpts=(PTS-STARTPTS)/{speed:.6}"));
+        } else {
+            let mut cat = format!(
+                "{}concat=n={}:v=1:a=0",
+                seg_labels.join(""),
+                seg_labels.len()
+            );
+            if speed_changed {
+                cat.push_str(&format!(",setpts=(PTS-STARTPTS)/{speed:.6},fps={fps:.4}"));
             }
-            f.push(format!("fps={fps:.4}"));
-            f.push(crop_then_resize);
-            format!("[0:v:0]{}[vbase]", f.join(","))
+            cat.push_str("[vbase]");
+            parts.push(cat);
         }
-    };
+    } else {
+        let sl0 = &slices[0];
+        let selected_sub = sl0
+            .seg
+            .subtitle_track
+            .and_then(|idx| sl0.seg.media.subtitle_tracks.get(idx));
 
-    let mut parts = vec![base_chain];
+        let base_chain = match selected_sub {
+            Some(track) if track.is_bitmap_subtitle() => {
+                let mut c = format!("[0:v:0][0:s:{}]overlay=eof_action=pass", track.track_index);
+                if speed_changed {
+                    c.push_str(&format!(",setpts=(PTS-STARTPTS)/{speed:.6}"));
+                }
+                c.push_str(&format!(",fps={fps:.4},{crop_then_resize}[vbase]"));
+                c
+            }
+            Some(track) => {
+                let escaped = escape_ffmpeg_filter_path(&sl0.seg.media.path);
+                let sub_filter = format!("subtitles=filename={escaped}:si={}", track.track_index);
+                let mut f = Vec::new();
+                if sl0.local_start > 0.0001 {
+                    f.push(format!("setpts=PTS+{:.6}/TB", sl0.local_start));
+                }
+                f.push(sub_filter);
+                if speed_changed {
+                    f.push(format!("setpts=(PTS-STARTPTS)/{speed:.6}"));
+                } else if sl0.local_start > 0.0001 {
+                    f.push("setpts=PTS-STARTPTS".to_string());
+                }
+                f.push(format!("fps={fps:.4}"));
+                f.push(crop_then_resize);
+                format!("[0:v:0]{}[vbase]", f.join(","))
+            }
+            None => {
+                let mut f = Vec::new();
+                if !is_image_seq && crate::media::is_animated_image_codec(&sl0.seg.media.video_codec)
+                {
+                    f.push(format!(
+                        "trim=start={:.6}:duration={:.6},setpts=PTS-STARTPTS",
+                        sl0.local_start, sl0.local_dur
+                    ));
+                }
+                if !is_image_seq && speed_changed {
+                    f.push(format!("setpts=(PTS-STARTPTS)/{speed:.6}"));
+                }
+                f.push(format!("fps={fps:.4}"));
+                f.push(crop_then_resize);
+                format!("[0:v:0]{}[vbase]", f.join(","))
+            }
+        };
+        parts.push(base_chain);
+    }
+
     let mut cur = "[vbase]".to_string();
+    let effect_filters = crate::effects::compile_effects_ffmpeg_filters(
+        &req.effects,
+        req.start_secs,
+        req.end_secs,
+        speed,
+        layers.out_w,
+        layers.out_h,
+    );
+    if !effect_filters.is_empty() {
+        parts.push(format!("[vbase]{}[vfx]", effect_filters.join(",")));
+        cur = "[vfx]".to_string();
+    }
 
     let mut has_anim_ov = false;
     for (k, (ov_idx, layer)) in overlay_inputs.iter().enumerate() {
@@ -653,9 +824,10 @@ fn build_anim_video_graph(
 
 fn attach_visual_layer_inputs<'a>(
     cmd: &mut Command,
+    start_input_idx: usize,
     layers: &'a PreparedVisualLayers,
 ) -> (Option<usize>, Vec<(usize, &'a TimedOverlayLayer)>) {
-    let mut next_input: usize = 1;
+    let mut next_input: usize = start_input_idx;
     let banner_idx = if let Some(banner_path) = &layers.banner_png {
         cmd.args(["-loop", "1"]).arg("-i").arg(banner_path);
         let idx = next_input;
@@ -751,17 +923,11 @@ fn run_gifski_export(
     // Spawn FFmpeg frame decoder piping raw RGBA directly into memory (zero temp PNGs!)
     let mut cmd = crate::platform::tool_command("ffmpeg");
     cmd.args(["-v", "error", "-nostdin"]);
-    if req.media.video_codec == "image_sequence" {
-        cmd.args(["-f", "concat", "-safe", "0"]);
-    } else if !crate::media::is_animated_image_codec(&req.media.video_codec) {
-        cmd.args(["-ss", &format!("{:.6}", req.start_secs)])
-            .args(["-t", &format!("{clip_duration:.6}")]);
-    }
-    cmd.arg("-i").arg(&req.media.path);
-
-    let (banner_idx, overlay_inputs) = attach_visual_layer_inputs(&mut cmd, layers);
+    let (slices, next_in) = attach_anim_source_inputs(&mut cmd, req, clip_duration, fps);
+    let (banner_idx, overlay_inputs) = attach_visual_layer_inputs(&mut cmd, next_in, layers);
     let graph = build_anim_video_graph(
         req,
+        &slices,
         speed,
         fps,
         alpha_crop,
@@ -942,17 +1108,11 @@ fn build_ffmpeg_anim_command(
 ) -> Result<Command, ExportError> {
     let mut cmd = crate::platform::tool_command("ffmpeg");
     cmd.args(["-y", "-v", "error", "-nostdin", "-nostats", "-progress", "pipe:1"]);
-    if req.media.video_codec == "image_sequence" {
-        cmd.args(["-f", "concat", "-safe", "0"]);
-    } else if !crate::media::is_animated_image_codec(&req.media.video_codec) {
-        cmd.args(["-ss", &format!("{:.6}", req.start_secs)])
-            .args(["-t", &format!("{clip_duration:.6}")]);
-    }
-    cmd.arg("-i").arg(&req.media.path);
-
-    let (banner_idx, overlay_inputs) = attach_visual_layer_inputs(&mut cmd, layers);
+    let (slices, next_in) = attach_anim_source_inputs(&mut cmd, req, clip_duration, fps);
+    let (banner_idx, overlay_inputs) = attach_visual_layer_inputs(&mut cmd, next_in, layers);
     let base_graph = build_anim_video_graph(
         req,
+        &slices,
         speed,
         fps,
         alpha_crop,
@@ -1533,6 +1693,7 @@ mod tests {
         cap_above.caption_text = "NATIVE GIFSKI TEST".to_string();
         let req_gif = AnimExportRequest {
             media: info.clone(),
+            segments: Vec::new(),
             output_path: gif_out.clone(),
             start_secs: 0.0,
             end_secs: 1.0,
@@ -1548,6 +1709,7 @@ mod tests {
             subtitle_track: None,
             caption: cap_above,
             overlays: Vec::new(),
+            effects: Vec::new(),
             target_size_mb: None,
         };
         let (p_gif, sz_gif) =
@@ -1568,6 +1730,7 @@ mod tests {
             adv.ping_pong = true;
             let req_webp = AnimExportRequest {
                 media: info.clone(),
+            segments: Vec::new(),
                 output_path: webp_out,
                 start_secs: 0.0,
                 end_secs: 0.8,
@@ -1583,6 +1746,7 @@ mod tests {
                 subtitle_track: None,
                 caption: cap_on,
                 overlays: Vec::new(),
+                effects: Vec::new(),
                 target_size_mb: None,
             };
             let (p_webp, sz_webp) =
@@ -1598,6 +1762,7 @@ mod tests {
             let avif_out = dir.path().join("out.avif");
             let req_avif = AnimExportRequest {
                 media: info.clone(),
+            segments: Vec::new(),
                 output_path: avif_out,
                 start_secs: 0.0,
                 end_secs: 0.8,
@@ -1617,6 +1782,7 @@ mod tests {
                 subtitle_track: None,
                 caption: CaptionConfig::default(),
                 overlays: Vec::new(),
+                effects: Vec::new(),
                 target_size_mb: None,
             };
             let (p_avif, sz_avif) =
@@ -1633,6 +1799,7 @@ mod tests {
                 let apng_out = dir.path().join(format!("out_{}.apng", q.label()));
                 let req_apng = AnimExportRequest {
                     media: info.clone(),
+            segments: Vec::new(),
                     output_path: apng_out,
                     start_secs: 0.0,
                     end_secs: 0.6,
@@ -1648,6 +1815,7 @@ mod tests {
                     subtitle_track: None,
                     caption: CaptionConfig::default(),
                     overlays: Vec::new(),
+                    effects: Vec::new(),
                     target_size_mb: None,
                 };
                 let (p_apng, sz_apng) = run_anim_export_sync(

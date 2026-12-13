@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 #[cfg(not(target_os = "macos"))]
@@ -22,23 +23,28 @@ use crate::batch::{
     SequenceGridLoader,
 };
 use crate::caption::{
-    compute_dynamic_font_px, render_caption_image, BuiltinFont, CaptionConfig, CaptionMode,
-    FloatingTextBox, FloatingTextItem, FontCatalog, FontChoice,
+    compute_dynamic_font_px, render_caption_image, render_caption_preview_at, BuiltinFont,
+    CaptionConfig, CaptionMode, FloatingTextBox, FloatingTextItem, FontCatalog, FontChoice,
 };
 use crate::combine::{
     apply_item_transforms, composite_combine_frame, compute_sync_plan, start_combine_export,
-    CombineExportRequest, CombineItem, CombineLayout, LoopSyncMode, MirrorMode,
+    CombineExportRequest, CombineItem, CombineLayout, CombineLayoutOptions, LoopSyncMode,
+    MirrorMode,
 };
+use crate::effects::{evaluate_effects_preview, EffectKind, VideoEffect};
 use crate::export::{
     compute_bitrate_budget, compute_target_video_size, encoder_crf_max, encoder_supports_crf,
     encoder_supports_lossless, format_file_size, parse_aspect_ratio, preset_choices_for_encoder,
     preset_short_label, start_export, AdvancedExportSettings, AspectFitMode, AspectRatioMode,
-    AvailableEncoders, CodecPreset, ExportEvent, ExportHandle, ExportRequest, ExternalAudioConfig,
-    ExternalAudioMode, QualityPreset, ResolutionPreset,
+    AudioMuteRegion, AvailableEncoders, CodecPreset, ExportEvent, ExportHandle, ExportRequest,
+    ExternalAudioConfig, ExternalAudioMode, QualityPreset, ResolutionPreset, SourceAudioSettings,
 };
 use crate::loader::{start_load, LoadEvent, LoadHandle};
-use crate::media::{format_timestamp, parse_timestamp, probe_audio_duration};
-use crate::overlay::ImageOverlay;
+use crate::media::{
+    format_timestamp, parse_timestamp, probe_audio_duration, probe_media, sequence_spans,
+    sequence_total_duration, ClipSegment, MediaInfo,
+};
+use crate::overlay::{ImageOverlay, OverlayKeyframe};
 use crate::platform::{load_app_settings, save_app_settings, AppSettings};
 use crate::player::VideoPlayer;
 use crate::theme;
@@ -75,6 +81,7 @@ enum SideTab {
     Export,
     Text,
     Images,
+    Effects,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +101,57 @@ enum OverlayDragMode {
 enum TimelinePaintTarget {
     Audio(u64),
     Overlay(u64),
+    MuteRegion(u64),
+    Effect(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum TimedTextTarget {
+    TopBottom,
+    FreePrimary,
+    ExtraFree(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum TimelineGroupMember {
+    Audio(u64),
+    Overlay(u64),
+    Effect(u64),
+    MuteRegion(u64),
+    TimedText(TimedTextTarget),
+}
+
+#[derive(Debug, Clone)]
+enum ClipboardItem {
+    Overlay(ImageOverlay),
+    ExternalAudio(ExternalAudioConfig),
+    Effect(VideoEffect),
+    FreeText(FloatingTextItem),
+    MuteRegion(AudioMuteRegion),
+}
+
+#[derive(Debug, Clone)]
+struct EditorSnapshot {
+    trim_start_secs: f64,
+    trim_end_secs: f64,
+    source_audio: SourceAudioSettings,
+    external_audios: Vec<ExternalAudioConfig>,
+    mute_video_audio: bool,
+    images_enabled: bool,
+    overlays: Vec<ImageOverlay>,
+    caption: CaptionConfig,
+    effects: Vec<VideoEffect>,
+    timeline_groups: HashMap<TimelineGroupMember, u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoveredTimelineItem {
+    Segment(usize),
+    ExternalAudio(u64),
+    Overlay(u64),
+    MuteRegion(u64),
+    TimedText(TimedTextTarget),
+    Effect(u64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -132,6 +190,47 @@ enum TimelineDragOp {
         id: u64,
     },
     OverlayPaint {
+        id: u64,
+        anchor_secs: f64,
+    },
+    MuteMove {
+        id: u64,
+        grab_offset_secs: f64,
+        span_secs: f64,
+    },
+    MuteResizeStart {
+        id: u64,
+    },
+    MuteResizeEnd {
+        id: u64,
+    },
+    MutePaint {
+        id: u64,
+        anchor_secs: f64,
+    },
+    TextMove {
+        target: TimedTextTarget,
+        grab_offset_secs: f64,
+        span_secs: f64,
+    },
+    TextResizeStart {
+        target: TimedTextTarget,
+    },
+    TextResizeEnd {
+        target: TimedTextTarget,
+    },
+    EffectMove {
+        id: u64,
+        grab_offset_secs: f64,
+        span_secs: f64,
+    },
+    EffectResizeStart {
+        id: u64,
+    },
+    EffectResizeEnd {
+        id: u64,
+    },
+    EffectPaint {
         id: u64,
         anchor_secs: f64,
     },
@@ -193,9 +292,11 @@ pub struct ClipatronApp {
     job_counter: u32,
 
     active_load: Option<LoadHandle>,
+    append_mode_load: bool,
     banner: BannerState,
 
     file_dialog_rx: Option<mpsc::Receiver<Option<PathBuf>>>,
+    add_clips_dialog_rx: Option<mpsc::Receiver<Option<Vec<PathBuf>>>>,
     save_dialog_rx: Option<mpsc::Receiver<Option<PathBuf>>>,
     font_dialog_rx: Option<mpsc::Receiver<Option<PathBuf>>>,
     audio_dialog_rx: Option<mpsc::Receiver<Option<Vec<PathBuf>>>>,
@@ -204,6 +305,9 @@ pub struct ClipatronApp {
     last_export_dir: Option<PathBuf>,
 
     player: VideoPlayer,
+    segments: Vec<ClipSegment>,
+    next_segment_id: u64,
+    selected_segment_idx: usize,
     scrubbing: bool,
     scrub_value: f64,
     was_playing_before_scrub: bool,
@@ -215,7 +319,10 @@ pub struct ClipatronApp {
     timeline_drag: Option<TimelineDragOp>,
     timeline_paint_target: Option<TimelinePaintTarget>,
 
-    // Multi-track external audio overlay/replacement
+    // Source clip audio volume, pitch, and mute regions + multi-track external audio
+    source_audio: SourceAudioSettings,
+    next_mute_region_id: u64,
+    selected_mute_region_id: Option<u64>,
     external_audios: Vec<ExternalAudioConfig>,
     mute_video_audio: bool,
     next_audio_id: u64,
@@ -223,6 +330,8 @@ pub struct ClipatronApp {
     audio_edit_synced_id: Option<u64>,
     ext_audio_offset_input: String,
     ext_audio_offset_valid: bool,
+    ext_audio_source_end_input: String,
+    ext_audio_source_end_valid: bool,
     ext_audio_start_input: String,
     ext_audio_start_valid: bool,
     ext_audio_end_input: String,
@@ -235,6 +344,7 @@ pub struct ClipatronApp {
     overlay_texture_frame: HashMap<u64, usize>,
     next_overlay_id: u64,
     selected_overlay_id: Option<u64>,
+    hovered_timeline_item: Option<HoveredTimelineItem>,
     overlay_time_synced_id: Option<u64>,
     overlay_start_input: String,
     overlay_start_valid: bool,
@@ -246,6 +356,26 @@ pub struct ClipatronApp {
     dragging_free_text_id: Option<u64>,
     free_text_drag_mode: OverlayDragMode,
     next_free_text_id: u64,
+
+    // Timed video effects scene
+    effects: Vec<VideoEffect>,
+    next_effect_id: u64,
+    selected_effect_id: Option<u64>,
+
+    // Timeline grouping mode (group multiple tracks and move in lockstep)
+    group_mode: bool,
+    group_selection: HashSet<TimelineGroupMember>,
+    timeline_groups: HashMap<TimelineGroupMember, u64>,
+    next_group_id: u64,
+
+    // Undo / Redo history + Copy / Paste clipboard for tracks & overlays
+    undo_stack: Vec<EditorSnapshot>,
+    redo_stack: Vec<EditorSnapshot>,
+    last_committed_snapshot: Option<EditorSnapshot>,
+    last_committed_hash: u64,
+    last_edit_observed_hash: u64,
+    last_edit_observed_at: Instant,
+    clipboard: Option<ClipboardItem>,
 
     // Trim state
     trim_start_secs: f64,
@@ -263,9 +393,11 @@ pub struct ClipatronApp {
     font_filter: String,
     caption: CaptionConfig,
     caption_preview_key: Option<u64>,
+    caption_banner_texture: Option<TextureHandle>,
     caption_preview_texture: Option<TextureHandle>,
     caption_preview_mode: CaptionMode,
     caption_preview_font_px: f32,
+    font_scan_status: Option<String>,
     caption_floating_boxes: Vec<FloatingTextBox>,
 
     // Export settings & state
@@ -334,6 +466,7 @@ pub struct ClipatronApp {
     combine_next_id: u64,
     combine_selected_id: Option<u64>,
     combine_layout: CombineLayout,
+    combine_layout_opts: CombineLayoutOptions,
     combine_sync_mode: LoopSyncMode,
     combine_gap_px: u32,
     combine_transparent_bg: bool,
@@ -402,8 +535,10 @@ impl ClipatronApp {
             temp_dir,
             job_counter: 0,
             active_load: None,
+            append_mode_load: false,
             banner: BannerState::Hidden,
             file_dialog_rx: None,
+            add_clips_dialog_rx: None,
             save_dialog_rx: None,
             font_dialog_rx: None,
             audio_dialog_rx: None,
@@ -411,6 +546,9 @@ impl ClipatronApp {
             last_browse_dir: home_dir.clone(),
             last_export_dir: initial_export_dir,
             player: VideoPlayer::new(),
+            segments: Vec::new(),
+            next_segment_id: 1,
+            selected_segment_idx: 0,
             scrubbing: false,
             scrub_value: 0.0,
             was_playing_before_scrub: false,
@@ -419,6 +557,9 @@ impl ClipatronApp {
             timeline_view_start: 0.0,
             timeline_drag: None,
             timeline_paint_target: None,
+            source_audio: SourceAudioSettings::default(),
+            next_mute_region_id: 1,
+            selected_mute_region_id: None,
             external_audios: Vec::new(),
             mute_video_audio: false,
             next_audio_id: 1,
@@ -426,6 +567,8 @@ impl ClipatronApp {
             audio_edit_synced_id: None,
             ext_audio_offset_input: "00:00.000".to_string(),
             ext_audio_offset_valid: true,
+            ext_audio_source_end_input: String::new(),
+            ext_audio_source_end_valid: true,
             ext_audio_start_input: "00:00.000".to_string(),
             ext_audio_start_valid: true,
             ext_audio_end_input: String::new(),
@@ -436,6 +579,7 @@ impl ClipatronApp {
             overlay_texture_frame: HashMap::new(),
             next_overlay_id: 1,
             selected_overlay_id: None,
+            hovered_timeline_item: None,
             overlay_time_synced_id: None,
             overlay_start_input: String::new(),
             overlay_start_valid: true,
@@ -451,6 +595,20 @@ impl ClipatronApp {
                 grab_offset: (0.0, 0.0),
             },
             next_free_text_id: 1,
+            effects: Vec::new(),
+            next_effect_id: 1,
+            selected_effect_id: None,
+            group_mode: false,
+            group_selection: HashSet::new(),
+            timeline_groups: HashMap::new(),
+            next_group_id: 1,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            last_committed_snapshot: None,
+            last_committed_hash: 0,
+            last_edit_observed_hash: 0,
+            last_edit_observed_at: Instant::now(),
+            clipboard: None,
             trim_start_secs: 0.0,
             trim_end_secs: 0.0,
             trim_start_input: "00:00.000".to_string(),
@@ -462,9 +620,11 @@ impl ClipatronApp {
             font_filter: String::new(),
             caption: CaptionConfig::default(),
             caption_preview_key: None,
+            caption_banner_texture: None,
             caption_preview_texture: None,
             caption_preview_mode: CaptionMode::Off,
             caption_preview_font_px: 0.0,
+            font_scan_status: None,
             caption_floating_boxes: Vec::new(),
             available_encoders,
             export_kind: ExportKind::Video,
@@ -526,6 +686,7 @@ impl ClipatronApp {
             combine_next_id: 1,
             combine_selected_id: None,
             combine_layout: CombineLayout::SideBySide,
+            combine_layout_opts: CombineLayoutOptions::default(),
             combine_sync_mode: LoopSyncMode::MatchLongest,
             combine_gap_px: 0,
             combine_transparent_bg: true,
@@ -628,16 +789,49 @@ impl ClipatronApp {
                         mode: ExternalAudioMode::Mix,
                         volume: ov.audio_volume,
                         offset_secs: 0.0,
+                        source_end_secs: None,
                         play_at_secs: ov.start_secs,
                         end_at_secs: ov.end_secs,
                         audio_duration_secs: Some(ov.anim_duration_secs),
                         playback_speed: ov.playback_speed,
+                        pitch_semitones: 0.0,
                         loop_audio: ov.loop_playback,
                     });
                 }
             }
         }
         self.player.set_external_audios(combined, ctx);
+    }
+
+    fn sync_source_audio_to_player(&mut self, ctx: &egui::Context) {
+        self.player.set_source_audio(self.source_audio.clone(), ctx);
+    }
+
+    fn add_mute_region_at_playhead(&mut self, ctx: &egui::Context) {
+        let dur = self.player.duration_secs().max(0.1);
+        let cur = self.player.position_secs().clamp(0.0, (dur - 0.1).max(0.0));
+        let end = (cur + 2.0).min(dur).max((cur + 0.1).min(dur));
+        let id = self.next_mute_region_id;
+        self.next_mute_region_id += 1;
+        self.source_audio.mute_regions.push(AudioMuteRegion {
+            id,
+            start_secs: cur,
+            end_secs: end,
+            enabled: true,
+        });
+        self.selected_mute_region_id = Some(id);
+        self.sync_source_audio_to_player(ctx);
+    }
+
+    fn remove_mute_region_by_id(&mut self, id: u64, ctx: &egui::Context) {
+        self.source_audio.mute_regions.retain(|m| m.id != id);
+        if self.selected_mute_region_id == Some(id) {
+            self.selected_mute_region_id = self.source_audio.mute_regions.first().map(|m| m.id);
+        }
+        if self.timeline_paint_target == Some(TimelinePaintTarget::MuteRegion(id)) {
+            self.timeline_paint_target = None;
+        }
+        self.sync_source_audio_to_player(ctx);
     }
 
     fn refresh_selected_audio_inputs(&mut self, force: bool) {
@@ -651,6 +845,11 @@ impl ClipatronApp {
         {
             self.ext_audio_offset_input = format_timestamp(ext.offset_secs, true);
             self.ext_audio_offset_valid = true;
+            self.ext_audio_source_end_input = ext
+                .source_end_secs
+                .map(|t| format_timestamp(t, true))
+                .unwrap_or_default();
+            self.ext_audio_source_end_valid = true;
             self.ext_audio_start_input =
                 format_timestamp(ext.play_at_secs.unwrap_or(0.0), true);
             self.ext_audio_start_valid = true;
@@ -662,6 +861,8 @@ impl ClipatronApp {
         } else {
             self.ext_audio_offset_input = "00:00.000".to_string();
             self.ext_audio_offset_valid = true;
+            self.ext_audio_source_end_input.clear();
+            self.ext_audio_source_end_valid = true;
             self.ext_audio_start_input = "00:00.000".to_string();
             self.ext_audio_start_valid = true;
             self.ext_audio_end_input.clear();
@@ -713,10 +914,12 @@ impl ClipatronApp {
                 mode,
                 volume: 1.0,
                 offset_secs: 0.0,
+                source_end_secs: None,
                 play_at_secs: start,
                 end_at_secs: None,
                 audio_duration_secs: audio_dur,
                 playback_speed: 1.0,
+                pitch_semitones: 0.0,
                 loop_audio: false,
             });
             last_added_id = Some(id);
@@ -753,6 +956,52 @@ impl ClipatronApp {
             }
             Err(_) => {
                 self.ext_audio_offset_valid = false;
+            }
+        }
+    }
+
+    fn sync_ext_audio_source_end_from_text(&mut self, reformat: bool, ctx: &egui::Context) {
+        let Some(sel_id) = self.selected_audio_id else {
+            return;
+        };
+        let trimmed = self.ext_audio_source_end_input.trim();
+        if trimmed.is_empty() {
+            self.ext_audio_source_end_valid = true;
+            let mut changed = false;
+            if let Some(ext) = self.external_audios.iter_mut().find(|e| e.id == sel_id) {
+                if ext.source_end_secs.is_some() {
+                    ext.source_end_secs = None;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.sync_external_audios_to_player(ctx);
+            }
+            return;
+        }
+        match parse_timestamp(trimmed) {
+            Ok(val) => {
+                let mut changed = false;
+                let mut formatted = val.max(0.05);
+                if let Some(ext) = self.external_audios.iter_mut().find(|e| e.id == sel_id) {
+                    let max_d = ext.audio_duration_secs.unwrap_or(f64::INFINITY);
+                    let clamped = val.clamp(ext.offset_secs + 0.05, max_d.max(ext.offset_secs + 0.05));
+                    formatted = clamped;
+                    if ext.source_end_secs.map(|v| (v - clamped).abs()).unwrap_or(1.0) > 0.001 {
+                        ext.source_end_secs = Some(clamped);
+                        changed = true;
+                    }
+                }
+                self.ext_audio_source_end_valid = true;
+                if reformat {
+                    self.ext_audio_source_end_input = format_timestamp(formatted, true);
+                }
+                if changed {
+                    self.sync_external_audios_to_player(ctx);
+                }
+            }
+            Err(_) => {
+                self.ext_audio_source_end_valid = false;
             }
         }
     }
@@ -1219,6 +1468,15 @@ impl ClipatronApp {
     }
 
     fn trigger_load(&mut self, source: String, ctx: &egui::Context) {
+        self.trigger_load_with_mode(source, false, ctx);
+    }
+
+    fn trigger_append_load(&mut self, source: String, ctx: &egui::Context) {
+        let append = !self.segments.is_empty();
+        self.trigger_load_with_mode(source, append, ctx);
+    }
+
+    fn trigger_load_with_mode(&mut self, source: String, append: bool, ctx: &egui::Context) {
         if self.is_loading() || self.is_exporting() {
             return;
         }
@@ -1231,11 +1489,139 @@ impl ClipatronApp {
         }
 
         let job_dir = self.next_job_dir("source");
+        self.append_mode_load = append;
         self.banner = BannerState::Loading {
-            message: "Preparing video...".to_string(),
+            message: if append {
+                "Appending clip...".to_string()
+            } else {
+                "Preparing video...".to_string()
+            },
             progress: None,
         };
         self.active_load = Some(start_load(cleaned, job_dir, ctx.clone()));
+    }
+
+    fn sync_segments_after_edit(&mut self, old_total: f64, ctx: &egui::Context) {
+        let was_at_end = self.trim_end_secs >= (old_total - 0.15).max(0.0);
+        let new_total = sequence_total_duration(&self.segments);
+        if self.segments.is_empty() {
+            self.selected_segment_idx = 0;
+        } else {
+            self.selected_segment_idx = self.selected_segment_idx.min(self.segments.len() - 1);
+        }
+        self.player.set_segments(self.segments.clone(), ctx);
+        if was_at_end || self.trim_end_secs > new_total {
+            self.set_trim_end(new_total);
+        }
+        if self.trim_start_secs >= self.trim_end_secs && new_total > 0.0 {
+            self.set_trim_start(0.0);
+        }
+        self.sync_external_audios_to_player(ctx);
+        self.update_window_title_for_sequence(ctx);
+    }
+
+    fn remove_segment_at(&mut self, idx: usize, ctx: &egui::Context) {
+        if self.segments.len() <= 1 || idx >= self.segments.len() {
+            return;
+        }
+        let old_total = sequence_total_duration(&self.segments);
+        self.segments.remove(idx);
+        if self.selected_segment_idx >= self.segments.len() {
+            self.selected_segment_idx = self.segments.len().saturating_sub(1);
+        }
+        self.sync_segments_after_edit(old_total, ctx);
+    }
+
+    fn move_segment(&mut self, idx: usize, delta: isize, ctx: &egui::Context) {
+        let len = self.segments.len();
+        if len <= 1 || idx >= len {
+            return;
+        }
+        let target = idx as isize + delta;
+        if target < 0 || target >= len as isize {
+            return;
+        }
+        let target = target as usize;
+        let old_total = sequence_total_duration(&self.segments);
+        self.segments.swap(idx, target);
+        self.selected_segment_idx = target;
+        self.sync_segments_after_edit(old_total, ctx);
+    }
+
+    fn append_media_segment(&mut self, info: MediaInfo, ctx: &egui::Context) {
+        let old_total = sequence_total_duration(&self.segments);
+        let was_at_end = self.segments.is_empty() || self.trim_end_secs >= (old_total - 0.15).max(0.0);
+
+        let id = self.next_segment_id;
+        self.next_segment_id += 1;
+        let seg = ClipSegment::from_media(id, info);
+        self.segments.push(seg);
+        let new_total = sequence_total_duration(&self.segments);
+        self.selected_segment_idx = self.segments.len() - 1;
+
+        self.player.set_segments(self.segments.clone(), ctx);
+        if was_at_end {
+            // Grow Clip Finish automatically so any audio/image tracks without a specified end time
+            // seamlessly continue into the newly appended clip's playtime.
+            self.set_trim_end(new_total);
+        }
+        self.sync_external_audios_to_player(ctx);
+        self.update_window_title_for_sequence(ctx);
+    }
+
+    fn append_local_clip_paths(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
+        let mut errors = Vec::new();
+        for path in paths {
+            if let Some(parent) = path.parent() {
+                self.last_browse_dir = Some(parent.to_path_buf());
+            }
+            match probe_media(&path, None, None, false) {
+                Ok(info) => {
+                    if self.segments.is_empty() {
+                        let id = self.next_segment_id;
+                        self.next_segment_id += 1;
+                        let seg = ClipSegment::from_media(id, info);
+                        let dur = seg.duration_secs();
+                        self.segments = vec![seg];
+                        self.selected_segment_idx = 0;
+                        self.scrubbing = false;
+                        self.scrub_value = 0.0;
+                        self.timeline_zoom = 1.0;
+                        self.timeline_view_start = 0.0;
+                        self.timeline_drag = None;
+                        self.timeline_paint_target = None;
+                        self.player.load_segments(self.segments.clone(), ctx);
+                        self.set_trim_start(0.0);
+                        self.set_trim_end(dur);
+                        self.sync_external_audios_to_player(ctx);
+                        self.update_window_title_for_sequence(ctx);
+                    } else {
+                        self.append_media_segment(info, ctx);
+                    }
+                }
+                Err(err) => errors.push(err),
+            }
+        }
+        if !errors.is_empty() {
+            self.banner = BannerState::Error(errors.join(" | "));
+        } else {
+            self.banner = BannerState::Hidden;
+        }
+    }
+
+    fn update_window_title_for_sequence(&self, ctx: &egui::Context) {
+        let title = if self.segments.len() > 1 {
+            format!(
+                "CLIPATRON9000 — {} (+{} more)",
+                self.segments[0].display_name(),
+                self.segments.len() - 1
+            )
+        } else if let Some(first) = self.segments.first() {
+            format!("CLIPATRON9000 — {}", first.display_name())
+        } else {
+            "CLIPATRON9000".to_string()
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
     }
 
     fn cancel_load(&mut self) {
@@ -1256,8 +1642,10 @@ impl ClipatronApp {
         let initial_dir = self.last_browse_dir.clone();
         self.file_dialog_rx = Some(run_file_dialog(ctx, move || {
             let mut dialog = rfd::FileDialog::new()
-                .set_title("Select Video or GIF File")
+                .set_title("Select Video, GIF, or Image File")
+                .add_filter("Videos, GIFs & Images", OVERLAY_MEDIA_EXTENSIONS)
                 .add_filter("Video & GIF Files", VIDEO_EXTENSIONS)
+                .add_filter("Image Files", IMAGE_EXTENSIONS)
                 .add_filter("All Files", &["*"]);
             if let Some(dir) = initial_dir {
                 if dir.is_dir() {
@@ -1265,6 +1653,28 @@ impl ClipatronApp {
                 }
             }
             dialog.pick_file()
+        }));
+    }
+
+    fn open_add_clips_picker(&mut self, ctx: &egui::Context) {
+        if self.is_loading() || self.is_exporting() || self.add_clips_dialog_rx.is_some() {
+            return;
+        }
+
+        let initial_dir = self.last_browse_dir.clone();
+        self.add_clips_dialog_rx = Some(run_file_dialog(ctx, move || {
+            let mut dialog = rfd::FileDialog::new()
+                .set_title("Add Clip(s) to Sequence (Videos, GIFs, or Images)")
+                .add_filter("Videos, GIFs & Images", OVERLAY_MEDIA_EXTENSIONS)
+                .add_filter("Video & GIF Files", VIDEO_EXTENSIONS)
+                .add_filter("Image Files", IMAGE_EXTENSIONS)
+                .add_filter("All Files", &["*"]);
+            if let Some(dir) = initial_dir {
+                if dir.is_dir() {
+                    dialog = dialog.set_directory(dir);
+                }
+            }
+            dialog.pick_files()
         }));
     }
 
@@ -1438,6 +1848,7 @@ impl ClipatronApp {
                     };
                 let request = ExportRequest {
                     media,
+                    segments: self.segments.clone(),
                     output_path,
                     start_secs: self.trim_start_secs,
                     end_secs: self.trim_end_secs,
@@ -1451,6 +1862,7 @@ impl ClipatronApp {
                     custom_width,
                     custom_height,
                     audio_track: self.player.selected_audio_track(),
+                    source_audio: self.source_audio.clone(),
                     external_audios: self.external_audios.clone(),
                     subtitle_track: self.player.selected_subtitle_track(),
                     caption: self.caption.clone(),
@@ -1459,6 +1871,7 @@ impl ClipatronApp {
                     } else {
                         Vec::new()
                     },
+                    effects: self.effects.clone(),
                     web_optimize: self.export_web_optimize,
                     target_size_mb,
                 };
@@ -1472,6 +1885,7 @@ impl ClipatronApp {
             ExportKind::AnimatedImage => {
                 let request = AnimExportRequest {
                     media,
+                    segments: self.segments.clone(),
                     output_path,
                     start_secs: self.trim_start_secs,
                     end_secs: self.trim_end_secs,
@@ -1491,6 +1905,7 @@ impl ClipatronApp {
                     } else {
                         Vec::new()
                     },
+                    effects: self.effects.clone(),
                     target_size_mb: if self.export_web_optimize {
                         self.parsed_target_mb()
                     } else {
@@ -1748,7 +2163,7 @@ impl ClipatronApp {
             self.combine_next_id += 1;
             match CombineItem::load_from_path(id, path) {
                 Ok(mut item) => {
-                    if !self.combine_items.is_empty() && self.combine_layout == CombineLayout::OverlayOnTop {
+                    if !self.combine_items.is_empty() && self.combine_layout.supports_free_drag() {
                         let step = (self.combine_items.len() % 5) as f32;
                         item.pos_x = (0.5 + (step - 1.5) * 0.06).clamp(0.15, 0.85);
                         item.pos_y = (0.5 + (step - 1.5) * 0.05).clamp(0.15, 0.85);
@@ -1879,6 +2294,7 @@ impl ClipatronApp {
         let req = CombineExportRequest {
             items: self.combine_items.clone(),
             layout: self.combine_layout,
+            layout_opts: self.combine_layout_opts,
             sync_mode: self.combine_sync_mode,
             master_speed: speed,
             gap_px: self.combine_gap_px,
@@ -2036,6 +2452,7 @@ impl ClipatronApp {
     fn refresh_caption_preview(&mut self, ctx: &egui::Context) {
         if !self.caption.is_active() {
             self.caption_preview_key = None;
+            self.caption_banner_texture = None;
             self.caption_preview_texture = None;
             self.caption_preview_mode = CaptionMode::Off;
             self.caption_floating_boxes.clear();
@@ -2051,31 +2468,75 @@ impl ClipatronApp {
             (640, 360)
         };
 
-        let key = self.caption.render_key(vw, vh);
+        let cur_time = if self.scrubbing {
+            self.scrub_value
+        } else {
+            self.player.position_secs()
+        };
+        let key = self
+            .caption
+            .render_key_at(vw, vh, Some(cur_time), self.trim_end_secs);
         if self.caption_preview_key == Some(key) {
             return;
         }
 
         let font = self.font_catalog.resolve_font(&self.caption.font);
-        if let Some(rendered) = render_caption_image(&self.caption, &font, vw, vh) {
-            let w = rendered.image.width() as usize;
-            let h = rendered.image.height() as usize;
-            let img = ColorImage::from_rgba_unmultiplied([w, h], rendered.image.as_raw());
-            match &mut self.caption_preview_texture {
-                Some(tex) => tex.set(img, TextureOptions::LINEAR),
-                None => {
-                    self.caption_preview_texture = Some(ctx.load_texture(
-                        "live_caption_preview",
-                        img,
-                        TextureOptions::LINEAR,
-                    ));
+        if let Some(rendered) = render_caption_preview_at(
+            &self.caption,
+            &font,
+            vw,
+            vh,
+            Some(cur_time),
+            self.trim_end_secs,
+        ) {
+            if let Some(banner) = rendered.banner {
+                let w = banner.width() as usize;
+                let h = banner.height() as usize;
+                let img = ColorImage::from_rgba_unmultiplied([w, h], banner.as_raw());
+                match &mut self.caption_banner_texture {
+                    Some(tex) => tex.set(img, TextureOptions::LINEAR),
+                    None => {
+                        self.caption_banner_texture = Some(ctx.load_texture(
+                            "live_caption_banner_preview",
+                            img,
+                            TextureOptions::LINEAR,
+                        ));
+                    }
                 }
+            } else {
+                self.caption_banner_texture = None;
             }
-            self.caption_preview_mode = rendered.mode;
+
+            if let Some(on_vid) = rendered.on_video {
+                let w = on_vid.width() as usize;
+                let h = on_vid.height() as usize;
+                let img = ColorImage::from_rgba_unmultiplied([w, h], on_vid.as_raw());
+                match &mut self.caption_preview_texture {
+                    Some(tex) => tex.set(img, TextureOptions::LINEAR),
+                    None => {
+                        self.caption_preview_texture = Some(ctx.load_texture(
+                            "live_caption_preview",
+                            img,
+                            TextureOptions::LINEAR,
+                        ));
+                    }
+                }
+            } else {
+                self.caption_preview_texture = None;
+            }
+
+            self.caption_preview_mode = if self.caption_preview_texture.is_some() {
+                CaptionMode::OnContent
+            } else if self.caption_banner_texture.is_some() {
+                CaptionMode::AboveContent
+            } else {
+                CaptionMode::Off
+            };
             self.caption_preview_font_px = rendered.font_px;
             self.caption_floating_boxes = rendered.floating_boxes;
             self.caption_preview_key = Some(key);
         } else {
+            self.caption_banner_texture = None;
             self.caption_preview_texture = None;
             self.caption_preview_mode = CaptionMode::Off;
             self.caption_floating_boxes.clear();
@@ -2127,6 +2588,22 @@ impl ClipatronApp {
                 }
                 Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
                     self.audio_dialog_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // Poll multi-clip append picker
+        if let Some(rx) = &self.add_clips_dialog_rx {
+            match rx.try_recv() {
+                Ok(Some(paths)) => {
+                    self.add_clips_dialog_rx = None;
+                    if !paths.is_empty() {
+                        self.append_local_clip_paths(paths, ctx);
+                    }
+                }
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.add_clips_dialog_rx = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
@@ -2319,23 +2796,34 @@ impl ClipatronApp {
 
         if let Some(info) = loaded_media {
             self.banner = BannerState::Hidden;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-                "CLIPATRON9000 — {}",
-                info.title
-            )));
-            let duration = info.duration_secs;
-            self.scrubbing = false;
-            self.scrub_value = 0.0;
-            self.timeline_zoom = 1.0;
-            self.timeline_view_start = 0.0;
-            self.timeline_drag = None;
-            self.timeline_paint_target = None;
-            self.player.load(info, ctx);
-            self.set_trim_start(0.0);
-            self.set_trim_end(duration);
+            let append = self.append_mode_load && !self.segments.is_empty();
+            self.append_mode_load = false;
+            if append {
+                self.append_media_segment(info, ctx);
+            } else {
+                let id = self.next_segment_id;
+                self.next_segment_id += 1;
+                let seg = ClipSegment::from_media(id, info);
+                let duration = seg.duration_secs();
+                self.segments = vec![seg];
+                self.selected_segment_idx = 0;
+                self.scrubbing = false;
+                self.scrub_value = 0.0;
+                self.timeline_zoom = 1.0;
+                self.timeline_view_start = 0.0;
+                self.timeline_drag = None;
+                self.timeline_paint_target = None;
+                self.player.load_segments(self.segments.clone(), ctx);
+                self.set_trim_start(0.0);
+                self.set_trim_end(duration);
+                self.sync_external_audios_to_player(ctx);
+                self.update_window_title_for_sequence(ctx);
+            }
         } else if let Some(err) = failed_msg {
+            self.append_mode_load = false;
             self.banner = BannerState::Error(err);
         } else if was_cancelled {
+            self.append_mode_load = false;
             self.banner = BannerState::Hidden;
         }
 
@@ -2604,6 +3092,643 @@ impl ClipatronApp {
         }
     }
 
+    fn toggle_play_pause_in_clip(&mut self, ctx: &egui::Context) {
+        if !self.player.has_media() {
+            return;
+        }
+        if self.player.is_playing() {
+            self.player.pause();
+        } else {
+            // If paused at or past Clip Finish, restart cleanly from Clip Start
+            if self.trim_end_secs > self.trim_start_secs + 0.02
+                && self.player.position_secs() >= self.trim_end_secs - 0.03
+            {
+                self.player.seek_to(self.trim_start_secs, ctx);
+            }
+            self.player.play(ctx);
+        }
+    }
+
+    fn delete_hovered_timeline_item(&mut self, item: HoveredTimelineItem, ctx: &egui::Context) {
+        match item {
+            HoveredTimelineItem::Segment(idx) => {
+                if self.segments.len() > 1 {
+                    self.remove_segment_at(idx, ctx);
+                }
+            }
+            HoveredTimelineItem::ExternalAudio(id) => {
+                self.remove_external_audio_by_id(id, ctx);
+            }
+            HoveredTimelineItem::Overlay(id) => {
+                self.selected_overlay_id = Some(id);
+                self.remove_selected_overlay(ctx);
+            }
+            HoveredTimelineItem::MuteRegion(id) => {
+                self.remove_mute_region_by_id(id, ctx);
+            }
+            HoveredTimelineItem::TimedText(target) => match target {
+                TimedTextTarget::TopBottom => {
+                    self.caption.top_bottom_timed = false;
+                }
+                TimedTextTarget::FreePrimary => {
+                    self.caption.free_primary_timed = false;
+                }
+                TimedTextTarget::ExtraFree(id) => {
+                    self.caption.extra_free_texts.retain(|it| it.id != id);
+                    if self.selected_free_text_id == id {
+                        self.selected_free_text_id = 0;
+                    }
+                }
+            },
+            HoveredTimelineItem::Effect(id) => {
+                self.effects.retain(|e| e.id != id);
+                if self.selected_effect_id == Some(id) {
+                    self.selected_effect_id = self.effects.first().map(|e| e.id);
+                }
+                if self.timeline_paint_target == Some(TimelinePaintTarget::Effect(id)) {
+                    self.timeline_paint_target = None;
+                }
+            }
+        }
+    }
+
+    fn remove_external_audio_by_id(&mut self, id: u64, ctx: &egui::Context) {
+        self.external_audios.retain(|a| a.id != id);
+        if self.selected_audio_id == Some(id) {
+            self.selected_audio_id = self.external_audios.first().map(|a| a.id);
+        }
+        if self.timeline_paint_target == Some(TimelinePaintTarget::Audio(id)) {
+            self.timeline_paint_target = None;
+        }
+        self.refresh_selected_audio_inputs(true);
+        self.sync_external_audios_to_player(ctx);
+    }
+
+    fn capture_editor_snapshot(&self) -> EditorSnapshot {
+        EditorSnapshot {
+            trim_start_secs: self.trim_start_secs,
+            trim_end_secs: self.trim_end_secs,
+            source_audio: self.source_audio.clone(),
+            external_audios: self.external_audios.clone(),
+            mute_video_audio: self.mute_video_audio,
+            images_enabled: self.images_enabled,
+            overlays: self.overlays.clone(),
+            caption: self.caption.clone(),
+            effects: self.effects.clone(),
+            timeline_groups: self.timeline_groups.clone(),
+        }
+    }
+
+    fn editor_state_fingerprint(&self) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.trim_start_secs.to_bits().hash(&mut h);
+        self.trim_end_secs.to_bits().hash(&mut h);
+        self.source_audio.volume.to_bits().hash(&mut h);
+        self.source_audio.pitch_semitones.to_bits().hash(&mut h);
+        self.source_audio.mute_regions.len().hash(&mut h);
+        for m in &self.source_audio.mute_regions {
+            m.id.hash(&mut h);
+            m.enabled.hash(&mut h);
+            m.start_secs.to_bits().hash(&mut h);
+            m.end_secs.to_bits().hash(&mut h);
+        }
+        self.mute_video_audio.hash(&mut h);
+        self.external_audios.len().hash(&mut h);
+        for a in &self.external_audios {
+            a.id.hash(&mut h);
+            a.enabled.hash(&mut h);
+            a.volume.to_bits().hash(&mut h);
+            a.offset_secs.to_bits().hash(&mut h);
+            a.source_end_secs.map(|v| v.to_bits()).hash(&mut h);
+            a.play_at_secs.map(|v| v.to_bits()).hash(&mut h);
+            a.end_at_secs.map(|v| v.to_bits()).hash(&mut h);
+            a.playback_speed.to_bits().hash(&mut h);
+            a.pitch_semitones.to_bits().hash(&mut h);
+        }
+        self.images_enabled.hash(&mut h);
+        self.overlays.len().hash(&mut h);
+        for o in &self.overlays {
+            o.id.hash(&mut h);
+            o.enabled.hash(&mut h);
+            o.pos_x.to_bits().hash(&mut h);
+            o.pos_y.to_bits().hash(&mut h);
+            o.scale.to_bits().hash(&mut h);
+            o.rotation_deg.to_bits().hash(&mut h);
+            o.opacity.to_bits().hash(&mut h);
+            o.start_secs.map(|v| v.to_bits()).hash(&mut h);
+            o.end_secs.map(|v| v.to_bits()).hash(&mut h);
+            o.fade_in_secs.to_bits().hash(&mut h);
+            o.fade_out_secs.to_bits().hash(&mut h);
+            o.keyframes.len().hash(&mut h);
+            for k in &o.keyframes {
+                k.time_secs.to_bits().hash(&mut h);
+                k.pos_x.to_bits().hash(&mut h);
+                k.pos_y.to_bits().hash(&mut h);
+                k.scale.to_bits().hash(&mut h);
+                k.rotation_deg.to_bits().hash(&mut h);
+                k.opacity.to_bits().hash(&mut h);
+            }
+            o.audio_enabled.hash(&mut h);
+            o.audio_volume.to_bits().hash(&mut h);
+            o.playback_speed.to_bits().hash(&mut h);
+            o.loop_playback.hash(&mut h);
+        }
+        self.caption.render_key(1, 1).hash(&mut h);
+        self.caption.top_bottom_timed.hash(&mut h);
+        self.caption
+            .top_bottom_start_secs
+            .map(|v| v.to_bits())
+            .hash(&mut h);
+        self.caption
+            .top_bottom_end_secs
+            .map(|v| v.to_bits())
+            .hash(&mut h);
+        self.caption.free_primary_timed.hash(&mut h);
+        self.caption
+            .free_primary_start_secs
+            .map(|v| v.to_bits())
+            .hash(&mut h);
+        self.caption
+            .free_primary_end_secs
+            .map(|v| v.to_bits())
+            .hash(&mut h);
+        for it in &self.caption.extra_free_texts {
+            it.timed.hash(&mut h);
+            it.start_secs.map(|v| v.to_bits()).hash(&mut h);
+            it.end_secs.map(|v| v.to_bits()).hash(&mut h);
+        }
+        self.effects.len().hash(&mut h);
+        for fx in &self.effects {
+            fx.id.hash(&mut h);
+            fx.kind.hash(&mut h);
+            fx.enabled.hash(&mut h);
+            fx.start_secs.to_bits().hash(&mut h);
+            fx.end_secs.to_bits().hash(&mut h);
+            fx.intensity.to_bits().hash(&mut h);
+            fx.center_x.to_bits().hash(&mut h);
+            fx.center_y.to_bits().hash(&mut h);
+            fx.color.hash(&mut h);
+        }
+        self.timeline_groups.len().hash(&mut h);
+        h.finish()
+    }
+
+    fn record_undo_checkpoint_if_needed(&mut self) {
+        if !self.player.has_media() {
+            return;
+        }
+        let cur_hash = self.editor_state_fingerprint();
+        if self.last_committed_snapshot.is_none() {
+            self.last_committed_snapshot = Some(self.capture_editor_snapshot());
+            self.last_committed_hash = cur_hash;
+            self.last_edit_observed_hash = cur_hash;
+            self.last_edit_observed_at = Instant::now();
+            return;
+        }
+        if cur_hash != self.last_edit_observed_hash {
+            self.last_edit_observed_hash = cur_hash;
+            self.last_edit_observed_at = Instant::now();
+        }
+        let busy_dragging = self.timeline_drag.is_some()
+            || self.dragging_overlay_id.is_some()
+            || self.dragging_free_text_id.is_some();
+        if !busy_dragging
+            && cur_hash != self.last_committed_hash
+            && self.last_edit_observed_at.elapsed().as_millis() >= 250
+        {
+            if let Some(prev) = self.last_committed_snapshot.take() {
+                self.undo_stack.push(prev);
+                if self.undo_stack.len() > 80 {
+                    self.undo_stack.remove(0);
+                }
+                self.redo_stack.clear();
+            }
+            self.last_committed_snapshot = Some(self.capture_editor_snapshot());
+            self.last_committed_hash = cur_hash;
+        }
+    }
+
+    fn push_undo_now(&mut self) {
+        if !self.player.has_media() {
+            return;
+        }
+        let snap = self.capture_editor_snapshot();
+        let h = self.editor_state_fingerprint();
+        self.undo_stack.push(snap.clone());
+        if self.undo_stack.len() > 80 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+        self.last_committed_snapshot = Some(snap);
+        self.last_committed_hash = h;
+        self.last_edit_observed_hash = h;
+        self.last_edit_observed_at = Instant::now();
+    }
+
+    fn restore_editor_snapshot(&mut self, snap: EditorSnapshot, ctx: &egui::Context) {
+        self.trim_start_secs = snap.trim_start_secs;
+        self.trim_end_secs = snap.trim_end_secs;
+        self.trim_start_input = format_timestamp(self.trim_start_secs, true);
+        self.trim_end_input = format_timestamp(self.trim_end_secs, true);
+        self.trim_start_valid = true;
+        self.trim_end_valid = true;
+        self.player
+            .set_clip_bounds(self.trim_start_secs, self.trim_end_secs);
+
+        self.source_audio = snap.source_audio;
+        self.external_audios = snap.external_audios;
+        self.mute_video_audio = snap.mute_video_audio;
+        self.images_enabled = snap.images_enabled;
+        self.overlays = snap.overlays;
+        self.caption = snap.caption;
+        self.effects = snap.effects;
+        self.timeline_groups = snap.timeline_groups;
+
+        // Ensure every restored overlay has an active GPU texture uploaded
+        let active_ids: HashSet<u64> = self.overlays.iter().map(|o| o.id).collect();
+        self.overlay_textures.retain(|id, _| active_ids.contains(id));
+        self.overlay_texture_frame
+            .retain(|id, _| active_ids.contains(id));
+        for ov in &self.overlays {
+            if !self.overlay_textures.contains_key(&ov.id) {
+                let cimg = ColorImage::from_rgba_unmultiplied(
+                    [ov.image.width() as usize, ov.image.height() as usize],
+                    ov.image.as_raw(),
+                );
+                let tex = ctx.load_texture(
+                    format!("overlay_tex_{}", ov.id),
+                    cimg,
+                    TextureOptions::LINEAR,
+                );
+                self.overlay_textures.insert(ov.id, tex);
+            }
+        }
+
+        if let Some(sel) = self.selected_overlay_id {
+            if !active_ids.contains(&sel) {
+                self.selected_overlay_id = self.overlays.last().map(|o| o.id);
+            }
+        }
+        if let Some(sel) = self.selected_audio_id {
+            if !self.external_audios.iter().any(|a| a.id == sel) {
+                self.selected_audio_id = self.external_audios.last().map(|a| a.id);
+            }
+        }
+        if let Some(sel) = self.selected_effect_id {
+            if !self.effects.iter().any(|e| e.id == sel) {
+                self.selected_effect_id = self.effects.last().map(|e| e.id);
+            }
+        }
+
+        self.caption_preview_key = None;
+        self.refresh_selected_audio_inputs(true);
+        self.refresh_selected_overlay_time_inputs(true);
+        self.sync_source_audio_to_player(ctx);
+        self.sync_external_audios_to_player(ctx);
+
+        let h = self.editor_state_fingerprint();
+        self.last_committed_snapshot = Some(self.capture_editor_snapshot());
+        self.last_committed_hash = h;
+        self.last_edit_observed_hash = h;
+        self.last_edit_observed_at = Instant::now();
+    }
+
+    fn perform_undo(&mut self, ctx: &egui::Context) {
+        // First, if there are uncommitted changes since last_committed_snapshot, revert to last_committed_snapshot!
+        let cur_hash = self.editor_state_fingerprint();
+        if cur_hash != self.last_committed_hash {
+            if let Some(committed) = self.last_committed_snapshot.clone() {
+                let cur = self.capture_editor_snapshot();
+                self.redo_stack.push(cur);
+                self.restore_editor_snapshot(committed, ctx);
+                return;
+            }
+        }
+        if let Some(prev) = self.undo_stack.pop() {
+            let cur = self.capture_editor_snapshot();
+            self.redo_stack.push(cur);
+            if self.redo_stack.len() > 80 {
+                self.redo_stack.remove(0);
+            }
+            self.restore_editor_snapshot(prev, ctx);
+        }
+    }
+
+    fn perform_redo(&mut self, ctx: &egui::Context) {
+        if let Some(next) = self.redo_stack.pop() {
+            let cur = self.capture_editor_snapshot();
+            self.undo_stack.push(cur);
+            if self.undo_stack.len() > 80 {
+                self.undo_stack.remove(0);
+            }
+            self.restore_editor_snapshot(next, ctx);
+        }
+    }
+
+    fn copy_selected_or_hovered_item(&mut self) {
+        // 1) Hovered timeline item takes highest priority
+        let picked = match self.hovered_timeline_item {
+            Some(HoveredTimelineItem::Overlay(id)) => self
+                .overlays
+                .iter()
+                .find(|o| o.id == id)
+                .cloned()
+                .map(ClipboardItem::Overlay),
+            Some(HoveredTimelineItem::ExternalAudio(id)) => self
+                .external_audios
+                .iter()
+                .find(|a| a.id == id)
+                .cloned()
+                .map(ClipboardItem::ExternalAudio),
+            Some(HoveredTimelineItem::Effect(id)) => self
+                .effects
+                .iter()
+                .find(|e| e.id == id)
+                .cloned()
+                .map(ClipboardItem::Effect),
+            Some(HoveredTimelineItem::MuteRegion(id)) => self
+                .source_audio
+                .mute_regions
+                .iter()
+                .find(|m| m.id == id)
+                .cloned()
+                .map(ClipboardItem::MuteRegion),
+            Some(HoveredTimelineItem::TimedText(TimedTextTarget::ExtraFree(id))) => self
+                .caption
+                .extra_free_texts
+                .iter()
+                .find(|t| t.id == id)
+                .cloned()
+                .map(ClipboardItem::FreeText),
+            _ => None,
+        };
+
+        // 2) Otherwise copy active item based on current tab / selection
+        let item = picked.or_else(|| match self.side_tab {
+            SideTab::Images => self
+                .selected_overlay_id
+                .and_then(|id| self.overlays.iter().find(|o| o.id == id).cloned())
+                .map(ClipboardItem::Overlay),
+            SideTab::Effects => self
+                .selected_effect_id
+                .and_then(|id| self.effects.iter().find(|e| e.id == id).cloned())
+                .map(ClipboardItem::Effect),
+            SideTab::Text => {
+                if self.selected_free_text_id > 0 {
+                    self.caption
+                        .extra_free_texts
+                        .iter()
+                        .find(|t| t.id == self.selected_free_text_id)
+                        .cloned()
+                        .map(ClipboardItem::FreeText)
+                } else if !self.caption.free_text.trim().is_empty() {
+                    Some(ClipboardItem::FreeText(FloatingTextItem {
+                        id: 0,
+                        text: self.caption.free_text.clone(),
+                        pos_x: self.caption.pos_x,
+                        pos_y: self.caption.pos_y,
+                        size_scale: self.caption.size_scale,
+                        rotation_deg: self.caption.free_rotation_deg,
+                        text_color: self.caption.text_color,
+                        enabled: true,
+                        style: self.caption.style,
+                        timed: self.caption.free_primary_timed,
+                        start_secs: self.caption.free_primary_start_secs,
+                        end_secs: self.caption.free_primary_end_secs,
+                    }))
+                } else {
+                    None
+                }
+            }
+            SideTab::Export => self
+                .selected_audio_id
+                .and_then(|id| self.external_audios.iter().find(|a| a.id == id).cloned())
+                .map(ClipboardItem::ExternalAudio)
+                .or_else(|| {
+                    self.selected_overlay_id
+                        .and_then(|id| self.overlays.iter().find(|o| o.id == id).cloned())
+                        .map(ClipboardItem::Overlay)
+                }),
+        });
+
+        if let Some(clip) = item {
+            let desc = match &clip {
+                ClipboardItem::Overlay(o) => format!("Copied overlay '{}'", o.name),
+                ClipboardItem::ExternalAudio(a) => format!("Copied audio '{}'", a.name),
+                ClipboardItem::Effect(e) => format!("Copied effect '{}'", e.kind.label()),
+                ClipboardItem::FreeText(t) => {
+                    format!("Copied text '{}'", truncate_middle(t.text.trim(), 16))
+                }
+                ClipboardItem::MuteRegion(_) => "Copied mute section".to_string(),
+            };
+            self.clipboard = Some(clip);
+            self.banner = BannerState::Success(desc);
+        }
+    }
+
+    fn paste_clipboard_item(&mut self, ctx: &egui::Context) {
+        let Some(clip) = self.clipboard.clone() else {
+            return;
+        };
+        if !self.player.has_media() {
+            return;
+        }
+        self.push_undo_now();
+        let dur = self.player.duration_secs().max(0.1);
+        let play_pos = self.player.position_secs().clamp(0.0, dur);
+
+        match clip {
+            ClipboardItem::Overlay(mut ov) => {
+                let id = self.next_overlay_id;
+                self.next_overlay_id += 1;
+                ov.id = id;
+                ov.pos_x = (ov.pos_x + 0.04).clamp(0.05, 0.95);
+                ov.pos_y = (ov.pos_y + 0.04).clamp(0.05, 0.95);
+                let cimg = ColorImage::from_rgba_unmultiplied(
+                    [ov.image.width() as usize, ov.image.height() as usize],
+                    ov.image.as_raw(),
+                );
+                let tex = ctx.load_texture(format!("overlay_tex_{id}"), cimg, TextureOptions::LINEAR);
+                self.overlay_textures.insert(id, tex);
+                self.overlays.push(ov);
+                self.images_enabled = true;
+                self.selected_overlay_id = Some(id);
+                self.side_tab = SideTab::Images;
+                self.refresh_selected_overlay_time_inputs(true);
+                self.sync_external_audios_to_player(ctx);
+            }
+            ClipboardItem::ExternalAudio(mut aud) => {
+                let id = self.next_audio_id;
+                self.next_audio_id += 1;
+                let (s, e) =
+                    aud.resolved_timeline_span(self.trim_start_secs, self.trim_end_secs, dur);
+                let span = (e - s).max(0.1);
+                aud.id = id;
+                aud.play_at_secs = Some(play_pos.min((dur - 0.05).max(0.0)));
+                aud.end_at_secs = Some((play_pos + span).min(dur));
+                self.external_audios.push(aud);
+                self.selected_audio_id = Some(id);
+                self.refresh_selected_audio_inputs(true);
+                self.sync_external_audios_to_player(ctx);
+            }
+            ClipboardItem::Effect(mut fx) => {
+                let id = self.next_effect_id;
+                self.next_effect_id += 1;
+                let span = (fx.end_secs - fx.start_secs).max(0.1);
+                fx.id = id;
+                fx.start_secs = play_pos.min((dur - 0.05).max(0.0));
+                fx.end_secs = (fx.start_secs + span).min(dur);
+                self.effects.push(fx);
+                self.selected_effect_id = Some(id);
+                self.side_tab = SideTab::Effects;
+            }
+            ClipboardItem::FreeText(mut ft) => {
+                let id = self.next_free_text_id;
+                self.next_free_text_id += 1;
+                ft.id = id;
+                ft.pos_x = (ft.pos_x + 0.04).clamp(0.05, 0.95);
+                ft.pos_y = (ft.pos_y + 0.04).clamp(0.05, 0.95);
+                if self.caption.mode == CaptionMode::Off {
+                    self.caption.switch_mode(CaptionMode::OnContent);
+                }
+                self.caption.free_enabled = true;
+                self.caption.extra_free_texts.push(ft);
+                self.selected_free_text_id = id;
+                self.side_tab = SideTab::Text;
+            }
+            ClipboardItem::MuteRegion(mut mr) => {
+                let id = self.next_mute_region_id;
+                self.next_mute_region_id += 1;
+                let span = (mr.end_secs - mr.start_secs).max(0.1);
+                mr.id = id;
+                mr.start_secs = play_pos.min((dur - 0.05).max(0.0));
+                mr.end_secs = (mr.start_secs + span).min(dur);
+                self.source_audio.mute_regions.push(mr);
+                self.selected_mute_region_id = Some(id);
+                self.sync_source_audio_to_player(ctx);
+            }
+        }
+    }
+
+    /// Shift all other timeline members belonging to the same group (or active group selection)
+    /// by `delta_secs` so grouped items move together in lockstep!
+    fn shift_grouped_peers(
+        &mut self,
+        primary: TimelineGroupMember,
+        delta_secs: f64,
+        duration: f64,
+    ) -> (bool, bool) {
+        if delta_secs.abs() < 1e-6 {
+            return (false, false);
+        }
+        let peers: Vec<TimelineGroupMember> = if let Some(&gid) = self.timeline_groups.get(&primary)
+        {
+            self.timeline_groups
+                .iter()
+                .filter_map(|(&m, &g)| (g == gid && m != primary).then_some(m))
+                .collect()
+        } else if self.group_mode && self.group_selection.contains(&primary) {
+            self.group_selection
+                .iter()
+                .copied()
+                .filter(|&m| m != primary)
+                .collect()
+        } else {
+            return (false, false);
+        };
+
+        let clip_e = if self.trim_end_secs > self.trim_start_secs {
+            self.trim_end_secs
+        } else {
+            duration
+        };
+        let mut ext_dirty = false;
+        let mut src_dirty = false;
+        for member in peers {
+            match member {
+                TimelineGroupMember::Audio(id) => {
+                    if let Some(a) = self.external_audios.iter_mut().find(|x| x.id == id) {
+                        let (s, e) =
+                            a.resolved_timeline_span(self.trim_start_secs, self.trim_end_secs, duration);
+                        let span = (e - s).max(0.05);
+                        let ns = (s + delta_secs).clamp(0.0, (duration - span).max(0.0));
+                        a.play_at_secs = Some(ns);
+                        a.end_at_secs = Some((ns + span).min(duration));
+                        ext_dirty = true;
+                    }
+                }
+                TimelineGroupMember::Overlay(id) => {
+                    if let Some(ov) = self.overlays.iter_mut().find(|x| x.id == id) {
+                        let s = ov.start_secs.unwrap_or(self.trim_start_secs);
+                        let e = ov.end_secs.unwrap_or(clip_e);
+                        let span = (e - s).max(0.05);
+                        let ns = (s + delta_secs).clamp(0.0, (duration - span).max(0.0));
+                        ov.start_secs = Some(ns);
+                        ov.end_secs = Some((ns + span).min(duration));
+                        ext_dirty = true;
+                    }
+                }
+                TimelineGroupMember::Effect(id) => {
+                    if let Some(fx) = self.effects.iter_mut().find(|x| x.id == id) {
+                        let span = (fx.end_secs - fx.start_secs).max(0.05);
+                        let ns = (fx.start_secs + delta_secs).clamp(0.0, (duration - span).max(0.0));
+                        fx.start_secs = ns;
+                        fx.end_secs = (ns + span).min(duration);
+                    }
+                }
+                TimelineGroupMember::MuteRegion(id) => {
+                    if let Some(m) = self.source_audio.mute_regions.iter_mut().find(|x| x.id == id) {
+                        let span = (m.end_secs - m.start_secs).max(0.05);
+                        let ns = (m.start_secs + delta_secs).clamp(0.0, (duration - span).max(0.0));
+                        m.start_secs = ns;
+                        m.end_secs = (ns + span).min(duration);
+                        src_dirty = true;
+                    }
+                }
+                TimelineGroupMember::TimedText(target) => match target {
+                    TimedTextTarget::TopBottom => {
+                        let s = self
+                            .caption
+                            .top_bottom_start_secs
+                            .unwrap_or(self.trim_start_secs);
+                        let e = self.caption.top_bottom_end_secs.unwrap_or(clip_e);
+                        let span = (e - s).max(0.05);
+                        let ns = (s + delta_secs).clamp(0.0, (duration - span).max(0.0));
+                        self.caption.top_bottom_start_secs = Some(ns);
+                        self.caption.top_bottom_end_secs = Some((ns + span).min(duration));
+                    }
+                    TimedTextTarget::FreePrimary => {
+                        let s = self
+                            .caption
+                            .free_primary_start_secs
+                            .unwrap_or(self.trim_start_secs);
+                        let e = self.caption.free_primary_end_secs.unwrap_or(clip_e);
+                        let span = (e - s).max(0.05);
+                        let ns = (s + delta_secs).clamp(0.0, (duration - span).max(0.0));
+                        self.caption.free_primary_start_secs = Some(ns);
+                        self.caption.free_primary_end_secs = Some((ns + span).min(duration));
+                    }
+                    TimedTextTarget::ExtraFree(id) => {
+                        if let Some(it) = self
+                            .caption
+                            .extra_free_texts
+                            .iter_mut()
+                            .find(|x| x.id == id)
+                        {
+                            let s = it.start_secs.unwrap_or(self.trim_start_secs);
+                            let e = it.end_secs.unwrap_or(clip_e);
+                            let span = (e - s).max(0.05);
+                            let ns = (s + delta_secs).clamp(0.0, (duration - span).max(0.0));
+                            it.start_secs = Some(ns);
+                            it.end_secs = Some((ns + span).min(duration));
+                        }
+                    }
+                },
+            }
+        }
+        (ext_dirty, src_dirty)
+    }
+
     fn handle_shortcuts_and_drops(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if !dropped.is_empty() {
@@ -2688,21 +3813,52 @@ impl ClipatronApp {
             return;
         }
 
-        // Remove selected image overlay with Backspace or Delete (when not typing in a text field)
-        if !ctx.wants_keyboard_input() && !self.is_exporting() && self.selected_overlay_id.is_some() {
-            let del_pressed = ctx.input_mut(|i| {
-                i.consume_key(Modifiers::NONE, Key::Backspace)
-                    || i.consume_key(Modifiers::NONE, Key::Delete)
+        // Undo / Redo (Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z) and Copy / Paste (Ctrl+C / Ctrl+V)
+        if !ctx.wants_keyboard_input() && !self.is_exporting() {
+            let redo_pressed = ctx.input_mut(|i| {
+                i.consume_key(Modifiers::COMMAND, Key::Y)
+                    || i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
             });
-            if del_pressed {
-                self.remove_selected_overlay(ctx);
+            let undo_pressed =
+                !redo_pressed && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z));
+            if undo_pressed {
+                self.perform_undo(ctx);
+            } else if redo_pressed {
+                self.perform_redo(ctx);
+            }
+
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::C)) {
+                self.copy_selected_or_hovered_item();
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::V)) {
+                self.paste_clipboard_item(ctx);
+            }
+        }
+
+        // Remove hovered timeline item or selected image overlay with Backspace or Delete (when not typing)
+        if !ctx.wants_keyboard_input() && !self.is_exporting() {
+            let can_del_hover = self.hovered_timeline_item.is_some();
+            let can_del_overlay =
+                self.side_tab == SideTab::Images && self.selected_overlay_id.is_some();
+            if can_del_hover || can_del_overlay {
+                let del_pressed = ctx.input_mut(|i| {
+                    i.consume_key(Modifiers::NONE, Key::Backspace)
+                        || i.consume_key(Modifiers::NONE, Key::Delete)
+                });
+                if del_pressed {
+                    if let Some(hovered) = self.hovered_timeline_item {
+                        self.delete_hovered_timeline_item(hovered, ctx);
+                    } else if can_del_overlay {
+                        self.remove_selected_overlay(ctx);
+                    }
+                }
             }
         }
 
         // Playback & trim shortcuts (disabled while typing inside any text input)
         if !ctx.wants_keyboard_input() && self.player.has_media() {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
-                self.player.toggle_play_pause(ctx);
+                self.toggle_play_pause_in_clip(ctx);
             }
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Comma)) {
                 self.player.step_frames(-1, ctx);
@@ -2968,11 +4124,19 @@ impl ClipatronApp {
                                     );
 
                                     let busy = self.is_loading() || self.is_exporting();
-                                    let browse_width = 96.0;
-                                    let action_width = 88.0;
-                                    let input_width =
-                                        (ui.available_width() - browse_width - action_width - 20.0)
-                                            .max(180.0);
+                                    let has_clips = !self.segments.is_empty();
+                                    let browse_width = 86.0;
+                                    let add_clip_width = 92.0;
+                                    let append_width = if has_clips { 74.0 } else { 0.0 };
+                                    let action_width = 78.0;
+                                    let extra_gap = if has_clips { 34.0 } else { 26.0 };
+                                    let input_width = (ui.available_width()
+                                        - browse_width
+                                        - add_clip_width
+                                        - append_width
+                                        - action_width
+                                        - extra_gap)
+                                        .max(150.0);
 
                                     let input_id = Id::new("source_url_or_path_input");
                                     let response = ui.add_enabled(
@@ -2980,7 +4144,7 @@ impl ClipatronApp {
                                         egui::TextEdit::singleline(&mut self.source_input)
                                             .id(input_id)
                                             .desired_width(input_width)
-                                            .hint_text("Paste a video or GIF URL (YouTube, direct link, etc.) or enter a local file path..."),
+                                            .hint_text("Paste a video, GIF, or image URL/path..."),
                                     );
 
                                     if self.focus_source_next_frame {
@@ -3000,8 +4164,30 @@ impl ClipatronApp {
                                         egui::Button::new("Browse...")
                                             .min_size(Vec2::new(browse_width, 28.0)),
                                     );
-                                    if browse_btn.on_hover_text("Choose a local video file (Ctrl+O)").clicked() {
+                                    if browse_btn
+                                        .on_hover_text("Load a video, GIF, or image (Ctrl+O)")
+                                        .clicked()
+                                    {
                                         self.open_file_picker(ctx);
+                                    }
+
+                                    let add_clip_btn = ui.add_enabled(
+                                        !busy && self.add_clips_dialog_rx.is_none(),
+                                        egui::Button::new(
+                                            RichText::new("+ Add Clip...")
+                                                .color(theme::CYAN_BRIGHT),
+                                        )
+                                        .fill(theme::CYAN_DIM_BG)
+                                        .stroke(Stroke::new(1.0_f32, theme::CYAN))
+                                        .min_size(Vec2::new(add_clip_width, 28.0)),
+                                    );
+                                    if add_clip_btn
+                                        .on_hover_text(
+                                            "Append one or more videos, GIFs, or images to play right after the current clip(s)",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.open_add_clips_picker(ctx);
                                     }
 
                                     if self.is_loading() {
@@ -3019,6 +4205,28 @@ impl ClipatronApp {
                                             self.cancel_load();
                                         }
                                     } else {
+                                        if has_clips {
+                                            let append_btn = ui.add_enabled(
+                                                !self.is_exporting(),
+                                                egui::Button::new(
+                                                    RichText::new("+ Add")
+                                                        .strong()
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(theme::VIOLET_DIM_BG)
+                                                .stroke(Stroke::new(1.0_f32, theme::VIOLET))
+                                                .min_size(Vec2::new(append_width, 28.0)),
+                                            );
+                                            if append_btn
+                                                .on_hover_text(
+                                                    "Append the URL or file path in Source to the end of the sequence",
+                                                )
+                                                .clicked()
+                                            {
+                                                let src = self.source_input.clone();
+                                                self.trigger_append_load(src, ctx);
+                                            }
+                                        }
                                         let load_btn = ui.add_enabled(
                                             !self.is_exporting(),
                                             egui::Button::new(
@@ -3030,7 +4238,10 @@ impl ClipatronApp {
                                             .stroke(Stroke::new(1.0_f32, theme::CYAN))
                                             .min_size(Vec2::new(action_width, 28.0)),
                                         );
-                                        if load_btn.clicked() {
+                                        if load_btn
+                                            .on_hover_text("Load source (replaces current clip sequence)")
+                                            .clicked()
+                                        {
                                             let src = self.source_input.clone();
                                             self.trigger_load(src, ctx);
                                         }
@@ -3411,12 +4622,13 @@ impl ClipatronApp {
                             ui.separator();
                             ui.add_space(6.0);
 
-                            // ---- MODE TABS: EXPORT | TEXT | IMAGES ----
+                            // ---- MODE TABS: EXPORT | TEXT | IMAGES | EFFECTS ----
                             ui.horizontal(|ui| {
-                                let tab_w = ((ui.available_width() - 16.0) / 3.0).max(68.0);
+                                let tab_w = ((ui.available_width() - 22.0) / 4.0).max(56.0);
                                 let export_selected = self.side_tab == SideTab::Export;
                                 let text_selected = self.side_tab == SideTab::Text;
                                 let images_selected = self.side_tab == SideTab::Images;
+                                let effects_selected = self.side_tab == SideTab::Effects;
                                 let text_on = self.caption.is_enabled();
                                 let active_img_count = if self.images_enabled {
                                     self.overlays.iter().filter(|o| o.enabled).count()
@@ -3425,9 +4637,17 @@ impl ClipatronApp {
                                 };
                                 let images_on = active_img_count > 0;
                                 let images_label = if active_img_count > 0 {
-                                    format!("Images ({active_img_count})")
+                                    format!("Img({active_img_count})")
                                 } else {
                                     "Images".to_string()
+                                };
+                                let active_fx_count =
+                                    self.effects.iter().filter(|e| e.enabled).count();
+                                let fx_on = active_fx_count > 0;
+                                let fx_label = if active_fx_count > 0 {
+                                    format!("FX({active_fx_count})")
+                                } else {
+                                    "Effects".to_string()
                                 };
 
                                 // Export tab
@@ -3540,6 +4760,44 @@ impl ClipatronApp {
                                 {
                                     self.side_tab = SideTab::Images;
                                 }
+
+                                // Effects tab (highlighted violet when any effect is active)
+                                let (fx_fill, fx_stroke, fx_fg) = if effects_selected {
+                                    (
+                                        theme::CYAN_FILL,
+                                        Stroke::new(
+                                            1.6_f32,
+                                            if fx_on { theme::VIOLET } else { theme::CYAN },
+                                        ),
+                                        Color32::WHITE,
+                                    )
+                                } else if fx_on {
+                                    (
+                                        theme::VIOLET_DIM_BG,
+                                        Stroke::new(1.2_f32, theme::VIOLET),
+                                        Color32::from_rgb(218, 186, 255),
+                                    )
+                                } else {
+                                    (
+                                        theme::BG_BTN_IDLE,
+                                        Stroke::new(1.0_f32, theme::BORDER_WELL),
+                                        theme::TEXT_SECONDARY,
+                                    )
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(fx_label).strong().color(fx_fg),
+                                        )
+                                        .fill(fx_fill)
+                                        .stroke(fx_stroke)
+                                        .min_size(Vec2::new(tab_w, 28.0)),
+                                    )
+                                    .on_hover_text("Timed video effects (Zoom, Flash, Shake, Fade, Blur, RGB Split, etc.)")
+                                    .clicked()
+                                {
+                                    self.side_tab = SideTab::Effects;
+                                }
                             });
 
                             ui.add_space(8.0);
@@ -3551,6 +4809,11 @@ impl ClipatronApp {
                                 ui.add_space(8.0);
                             } else if self.side_tab == SideTab::Images {
                                 self.render_images_controls(ui, ctx, exporting);
+                                ui.add_space(10.0);
+                                ui.separator();
+                                ui.add_space(8.0);
+                            } else if self.side_tab == SideTab::Effects {
+                                self.render_effects_controls(ui, ctx, exporting);
                                 ui.add_space(10.0);
                                 ui.separator();
                                 ui.add_space(8.0);
@@ -4052,6 +5315,11 @@ impl ClipatronApp {
                                 if self.export_kind == ExportKind::Video {
                                 ui.add_space(10.0);
 
+                                // Source Clip Audio boost, pitch, and mute sections
+                                self.render_source_audio_card(ui, ctx);
+
+                                ui.add_space(10.0);
+
                                 // External Audio loader & mix controls
                                 self.render_external_audio_card(ui, ctx);
 
@@ -4321,6 +5589,231 @@ impl ClipatronApp {
             });
     }
 
+    fn render_source_audio_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mut src_dirty = false;
+        let mut add_mute = false;
+        let mut remove_mute_id: Option<u64> = None;
+        let mut jump_to_secs: Option<f64> = None;
+        let duration = self.player.duration_secs().max(0.0);
+
+        theme::well_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("SOURCE CLIP AUDIO")
+                        .monospace()
+                        .strong()
+                        .size(11.5)
+                        .color(theme::CYAN),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.source_audio.has_modifications()
+                        && ui
+                            .small_button("Reset")
+                            .on_hover_text("Reset source clip volume, pitch, and mute regions")
+                            .clicked()
+                    {
+                        self.source_audio = SourceAudioSettings::default();
+                        self.selected_mute_region_id = None;
+                        if matches!(
+                            self.timeline_paint_target,
+                            Some(TimelinePaintTarget::MuteRegion(_))
+                        ) {
+                            self.timeline_paint_target = None;
+                        }
+                        src_dirty = true;
+                    }
+                });
+            });
+
+            ui.add_space(4.0);
+
+            // Source clip volume boost (0%..500% slider, editable up to 1000%)
+            ui.horizontal(|ui| {
+                ui.add_sized([50.0, 18.0], egui::Label::new("Volume"));
+                let mut vol_pct = self.source_audio.volume * 100.0;
+                ui.spacing_mut().slider_width = (ui.available_width() - 68.0).max(60.0);
+                let sl = ui.add(egui::Slider::new(&mut vol_pct, 0.0..=500.0).show_value(false));
+                let dv = ui.add(
+                    egui::DragValue::new(&mut vol_pct)
+                        .range(0.0..=1000.0)
+                        .speed(2.0)
+                        .suffix("%")
+                        .max_decimals(0),
+                );
+                if sl.changed() || dv.changed() {
+                    self.source_audio.volume = (vol_pct / 100.0).clamp(0.0, 10.0);
+                }
+                if sl.drag_stopped()
+                    || dv.drag_stopped()
+                    || dv.lost_focus()
+                    || (sl.changed() && !sl.dragged())
+                {
+                    src_dirty = true;
+                }
+            });
+
+            ui.add_space(3.0);
+
+            // Source clip pitch shift (-12..+12 semitones)
+            ui.horizontal(|ui| {
+                ui.add_sized([50.0, 18.0], egui::Label::new("Pitch"));
+                let mut pitch = self.source_audio.pitch_semitones;
+                ui.spacing_mut().slider_width = (ui.available_width() - 68.0).max(60.0);
+                let sl = ui.add(
+                    egui::Slider::new(&mut pitch, -12.0..=12.0)
+                        .step_by(0.5)
+                        .show_value(false),
+                );
+                let dv = ui.add(
+                    egui::DragValue::new(&mut pitch)
+                        .range(-12.0..=12.0)
+                        .speed(0.1)
+                        .suffix(" st")
+                        .max_decimals(1),
+                );
+                if sl.changed() || dv.changed() {
+                    self.source_audio.pitch_semitones = pitch.clamp(-12.0, 12.0);
+                }
+                if sl.drag_stopped()
+                    || dv.drag_stopped()
+                    || dv.lost_focus()
+                    || (sl.changed() && !sl.dragged())
+                {
+                    src_dirty = true;
+                }
+            });
+
+            ui.add_space(5.0);
+            ui.horizontal(|ui| {
+                let m_count = self.source_audio.mute_regions.len();
+                ui.label(
+                    RichText::new(if m_count == 0 {
+                        "Mute Sections".to_string()
+                    } else {
+                        format!("Mute Sections ({m_count})")
+                    })
+                    .size(11.0)
+                    .color(theme::TEXT_SECONDARY),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .small_button("+ Mute Section")
+                        .on_hover_text(
+                            "Add a muted section on the source clip audio at the current playhead (drag or resize on timeline)",
+                        )
+                        .clicked()
+                    {
+                        add_mute = true;
+                    }
+                });
+            });
+
+            if !self.source_audio.mute_regions.is_empty() {
+                ui.add_space(3.0);
+                let max_t = duration.max(0.1);
+                for idx in 0..self.source_audio.mute_regions.len() {
+                    let id = self.source_audio.mute_regions[idx].id;
+                    let is_sel = self.selected_mute_region_id == Some(id);
+                    let is_painting =
+                        self.timeline_paint_target == Some(TimelinePaintTarget::MuteRegion(id));
+                    Frame::new()
+                        .fill(if is_painting || is_sel {
+                            Color32::from_rgba_unmultiplied(220, 38, 68, 36)
+                        } else {
+                            theme::BG_MONITOR
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if is_painting || is_sel {
+                                theme::CRIMSON
+                            } else {
+                                theme::BORDER_WELL
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(5, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .checkbox(&mut self.source_audio.mute_regions[idx].enabled, "")
+                                    .changed()
+                                {
+                                    src_dirty = true;
+                                }
+                                let mut s = self.source_audio.mute_regions[idx].start_secs;
+                                let mut e = self.source_audio.mute_regions[idx].end_secs;
+                                let s_dv = ui.add(
+                                    egui::DragValue::new(&mut s)
+                                        .range(0.0..=(e - 0.05).max(0.0))
+                                        .speed(0.05)
+                                        .suffix("s")
+                                        .max_decimals(2),
+                                );
+                                ui.label("-");
+                                let e_dv = ui.add(
+                                    egui::DragValue::new(&mut e)
+                                        .range((s + 0.05).min(max_t)..=max_t)
+                                        .speed(0.05)
+                                        .suffix("s")
+                                        .max_decimals(2),
+                                );
+                                if s_dv.changed() || e_dv.changed() {
+                                    self.source_audio.mute_regions[idx].start_secs = s;
+                                    self.source_audio.mute_regions[idx].end_secs = e.max(s + 0.05);
+                                    self.selected_mute_region_id = Some(id);
+                                }
+                                if s_dv.drag_stopped()
+                                    || e_dv.drag_stopped()
+                                    || s_dv.lost_focus()
+                                    || e_dv.lost_focus()
+                                {
+                                    src_dirty = true;
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("x").on_hover_text("Delete mute section").clicked() {
+                                        remove_mute_id = Some(id);
+                                    }
+                                    if ui
+                                        .small_button(if is_painting { "Cancel" } else { "Paint" })
+                                        .on_hover_text("Drag on the timeline to set this mute range")
+                                        .clicked()
+                                    {
+                                        self.selected_mute_region_id = Some(id);
+                                        self.timeline_paint_target = if is_painting {
+                                            None
+                                        } else {
+                                            Some(TimelinePaintTarget::MuteRegion(id))
+                                        };
+                                    }
+                                    if ui
+                                        .small_button("Go")
+                                        .on_hover_text("Jump playhead to start of mute section")
+                                        .clicked()
+                                    {
+                                        jump_to_secs = Some(s);
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(2.0);
+                }
+            }
+        });
+
+        if add_mute {
+            self.add_mute_region_at_playhead(ctx);
+        }
+        if let Some(id) = remove_mute_id {
+            self.remove_mute_region_by_id(id, ctx);
+        }
+        if let Some(t) = jump_to_secs {
+            self.player.seek_to(t, ctx);
+        }
+        if src_dirty {
+            self.sync_source_audio_to_player(ctx);
+        }
+    }
+
     fn render_external_audio_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         self.refresh_selected_audio_inputs(false);
 
@@ -4336,6 +5829,8 @@ impl ClipatronApp {
         let mut play_end_sync_reformat = false;
         let mut offset_sync_live = false;
         let mut offset_sync_reformat = false;
+        let mut source_end_sync_live = false;
+        let mut source_end_sync_reformat = false;
         let mut jump_to_secs: Option<f64> = None;
         let duration = self.player.duration_secs().max(0.0);
 
@@ -4477,21 +5972,92 @@ impl ClipatronApp {
                     ui.separator();
                     ui.add_space(4.0);
 
-                    // Volume
+                    // Volume (0%..500% slider, editable up to 1000%)
                     ui.horizontal(|ui| {
                         ui.add_sized([50.0, 18.0], egui::Label::new("Volume"));
                         let mut vol_pct = ext.volume * 100.0;
-                        ui.spacing_mut().slider_width = (ui.available_width() - 52.0).max(70.0);
+                        ui.spacing_mut().slider_width = (ui.available_width() - 68.0).max(60.0);
                         let resp = ui.add(
-                            egui::Slider::new(&mut vol_pct, 0.0..=200.0).show_value(false),
+                            egui::Slider::new(&mut vol_pct, 0.0..=500.0).show_value(false),
                         );
-                        if resp.changed() {
-                            ext.volume = (vol_pct / 100.0).clamp(0.0, 2.0);
+                        let dv = ui.add(
+                            egui::DragValue::new(&mut vol_pct)
+                                .range(0.0..=1000.0)
+                                .speed(2.0)
+                                .suffix("%")
+                                .max_decimals(0),
+                        );
+                        if resp.changed() || dv.changed() {
+                            ext.volume = (vol_pct / 100.0).clamp(0.0, 10.0);
                         }
-                        if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                        if resp.drag_stopped()
+                            || dv.drag_stopped()
+                            || dv.lost_focus()
+                            || (resp.changed() && !resp.dragged())
+                        {
                             audio_changed = true;
                         }
-                        ui.monospace(format!("{:.0}%", vol_pct));
+                    });
+
+                    ui.add_space(3.0);
+
+                    // Speed & Pitch controls for the audio track
+                    ui.horizontal(|ui| {
+                        ui.add_sized([50.0, 18.0], egui::Label::new("Speed"));
+                        let mut spd = ext.playback_speed as f32;
+                        ui.spacing_mut().slider_width = (ui.available_width() - 68.0).max(60.0);
+                        let sl = ui.add(
+                            egui::Slider::new(&mut spd, 0.25..=4.0)
+                                .logarithmic(true)
+                                .show_value(false),
+                        );
+                        let dv = ui.add(
+                            egui::DragValue::new(&mut spd)
+                                .range(0.25..=8.0)
+                                .speed(0.02)
+                                .suffix("x")
+                                .max_decimals(2),
+                        );
+                        if sl.changed() || dv.changed() {
+                            ext.playback_speed = (spd as f64).clamp(0.25, 8.0);
+                        }
+                        if sl.drag_stopped()
+                            || dv.drag_stopped()
+                            || dv.lost_focus()
+                            || (sl.changed() && !sl.dragged())
+                        {
+                            audio_changed = true;
+                        }
+                    });
+
+                    ui.add_space(3.0);
+
+                    ui.horizontal(|ui| {
+                        ui.add_sized([50.0, 18.0], egui::Label::new("Pitch"));
+                        let mut pitch = ext.pitch_semitones;
+                        ui.spacing_mut().slider_width = (ui.available_width() - 68.0).max(60.0);
+                        let sl = ui.add(
+                            egui::Slider::new(&mut pitch, -12.0..=12.0)
+                                .step_by(0.5)
+                                .show_value(false),
+                        );
+                        let dv = ui.add(
+                            egui::DragValue::new(&mut pitch)
+                                .range(-12.0..=12.0)
+                                .speed(0.1)
+                                .suffix(" st")
+                                .max_decimals(1),
+                        );
+                        if sl.changed() || dv.changed() {
+                            ext.pitch_semitones = pitch.clamp(-12.0, 12.0);
+                        }
+                        if sl.drag_stopped()
+                            || dv.drag_stopped()
+                            || dv.lost_focus()
+                            || (sl.changed() && !sl.dragged())
+                        {
+                            audio_changed = true;
+                        }
                     });
 
                     ui.add_space(3.0);
@@ -4573,25 +6139,62 @@ impl ClipatronApp {
 
                     ui.add_space(3.0);
 
-                    // Audio file skip-in offset
+                    // Audio file sub-range (play a specific portion of the audio file itself)
                     ui.horizontal(|ui| {
-                        ui.add_sized([50.0, 18.0], egui::Label::new("Skip In"));
+                        ui.add_sized([50.0, 18.0], egui::Label::new("File In"));
                         let mut edit =
                             egui::TextEdit::singleline(&mut self.ext_audio_offset_input)
-                                .desired_width(82.0)
+                                .desired_width(78.0)
                                 .font(egui::TextStyle::Monospace)
                                 .hint_text("00:00.000");
                         if !self.ext_audio_offset_valid {
                             edit = edit.text_color(theme::CRIMSON);
                         }
                         let resp = ui.add(edit).on_hover_text(
-                            "Skip the first N seconds inside the audio file itself (e.g. jump straight to the chorus)",
+                            "Start timestamp inside the audio file itself (e.g. jump straight to the chorus)",
                         );
                         if resp.changed() {
                             offset_sync_live = true;
                         }
                         if resp.lost_focus() {
                             offset_sync_reformat = true;
+                        }
+                        if let Some(ad) = ext.audio_duration_secs {
+                            ui.label(
+                                RichText::new(format!("/ {}", format_timestamp(ad, false)))
+                                    .monospace()
+                                    .size(10.0)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        }
+                    });
+
+                    ui.add_space(3.0);
+
+                    ui.horizontal(|ui| {
+                        ui.add_sized([50.0, 18.0], egui::Label::new("File Out"));
+                        let mut edit =
+                            egui::TextEdit::singleline(&mut self.ext_audio_source_end_input)
+                                .desired_width(78.0)
+                                .font(egui::TextStyle::Monospace)
+                                .hint_text("End of file");
+                        if !self.ext_audio_source_end_valid {
+                            edit = edit.text_color(theme::CRIMSON);
+                        }
+                        let resp = ui.add(edit).on_hover_text(
+                            "Optional stop timestamp inside the audio file itself (leave blank to play to end of audio)",
+                        );
+                        if resp.changed() {
+                            source_end_sync_live = true;
+                        }
+                        if resp.lost_focus() {
+                            source_end_sync_reformat = true;
+                        }
+                        if !self.ext_audio_source_end_input.trim().is_empty()
+                            && ui.small_button("Full").clicked()
+                        {
+                            self.ext_audio_source_end_input.clear();
+                            source_end_sync_reformat = true;
                         }
                     });
 
@@ -4724,8 +6327,220 @@ impl ClipatronApp {
         } else if offset_sync_live {
             self.sync_ext_audio_offset_from_text(false, ctx);
         }
+        if source_end_sync_reformat {
+            self.sync_ext_audio_source_end_from_text(true, ctx);
+        } else if source_end_sync_live {
+            self.sync_ext_audio_source_end_from_text(false, ctx);
+        }
         if audio_changed {
             self.sync_external_audios_to_player(ctx);
+        }
+    }
+
+    fn render_effects_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        exporting: bool,
+    ) {
+        let dur_max = self.player.duration_secs().max(0.1);
+        let cur_pos = self.player.position_secs().clamp(0.0, dur_max);
+        let mut jump_to: Option<f64> = None;
+        let mut remove_id: Option<u64> = None;
+
+        ui.add_enabled_ui(!exporting, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(theme::section_heading("VIDEO EFFECTS"));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !self.effects.is_empty() && ui.small_button("Clear All").clicked() {
+                        self.effects.clear();
+                        self.selected_effect_id = None;
+                        if matches!(
+                            self.timeline_paint_target,
+                            Some(TimelinePaintTarget::Effect(_))
+                        ) {
+                            self.timeline_paint_target = None;
+                        }
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Add timed effects at the current playhead and drag them on the timeline:")
+                    .size(11.0)
+                    .color(theme::TEXT_SECONDARY),
+            );
+            ui.add_space(5.0);
+
+            // Quick-add effect palette
+            ui.horizontal_wrapped(|ui| {
+                for kind in EffectKind::ALL {
+                    if ui
+                        .small_button(format!("+ {}", kind.label()))
+                        .clicked()
+                    {
+                        let id = self.next_effect_id;
+                        self.next_effect_id += 1;
+                        let fx = VideoEffect::new(id, kind, cur_pos, dur_max);
+                        self.effects.push(fx);
+                        self.selected_effect_id = Some(id);
+                    }
+                }
+            });
+
+            if self.effects.is_empty() {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("No effects added yet. Click any effect above to drop it at the playhead.")
+                        .size(11.0)
+                        .color(theme::TEXT_MUTED),
+                );
+                return;
+            }
+
+            ui.add_space(8.0);
+            theme::well_frame().show(ui, |ui| {
+                for idx in 0..self.effects.len() {
+                    let id = self.effects[idx].id;
+                    let is_sel = self.selected_effect_id == Some(id);
+                    let is_paint = self.timeline_paint_target
+                        == Some(TimelinePaintTarget::Effect(id));
+                    Frame::new()
+                        .fill(if is_paint || is_sel {
+                            theme::VIOLET_DIM_BG
+                        } else {
+                            theme::BG_MONITOR
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if is_paint || is_sel {
+                                theme::VIOLET
+                            } else {
+                                theme::BORDER_WELL
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(5, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut self.effects[idx].enabled, "");
+                                let lbl = format!(
+                                    "{}  ({:.1}s–{:.1}s)",
+                                    self.effects[idx].kind.label(),
+                                    self.effects[idx].start_secs,
+                                    self.effects[idx].end_secs
+                                );
+                                if ui.selectable_label(is_sel, RichText::new(lbl).size(11.0)).clicked() {
+                                    self.selected_effect_id = Some(id);
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("×").on_hover_text("Remove effect").clicked() {
+                                        remove_id = Some(id);
+                                    }
+                                    if ui.small_button("Go").on_hover_text("Jump playhead to start").clicked() {
+                                        jump_to = Some(self.effects[idx].start_secs);
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(2.0);
+                }
+
+                if let Some(sel_id) = self.selected_effect_id {
+                    if let Some(fx) = self.effects.iter_mut().find(|e| e.id == sel_id) {
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("{} SETTINGS", fx.kind.label().to_uppercase()))
+                                .monospace()
+                                .strong()
+                                .size(10.5)
+                                .color(theme::VIOLET),
+                        );
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            ui.add_sized([58.0, 18.0], egui::Label::new("Strength"));
+                            ui.spacing_mut().slider_width = (ui.available_width() - 56.0).max(60.0);
+                            ui.add(egui::Slider::new(&mut fx.intensity, 0.1..=2.5).show_value(false));
+                            ui.monospace(format!("{:.0}%", fx.intensity * 100.0));
+                        });
+                        if fx.kind.uses_focus_point() {
+                            ui.horizontal(|ui| {
+                                ui.add_sized([58.0, 18.0], egui::Label::new("Focus X/Y"));
+                                let mut cx = fx.center_x * 100.0;
+                                let mut cy = fx.center_y * 100.0;
+                                if ui
+                                    .add(egui::DragValue::new(&mut cx).range(0.0..=100.0).suffix("%").max_decimals(0))
+                                    .changed()
+                                {
+                                    fx.center_x = (cx / 100.0).clamp(0.0, 1.0);
+                                }
+                                if ui
+                                    .add(egui::DragValue::new(&mut cy).range(0.0..=100.0).suffix("%").max_decimals(0))
+                                    .changed()
+                                {
+                                    fx.center_y = (cy / 100.0).clamp(0.0, 1.0);
+                                }
+                            });
+                        }
+                        if fx.kind.uses_color() {
+                            ui.horizontal(|ui| {
+                                ui.add_sized([58.0, 18.0], egui::Label::new("Color"));
+                                ui.color_edit_button_srgb(&mut fx.color);
+                            });
+                        }
+                        ui.horizontal(|ui| {
+                            ui.add_sized([58.0, 18.0], egui::Label::new("Timing"));
+                            ui.add(
+                                egui::DragValue::new(&mut fx.start_secs)
+                                    .range(0.0..=(fx.end_secs - 0.05).max(0.0))
+                                    .speed(0.05)
+                                    .suffix("s")
+                                    .max_decimals(2),
+                            );
+                            ui.label("→");
+                            ui.add(
+                                egui::DragValue::new(&mut fx.end_secs)
+                                    .range((fx.start_secs + 0.05).min(dur_max)..=dur_max)
+                                    .speed(0.05)
+                                    .suffix("s")
+                                    .max_decimals(2),
+                            );
+                        });
+                        ui.add_space(3.0);
+                        let is_painting = self.timeline_paint_target
+                            == Some(TimelinePaintTarget::Effect(sel_id));
+                        if ui
+                            .small_button(if is_painting {
+                                "Drag on timeline... (Cancel)"
+                            } else {
+                                "Paint Range on Timeline"
+                            })
+                            .clicked()
+                        {
+                            self.timeline_paint_target = if is_painting {
+                                None
+                            } else {
+                                Some(TimelinePaintTarget::Effect(sel_id))
+                            };
+                        }
+                    }
+                }
+            });
+        });
+
+        if let Some(id) = remove_id {
+            self.effects.retain(|e| e.id != id);
+            if self.selected_effect_id == Some(id) {
+                self.selected_effect_id = self.effects.first().map(|e| e.id);
+            }
+            if self.timeline_paint_target == Some(TimelinePaintTarget::Effect(id)) {
+                self.timeline_paint_target = None;
+            }
+        }
+        if let Some(t) = jump_to {
+            self.player.seek_to(t, ctx);
         }
     }
 
@@ -5251,19 +7066,28 @@ impl ClipatronApp {
                                                 ui.add_sized([50.0, 18.0], egui::Label::new("Volume"));
                                                 let mut vol_pct = ov.audio_volume * 100.0;
                                                 ui.spacing_mut().slider_width =
-                                                    (ui.available_width() - 56.0).max(70.0);
+                                                    (ui.available_width() - 68.0).max(60.0);
                                                 let vsl = ui.add(
-                                                    egui::Slider::new(&mut vol_pct, 0.0..=200.0)
+                                                    egui::Slider::new(&mut vol_pct, 0.0..=500.0)
                                                         .show_value(false),
                                                 );
-                                                if vsl.changed() {
+                                                let vdv = ui.add(
+                                                    egui::DragValue::new(&mut vol_pct)
+                                                        .range(0.0..=1000.0)
+                                                        .speed(2.0)
+                                                        .suffix("%")
+                                                        .max_decimals(0),
+                                                );
+                                                if vsl.changed() || vdv.changed() {
                                                     ov.audio_volume =
-                                                        (vol_pct / 100.0).clamp(0.0, 2.0);
+                                                        (vol_pct / 100.0).clamp(0.0, 10.0);
                                                 }
-                                                if vsl.drag_stopped() {
+                                                if vsl.drag_stopped()
+                                                    || vdv.drag_stopped()
+                                                    || vdv.lost_focus()
+                                                {
                                                     overlay_audio_dirty = true;
                                                 }
-                                                ui.monospace(format!("{:.0}%", vol_pct));
                                             });
                                         }
                                     } else {
@@ -5277,6 +7101,99 @@ impl ClipatronApp {
                             }
 
                             if self.app_mode == AppMode::SingleClip {
+                                ui.add_space(6.0);
+                                ui.separator();
+                                ui.add_space(4.0);
+
+                                // ANIMATION: Move / Rotate / Scale / Fade Over Time (Keyframes + Fade In/Out)
+                                ui.label(
+                                    RichText::new("MOTION & FADE ANIMATION")
+                                        .monospace()
+                                        .strong()
+                                        .size(10.5)
+                                        .color(theme::VIOLET),
+                                );
+                                ui.add_space(3.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("Fade In");
+                                    ui.add(
+                                        egui::DragValue::new(&mut ov.fade_in_secs)
+                                            .range(0.0..=30.0)
+                                            .speed(0.05)
+                                            .suffix("s")
+                                            .max_decimals(2),
+                                    )
+                                    .on_hover_text("Smoothly fade overlay in from transparent");
+                                    ui.label("Fade Out");
+                                    ui.add(
+                                        egui::DragValue::new(&mut ov.fade_out_secs)
+                                            .range(0.0..=30.0)
+                                            .speed(0.05)
+                                            .suffix("s")
+                                            .max_decimals(2),
+                                    )
+                                    .on_hover_text("Smoothly fade overlay out to transparent");
+                                });
+                                ui.add_space(3.0);
+                                let play_t = self.player.position_secs().max(0.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .small_button("+ Keyframe at Playhead")
+                                        .on_hover_text(
+                                            "Record the overlay's current Position, Size, Rotation, and Opacity at the current playhead timestamp. Add 2+ keyframes to animate motion, spin, and fading!",
+                                        )
+                                        .clicked()
+                                    {
+                                        ov.upsert_keyframe(OverlayKeyframe {
+                                            time_secs: play_t,
+                                            pos_x: ov.pos_x,
+                                            pos_y: ov.pos_y,
+                                            scale: ov.scale,
+                                            rotation_deg: ov.rotation_deg,
+                                            opacity: ov.opacity,
+                                        });
+                                    }
+                                    if !ov.keyframes.is_empty()
+                                        && ui
+                                            .small_button("Clear KFs")
+                                            .on_hover_text("Remove all keyframes on this overlay")
+                                            .clicked()
+                                    {
+                                        ov.keyframes.clear();
+                                    }
+                                });
+                                if !ov.keyframes.is_empty() {
+                                    ui.add_space(3.0);
+                                    let mut del_kf: Option<usize> = None;
+                                    for (ki, kf) in ov.keyframes.iter().enumerate() {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "KF#{} @ {}  ({:.0}%,{:.0}%) {:.0}° {:.0}%op",
+                                                    ki + 1,
+                                                    format_timestamp(kf.time_secs, true),
+                                                    kf.pos_x * 100.0,
+                                                    kf.pos_y * 100.0,
+                                                    kf.rotation_deg,
+                                                    kf.opacity * 100.0,
+                                                ))
+                                                .monospace()
+                                                .size(9.5)
+                                                .color(theme::TEXT_SECONDARY),
+                                            );
+                                            if ui.small_button("Go").clicked() {
+                                                jump_to_overlay_secs = Some(kf.time_secs);
+                                            }
+                                            if ui.small_button("×").clicked() {
+                                                del_kf = Some(ki);
+                                            }
+                                        });
+                                    }
+                                    if let Some(ki) = del_kf {
+                                        ov.keyframes.remove(ki);
+                                    }
+                                }
+
                                 ui.add_space(6.0);
                                 ui.separator();
                                 ui.add_space(4.0);
@@ -5980,35 +7897,70 @@ impl ClipatronApp {
             });
             ui.add_space(6.0);
 
-            // Mode selector: Above Video | Top / Bottom | Free Floating
-            let is_above = self.caption.mode == CaptionMode::AboveContent;
-            let is_top_bot =
-                self.caption.mode == CaptionMode::OnContent && !self.caption.free_position;
-            let is_free = self.caption.mode == CaptionMode::OnContent && self.caption.free_position;
+            // Simultaneous text type toggles: Above Video | Top / Bottom | Free Floating (enable any combination!)
+            let mut above_on = self.caption.is_above_enabled();
+            let mut top_bot_on = self.caption.is_top_bottom_enabled();
+            let mut free_on = self.caption.is_free_enabled();
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
-                    .selectable_label(is_above, RichText::new("Above Video").size(11.5))
-                    .clicked()
+                    .toggle_value(&mut above_on, RichText::new("Above Video").size(11.0))
+                    .on_hover_text("Add a caption banner above the video (can be combined with On-Video text)")
+                    .changed()
                 {
-                    self.caption.switch_mode(CaptionMode::AboveContent);
+                    if self.caption.mode == CaptionMode::Off && above_on {
+                        self.caption.switch_mode(CaptionMode::AboveContent);
+                    }
+                    self.caption.above_enabled = above_on;
+                    if !above_on && self.caption.mode == CaptionMode::AboveContent {
+                        if top_bot_on || free_on {
+                            self.caption.mode = CaptionMode::OnContent;
+                        } else {
+                            self.caption.mode = CaptionMode::Off;
+                        }
+                    }
                 }
                 if ui
-                    .selectable_label(is_top_bot, RichText::new("Top / Bottom").size(11.5))
-                    .clicked()
+                    .toggle_value(&mut top_bot_on, RichText::new("Top / Bottom").size(11.0))
+                    .on_hover_text("Classic top & bottom caption text on the video (can combine with Above Video & Free Floating)")
+                    .changed()
                 {
-                    self.caption.switch_mode(CaptionMode::OnContent);
-                    self.caption.set_free_position(false);
+                    if self.caption.mode == CaptionMode::Off && top_bot_on {
+                        self.caption.switch_mode(CaptionMode::OnContent);
+                        self.caption.free_position = false;
+                    }
+                    self.caption.top_bottom_enabled = top_bot_on;
+                    if !top_bot_on && self.caption.mode == CaptionMode::OnContent && !self.caption.free_position {
+                        if free_on {
+                            self.caption.free_position = true;
+                        } else if above_on {
+                            self.caption.mode = CaptionMode::AboveContent;
+                        } else {
+                            self.caption.mode = CaptionMode::Off;
+                        }
+                    }
                 }
                 if ui
-                    .selectable_label(is_free, RichText::new("Free Floating").size(11.5))
+                    .toggle_value(&mut free_on, RichText::new("Free Floating").size(11.0))
                     .on_hover_text(
-                        "Place one or more text labels anywhere on the frame — drag to move, resize corners, or rotate",
+                        "Place one or more text labels anywhere on the frame — drag to move, resize corners, or rotate (can combine with Above Video & Top/Bottom)",
                     )
-                    .clicked()
+                    .changed()
                 {
-                    self.caption.switch_mode(CaptionMode::OnContent);
-                    self.caption.set_free_position(true);
+                    if self.caption.mode == CaptionMode::Off && free_on {
+                        self.caption.switch_mode(CaptionMode::OnContent);
+                        self.caption.free_position = true;
+                    }
+                    self.caption.free_enabled = free_on;
+                    if !free_on && self.caption.mode == CaptionMode::OnContent && self.caption.free_position {
+                        if top_bot_on {
+                            self.caption.free_position = false;
+                        } else if above_on {
+                            self.caption.mode = CaptionMode::AboveContent;
+                        } else {
+                            self.caption.mode = CaptionMode::Off;
+                        }
+                    }
                 }
             });
 
@@ -6016,7 +7968,7 @@ impl ClipatronApp {
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(
-                        "Text overlay is OFF. Click ON above or pick 'Above Video', 'Top / Bottom', or 'Free Floating' to enable it.",
+                        "Text overlay is OFF. Click ON above or toggle any combination of 'Above Video', 'Top / Bottom', and 'Free Floating'.",
                     )
                     .size(11.5)
                     .color(Color32::from_rgb(138, 146, 162)),
@@ -6025,18 +7977,26 @@ impl ClipatronApp {
             }
 
             ui.add_space(6.0);
+            let dur_max = self.player.duration_secs().max(0.1);
+            let cur_pos = self.player.position_secs().clamp(0.0, dur_max);
 
-            // Mode-specific toggles & text entry fields
-            match self.caption.mode {
-                CaptionMode::AboveContent => {
-                    ui.label(RichText::new("Top Caption").size(12.0));
+            // 1) Above Video Banner section
+            if self.caption.is_above_enabled() {
+                theme::well_frame().show(ui, |ui| {
+                    ui.label(
+                        RichText::new("ABOVE VIDEO BANNER")
+                            .monospace()
+                            .strong()
+                            .size(10.5)
+                            .color(theme::CYAN),
+                    );
                     ui.add(
                         egui::TextEdit::multiline(&mut self.caption.caption_text)
-                            .desired_rows(3)
+                            .desired_rows(2)
                             .desired_width(ui.available_width())
-                            .hint_text("Type text to display above the video..."),
+                            .hint_text("Type text to display above the video (emojis supported)..."),
                     );
-                    ui.add_space(4.0);
+                    ui.add_space(3.0);
                     ui.checkbox(
                         &mut self.caption.banner_grow_height,
                         "Grow banner height (keep full font size)",
@@ -6044,302 +8004,484 @@ impl ClipatronApp {
                     .on_hover_text(
                         "ON: top caption banner expands taller freely at full font size.\nOFF: auto-shrinks font size to keep the top banner compact.",
                     );
-                }
-                CaptionMode::OnContent => {
-                    if self.caption.free_position {
+                });
+                ui.add_space(5.0);
+            }
+
+            // 2) Top / Bottom section
+            if self.caption.is_top_bottom_enabled() {
+                theme::well_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("TOP / BOTTOM TEXT")
+                                .monospace()
+                                .strong()
+                                .size(10.5)
+                                .color(theme::CYAN),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .checkbox(&mut self.caption.top_bottom_timed, "On Timeline")
+                                .on_hover_text("Toggle ON to control when Top/Bottom text appears on the timeline (OFF = always visible)")
+                                .changed()
+                                && self.caption.top_bottom_timed
+                                && self.caption.top_bottom_start_secs.is_none()
+                            {
+                                self.caption.top_bottom_start_secs = Some(cur_pos);
+                                self.caption.top_bottom_end_secs = Some((cur_pos + 3.0).min(dur_max));
+                            }
+                        });
+                    });
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.caption.top_text)
+                            .desired_rows(2)
+                            .desired_width(ui.available_width())
+                            .hint_text("Top text (emojis supported)"),
+                    );
+                    ui.add_space(3.0);
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.caption.bottom_text)
+                            .desired_rows(2)
+                            .desired_width(ui.available_width())
+                            .hint_text("Bottom text (optional)"),
+                    );
+                    if self.caption.top_bottom_timed {
+                        ui.add_space(3.0);
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("FREE-FLOATING TEXT")
-                                    .monospace()
-                                    .strong()
-                                    .size(10.5)
-                                    .color(theme::VIOLET),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let mut s = self.caption.top_bottom_start_secs.unwrap_or(0.0);
+                            let mut e = self
+                                .caption
+                                .top_bottom_end_secs
+                                .unwrap_or(self.trim_end_secs.max(s + 0.1));
+                            ui.label("Show");
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut s)
+                                        .range(0.0..=(e - 0.05).max(0.0))
+                                        .speed(0.05)
+                                        .suffix("s")
+                                        .max_decimals(2),
+                                )
+                                .changed()
+                            {
+                                self.caption.top_bottom_start_secs = Some(s);
+                            }
+                            ui.label("to");
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut e)
+                                        .range((s + 0.05).min(dur_max)..=dur_max)
+                                        .speed(0.05)
+                                        .suffix("s")
+                                        .max_decimals(2),
+                                )
+                                .changed()
+                            {
+                                self.caption.top_bottom_end_secs = Some(e);
+                            }
+                        });
+                    }
+                });
+                ui.add_space(5.0);
+            }
+
+            // 3) Free Floating section
+            if self.caption.is_free_enabled() {
+                theme::well_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("FREE-FLOATING TEXT")
+                                .monospace()
+                                .strong()
+                                .size(10.5)
+                                .color(theme::VIOLET),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .small_button("+ Add Text")
+                                .on_hover_text("Add another independent floating text label")
+                                .clicked()
+                            {
+                                let new_id = self.next_free_text_id;
+                                self.next_free_text_id += 1;
+                                let n = self.caption.extra_free_texts.len();
+                                let y_off = (0.25 + (n as f32 * 0.18)) % 0.65;
+                                self.caption.extra_free_texts.push(FloatingTextItem {
+                                    id: new_id,
+                                    text: format!("Text {}", n + 2),
+                                    pos_x: 0.5,
+                                    pos_y: (0.20 + y_off).clamp(0.15, 0.85),
+                                    size_scale: self.caption.size_scale,
+                                    rotation_deg: 0.0,
+                                    text_color: self.caption.text_color,
+                                    enabled: true,
+                                    style: self.caption.style,
+                                    timed: false,
+                                    start_secs: None,
+                                    end_secs: None,
+                                });
+                                self.selected_free_text_id = new_id;
+                            }
+                        });
+                    });
+
+                    // Ensure selected_free_text_id points to a valid block
+                    if self.selected_free_text_id != 0
+                        && !self
+                            .caption
+                            .extra_free_texts
+                            .iter()
+                            .any(|it| it.id == self.selected_free_text_id)
+                    {
+                        self.selected_free_text_id = 0;
+                    }
+
+                    // Compact selector chips when there are multiple floating text blocks
+                    if !self.caption.extra_free_texts.is_empty() {
+                        ui.add_space(3.0);
+                        let mut remove_extra: Option<u64> = None;
+                        ui.horizontal_wrapped(|ui| {
+                            let p_preview = if self.caption.free_text.trim().is_empty() {
+                                "#1 (empty)".to_string()
+                            } else {
+                                format!(
+                                    "#1 {}",
+                                    truncate_middle(self.caption.free_text.trim(), 12)
+                                )
+                            };
+                            if ui
+                                .selectable_label(self.selected_free_text_id == 0, p_preview)
+                                .clicked()
+                            {
+                                self.selected_free_text_id = 0;
+                            }
+                            for (idx, it) in self.caption.extra_free_texts.iter_mut().enumerate() {
+                                let lbl = if it.text.trim().is_empty() {
+                                    format!("#{} (empty)", idx + 2)
+                                } else {
+                                    format!(
+                                        "#{} {}",
+                                        idx + 2,
+                                        truncate_middle(it.text.trim(), 12)
+                                    )
+                                };
+                                ui.checkbox(&mut it.enabled, "");
                                 if ui
-                                    .small_button("+ Add Text")
-                                    .on_hover_text("Add another independent floating text label")
+                                    .selectable_label(self.selected_free_text_id == it.id, lbl)
                                     .clicked()
                                 {
-                                    let new_id = self.next_free_text_id;
-                                    self.next_free_text_id += 1;
-                                    let n = self.caption.extra_free_texts.len();
-                                    let y_off = (0.25 + (n as f32 * 0.18)) % 0.65;
-                                    self.caption.extra_free_texts.push(FloatingTextItem {
-                                        id: new_id,
-                                        text: format!("Text {}", n + 2),
-                                        pos_x: 0.5,
-                                        pos_y: (0.20 + y_off).clamp(0.15, 0.85),
-                                        size_scale: self.caption.size_scale,
-                                        rotation_deg: 0.0,
-                                        text_color: self.caption.text_color,
-                                        enabled: true,
-                                    });
-                                    self.selected_free_text_id = new_id;
+                                    self.selected_free_text_id = it.id;
+                                }
+                                if ui
+                                    .small_button("×")
+                                    .on_hover_text("Remove this floating text")
+                                    .clicked()
+                                {
+                                    remove_extra = Some(it.id);
+                                }
+                            }
+                        });
+                        if let Some(rid) = remove_extra {
+                            self.caption.extra_free_texts.retain(|it| it.id != rid);
+                            if self.selected_free_text_id == rid {
+                                self.selected_free_text_id = 0;
+                            }
+                        }
+                        ui.add_space(4.0);
+                    }
+
+                    // Active floating text editor (primary id == 0 or selected extra block)
+                    let sel_id = self.selected_free_text_id;
+                    if sel_id == 0 {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.caption.free_text)
+                                .desired_rows(2)
+                                .desired_width(ui.available_width())
+                                .hint_text("Type text and drag it anywhere on the video..."),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.add_sized([44.0, 18.0], egui::Label::new("Pos X"));
+                            let mut x_pct = self.caption.pos_x * 100.0;
+                            ui.spacing_mut().slider_width =
+                                (ui.available_width() - 56.0).max(70.0);
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut x_pct, 0.0..=100.0)
+                                        .clamping(egui::SliderClamping::Never)
+                                        .show_value(false),
+                                )
+                                .changed()
+                            {
+                                self.caption.pos_x = (x_pct / 100.0).clamp(-0.25, 1.25);
+                            }
+                            ui.monospace(format!("{:.0}%", x_pct));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add_sized([44.0, 18.0], egui::Label::new("Pos Y"));
+                            let mut y_pct = self.caption.pos_y * 100.0;
+                            ui.spacing_mut().slider_width =
+                                (ui.available_width() - 56.0).max(70.0);
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut y_pct, 0.0..=100.0)
+                                        .clamping(egui::SliderClamping::Never)
+                                        .show_value(false),
+                                )
+                                .changed()
+                            {
+                                self.caption.pos_y = (y_pct / 100.0).clamp(-0.25, 1.25);
+                            }
+                            ui.monospace(format!("{:.0}%", y_pct));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add_sized([44.0, 18.0], egui::Label::new("Rotate"));
+                            ui.spacing_mut().slider_width =
+                                (ui.available_width() - 62.0).max(60.0);
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.caption.free_rotation_deg,
+                                    -180.0..=180.0,
+                                )
+                                .show_value(false),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut self.caption.free_rotation_deg)
+                                    .range(-360.0..=360.0)
+                                    .speed(1.0)
+                                    .fixed_decimals(0)
+                                    .suffix("°"),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            if ui
+                                .checkbox(&mut self.caption.free_primary_timed, "On Timeline")
+                                .on_hover_text("Toggle ON to place this text on the bottom timeline and set when it appears (OFF by default)")
+                                .changed()
+                                && self.caption.free_primary_timed
+                                && self.caption.free_primary_start_secs.is_none()
+                            {
+                                self.caption.free_primary_start_secs = Some(cur_pos);
+                                self.caption.free_primary_end_secs =
+                                    Some((cur_pos + 3.0).min(dur_max));
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("Center").clicked() {
+                                    self.caption.pos_x = 0.5;
+                                    self.caption.pos_y = 0.5;
+                                    self.caption.free_rotation_deg = 0.0;
                                 }
                             });
                         });
-
-                        // Ensure selected_free_text_id points to a valid block
-                        if self.selected_free_text_id != 0
-                            && !self
-                                .caption
-                                .extra_free_texts
-                                .iter()
-                                .any(|it| it.id == self.selected_free_text_id)
-                        {
-                            self.selected_free_text_id = 0;
-                        }
-
-                        // Compact selector chips when there are multiple floating text blocks
-                        if !self.caption.extra_free_texts.is_empty() {
-                            ui.add_space(3.0);
-                            let mut remove_extra: Option<u64> = None;
-                            ui.horizontal_wrapped(|ui| {
-                                let p_preview = if self.caption.free_text.trim().is_empty() {
-                                    "#1 (empty)".to_string()
-                                } else {
-                                    format!(
-                                        "#1 {}",
-                                        truncate_middle(self.caption.free_text.trim(), 12)
-                                    )
-                                };
+                        if self.caption.free_primary_timed {
+                            ui.horizontal(|ui| {
+                                let mut s = self.caption.free_primary_start_secs.unwrap_or(0.0);
+                                let mut e = self
+                                    .caption
+                                    .free_primary_end_secs
+                                    .unwrap_or(self.trim_end_secs.max(s + 0.1));
+                                ui.label("Show");
                                 if ui
-                                    .selectable_label(self.selected_free_text_id == 0, p_preview)
-                                    .clicked()
+                                    .add(
+                                        egui::DragValue::new(&mut s)
+                                            .range(0.0..=(e - 0.05).max(0.0))
+                                            .speed(0.05)
+                                            .suffix("s")
+                                            .max_decimals(2),
+                                    )
+                                    .changed()
                                 {
-                                    self.selected_free_text_id = 0;
+                                    self.caption.free_primary_start_secs = Some(s);
                                 }
-                                for (idx, it) in self.caption.extra_free_texts.iter_mut().enumerate()
+                                ui.label("to");
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut e)
+                                            .range((s + 0.05).min(dur_max)..=dur_max)
+                                            .speed(0.05)
+                                            .suffix("s")
+                                            .max_decimals(2),
+                                    )
+                                    .changed()
                                 {
-                                    let lbl = if it.text.trim().is_empty() {
-                                        format!("#{} (empty)", idx + 2)
-                                    } else {
-                                        format!(
-                                            "#{} {}",
-                                            idx + 2,
-                                            truncate_middle(it.text.trim(), 12)
-                                        )
-                                    };
-                                    ui.checkbox(&mut it.enabled, "");
-                                    if ui
-                                        .selectable_label(self.selected_free_text_id == it.id, lbl)
-                                        .clicked()
-                                    {
-                                        self.selected_free_text_id = it.id;
-                                    }
-                                    if ui
-                                        .small_button("×")
-                                        .on_hover_text("Remove this floating text")
-                                        .clicked()
-                                    {
-                                        remove_extra = Some(it.id);
-                                    }
+                                    self.caption.free_primary_end_secs = Some(e);
                                 }
                             });
-                            if let Some(rid) = remove_extra {
-                                self.caption.extra_free_texts.retain(|it| it.id != rid);
-                                if self.selected_free_text_id == rid {
-                                    self.selected_free_text_id = 0;
-                                }
+                        }
+                    } else if let Some(it) = self
+                        .caption
+                        .extra_free_texts
+                        .iter_mut()
+                        .find(|i| i.id == sel_id)
+                    {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut it.text)
+                                .desired_rows(2)
+                                .desired_width(ui.available_width())
+                                .hint_text("Type floating text..."),
+                        );
+                        ui.add_space(3.0);
+                        // Per-item Bold / Italic / Underline / Strikethrough
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Style").size(11.0));
+                            ui.toggle_value(&mut it.style.bold, RichText::new("B").strong());
+                            ui.toggle_value(&mut it.style.italic, RichText::new("I").italics());
+                            ui.toggle_value(&mut it.style.underline, RichText::new("U").underline());
+                            ui.toggle_value(
+                                &mut it.style.strikethrough,
+                                RichText::new("S").strikethrough(),
+                            );
+                        });
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            ui.add_sized([44.0, 18.0], egui::Label::new("Pos X"));
+                            let mut x_pct = it.pos_x * 100.0;
+                            ui.spacing_mut().slider_width =
+                                (ui.available_width() - 56.0).max(70.0);
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut x_pct, 0.0..=100.0)
+                                        .clamping(egui::SliderClamping::Never)
+                                        .show_value(false),
+                                )
+                                .changed()
+                            {
+                                it.pos_x = (x_pct / 100.0).clamp(-0.25, 1.25);
                             }
-                            ui.add_space(4.0);
-                        }
-
-                        // Active floating text editor (primary id == 0 or selected extra block)
-                        let sel_id = self.selected_free_text_id;
-                        if sel_id == 0 {
+                            ui.monospace(format!("{:.0}%", x_pct));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add_sized([44.0, 18.0], egui::Label::new("Pos Y"));
+                            let mut y_pct = it.pos_y * 100.0;
+                            ui.spacing_mut().slider_width =
+                                (ui.available_width() - 56.0).max(70.0);
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut y_pct, 0.0..=100.0)
+                                        .clamping(egui::SliderClamping::Never)
+                                        .show_value(false),
+                                )
+                                .changed()
+                            {
+                                it.pos_y = (y_pct / 100.0).clamp(-0.25, 1.25);
+                            }
+                            ui.monospace(format!("{:.0}%", y_pct));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add_sized([44.0, 18.0], egui::Label::new("Size"));
+                            ui.spacing_mut().slider_width =
+                                (ui.available_width() - 62.0).max(60.0);
                             ui.add(
-                                egui::TextEdit::multiline(&mut self.caption.free_text)
-                                    .desired_rows(3)
-                                    .desired_width(ui.available_width())
-                                    .hint_text("Type text and drag it anywhere on the video..."),
+                                egui::Slider::new(&mut it.size_scale, 0.3..=3.0).show_value(false),
                             );
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.add_sized([44.0, 18.0], egui::Label::new("Pos X"));
-                                let mut x_pct = self.caption.pos_x * 100.0;
-                                ui.spacing_mut().slider_width =
-                                    (ui.available_width() - 56.0).max(70.0);
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut x_pct, 0.0..=100.0)
-                                            .clamping(egui::SliderClamping::Never)
-                                            .show_value(false),
-                                    )
-                                    .changed()
-                                {
-                                    self.caption.pos_x = (x_pct / 100.0).clamp(-0.25, 1.25);
-                                }
-                                ui.monospace(format!("{:.0}%", x_pct));
-                            });
-                            ui.horizontal(|ui| {
-                                ui.add_sized([44.0, 18.0], egui::Label::new("Pos Y"));
-                                let mut y_pct = self.caption.pos_y * 100.0;
-                                ui.spacing_mut().slider_width =
-                                    (ui.available_width() - 56.0).max(70.0);
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut y_pct, 0.0..=100.0)
-                                            .clamping(egui::SliderClamping::Never)
-                                            .show_value(false),
-                                    )
-                                    .changed()
-                                {
-                                    self.caption.pos_y = (y_pct / 100.0).clamp(-0.25, 1.25);
-                                }
-                                ui.monospace(format!("{:.0}%", y_pct));
-                            });
-                            ui.horizontal(|ui| {
-                                ui.add_sized([44.0, 18.0], egui::Label::new("Rotate"));
-                                ui.spacing_mut().slider_width =
-                                    (ui.available_width() - 62.0).max(60.0);
-                                ui.add(
-                                    egui::Slider::new(
-                                        &mut self.caption.free_rotation_deg,
-                                        -180.0..=180.0,
-                                    )
+                            ui.add(
+                                egui::DragValue::new(&mut it.size_scale)
+                                    .range(0.1..=20.0)
+                                    .speed(0.05)
+                                    .fixed_decimals(2)
+                                    .suffix("x"),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add_sized([44.0, 18.0], egui::Label::new("Rotate"));
+                            ui.spacing_mut().slider_width =
+                                (ui.available_width() - 62.0).max(60.0);
+                            ui.add(
+                                egui::Slider::new(&mut it.rotation_deg, -180.0..=180.0)
                                     .show_value(false),
-                                );
-                                ui.add(
-                                    egui::DragValue::new(&mut self.caption.free_rotation_deg)
-                                        .range(-360.0..=360.0)
-                                        .speed(1.0)
-                                        .fixed_decimals(0)
-                                        .suffix("°"),
-                                );
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("Drag box, corners, or rotate handle on preview")
-                                        .size(10.5)
-                                        .color(theme::CYAN_BRIGHT),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.small_button("Center").clicked() {
-                                        self.caption.pos_x = 0.5;
-                                        self.caption.pos_y = 0.5;
-                                        self.caption.free_rotation_deg = 0.0;
-                                    }
-                                });
-                            });
-                        } else if let Some(it) = self
-                            .caption
-                            .extra_free_texts
-                            .iter_mut()
-                            .find(|i| i.id == sel_id)
-                        {
-                            ui.add(
-                                egui::TextEdit::multiline(&mut it.text)
-                                    .desired_rows(3)
-                                    .desired_width(ui.available_width())
-                                    .hint_text("Type floating text..."),
                             );
-                            ui.add_space(4.0);
+                            ui.add(
+                                egui::DragValue::new(&mut it.rotation_deg)
+                                    .range(-360.0..=360.0)
+                                    .speed(1.0)
+                                    .fixed_decimals(0)
+                                    .suffix("°"),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Color");
+                            ui.color_edit_button_srgb(&mut it.text_color);
+                            if ui
+                                .checkbox(&mut it.timed, "On Timeline")
+                                .on_hover_text("Toggle ON to place this text on the bottom timeline and set when it appears (OFF by default)")
+                                .changed()
+                                && it.timed
+                                && it.start_secs.is_none()
+                            {
+                                it.start_secs = Some(cur_pos);
+                                it.end_secs = Some((cur_pos + 3.0).min(dur_max));
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("Center").clicked() {
+                                    it.pos_x = 0.5;
+                                    it.pos_y = 0.5;
+                                    it.rotation_deg = 0.0;
+                                }
+                            });
+                        });
+                        if it.timed {
                             ui.horizontal(|ui| {
-                                ui.add_sized([44.0, 18.0], egui::Label::new("Pos X"));
-                                let mut x_pct = it.pos_x * 100.0;
-                                ui.spacing_mut().slider_width =
-                                    (ui.available_width() - 56.0).max(70.0);
+                                let mut s = it.start_secs.unwrap_or(0.0);
+                                let mut e = it.end_secs.unwrap_or(self.trim_end_secs.max(s + 0.1));
+                                ui.label("Show");
                                 if ui
                                     .add(
-                                        egui::Slider::new(&mut x_pct, 0.0..=100.0)
-                                            .clamping(egui::SliderClamping::Never)
-                                            .show_value(false),
+                                        egui::DragValue::new(&mut s)
+                                            .range(0.0..=(e - 0.05).max(0.0))
+                                            .speed(0.05)
+                                            .suffix("s")
+                                            .max_decimals(2),
                                     )
                                     .changed()
                                 {
-                                    it.pos_x = (x_pct / 100.0).clamp(-0.25, 1.25);
+                                    it.start_secs = Some(s);
                                 }
-                                ui.monospace(format!("{:.0}%", x_pct));
-                            });
-                            ui.horizontal(|ui| {
-                                ui.add_sized([44.0, 18.0], egui::Label::new("Pos Y"));
-                                let mut y_pct = it.pos_y * 100.0;
-                                ui.spacing_mut().slider_width =
-                                    (ui.available_width() - 56.0).max(70.0);
+                                ui.label("to");
                                 if ui
                                     .add(
-                                        egui::Slider::new(&mut y_pct, 0.0..=100.0)
-                                            .clamping(egui::SliderClamping::Never)
-                                            .show_value(false),
+                                        egui::DragValue::new(&mut e)
+                                            .range((s + 0.05).min(dur_max)..=dur_max)
+                                            .speed(0.05)
+                                            .suffix("s")
+                                            .max_decimals(2),
                                     )
                                     .changed()
                                 {
-                                    it.pos_y = (y_pct / 100.0).clamp(-0.25, 1.25);
+                                    it.end_secs = Some(e);
                                 }
-                                ui.monospace(format!("{:.0}%", y_pct));
-                            });
-                            ui.horizontal(|ui| {
-                                ui.add_sized([44.0, 18.0], egui::Label::new("Size"));
-                                ui.spacing_mut().slider_width =
-                                    (ui.available_width() - 62.0).max(60.0);
-                                ui.add(
-                                    egui::Slider::new(&mut it.size_scale, 0.3..=3.0)
-                                        .show_value(false),
-                                );
-                                ui.add(
-                                    egui::DragValue::new(&mut it.size_scale)
-                                        .range(0.1..=20.0)
-                                        .speed(0.05)
-                                        .fixed_decimals(2)
-                                        .suffix("x"),
-                                );
-                            });
-                            ui.horizontal(|ui| {
-                                ui.add_sized([44.0, 18.0], egui::Label::new("Rotate"));
-                                ui.spacing_mut().slider_width =
-                                    (ui.available_width() - 62.0).max(60.0);
-                                ui.add(
-                                    egui::Slider::new(&mut it.rotation_deg, -180.0..=180.0)
-                                        .show_value(false),
-                                );
-                                ui.add(
-                                    egui::DragValue::new(&mut it.rotation_deg)
-                                        .range(-360.0..=360.0)
-                                        .speed(1.0)
-                                        .fixed_decimals(0)
-                                        .suffix("°"),
-                                );
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Color");
-                                ui.color_edit_button_srgb(&mut it.text_color);
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.small_button("Center").clicked() {
-                                        it.pos_x = 0.5;
-                                        it.pos_y = 0.5;
-                                        it.rotation_deg = 0.0;
-                                    }
-                                });
                             });
                         }
-                    } else {
-                        ui.label(RichText::new("Top Text").size(12.0));
-                        ui.add(
-                            egui::TextEdit::multiline(&mut self.caption.top_text)
-                                .desired_rows(2)
-                                .desired_width(ui.available_width())
-                                .hint_text("Top text"),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(RichText::new("Bottom Text").size(12.0));
-                        ui.add(
-                            egui::TextEdit::multiline(&mut self.caption.bottom_text)
-                                .desired_rows(2)
-                                .desired_width(ui.available_width())
-                                .hint_text("Bottom text (optional)"),
-                        );
                     }
-                }
-                CaptionMode::Off => {}
+                });
             }
 
             ui.add_space(4.0);
+            // Global Formatting: Bold / Italic / Underline / Strikethrough + ALL CAPS
             ui.horizontal(|ui| {
-                ui.checkbox(&mut self.caption.uppercase, "ALL CAPS");
+                ui.toggle_value(
+                    &mut self.caption.style.bold,
+                    RichText::new("B").strong(),
+                )
+                .on_hover_text("Bold");
+                ui.toggle_value(
+                    &mut self.caption.style.italic,
+                    RichText::new("I").italics(),
+                )
+                .on_hover_text("Italic");
+                ui.toggle_value(
+                    &mut self.caption.style.underline,
+                    RichText::new("U").underline(),
+                )
+                .on_hover_text("Underline");
+                ui.toggle_value(
+                    &mut self.caption.style.strikethrough,
+                    RichText::new("S").strikethrough(),
+                )
+                .on_hover_text("Strikethrough");
+                ui.separator();
+                ui.checkbox(&mut self.caption.uppercase, "CAPS");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.small_button("Clear Text").clicked() {
+                    if ui.small_button("Clear").clicked() {
                         self.caption.caption_text.clear();
                         self.caption.top_text.clear();
                         self.caption.bottom_text.clear();
@@ -6352,13 +8494,13 @@ impl ClipatronApp {
 
             ui.add_space(8.0);
 
-            // Font selection (4 built-in + searchable system fonts + custom .ttf/.otf loader)
+            // Font selection (4 built-in + explicit Scan System Fonts button + custom .ttf/.otf loader)
             ui.horizontal(|ui| {
                 ui.add_sized([42.0, 22.0], egui::Label::new("Font"));
                 let selected_label = self.caption.font.label();
                 let filter_lower = self.font_filter.trim().to_ascii_lowercase();
                 egui::ComboBox::from_id_salt("caption_font_combo")
-                    .width((ui.available_width() - 62.0).max(110.0))
+                    .width((ui.available_width() - 122.0).max(95.0))
                     .selected_text(selected_label)
                     .show_ui(ui, |ui| {
                         ui.add(
@@ -6397,6 +8539,17 @@ impl ClipatronApp {
                     });
 
                 if ui
+                    .small_button("Scan")
+                    .on_hover_text("Scan OS font folders for installed system fonts")
+                    .clicked()
+                {
+                    let count = self.font_catalog.rescan_system_fonts();
+                    self.font_scan_status = Some(format!(
+                        "Found {count} system fonts (select from dropdown above)"
+                    ));
+                }
+
+                if ui
                     .add_enabled(
                         self.font_dialog_rx.is_none(),
                         egui::Button::new("File...").small(),
@@ -6407,6 +8560,9 @@ impl ClipatronApp {
                     self.open_custom_font_picker(ctx);
                 }
             });
+            if let Some(msg) = &self.font_scan_status {
+                ui.label(RichText::new(msg).size(10.0).color(theme::EMERALD_BRIGHT));
+            }
 
             ui.add_space(6.0);
 
@@ -6533,8 +8689,10 @@ impl ClipatronApp {
 
     fn render_bottom_panel(&mut self, ctx: &egui::Context) {
         let mut ext_audios_dirty = false;
+        let mut source_audio_dirty = false;
         let mut selected_audio_inputs_dirty = false;
         let mut selected_overlay_inputs_dirty = false;
+        self.hovered_timeline_item = None;
 
         egui::TopBottomPanel::bottom("controls_and_meta_panel")
             .frame(
@@ -6633,6 +8791,109 @@ impl ClipatronApp {
                                 }
                             });
 
+                            ui.separator();
+
+                            // Undo / Redo quick toolbar buttons
+                            if ui
+                                .add_enabled(
+                                    !self.undo_stack.is_empty() && !self.is_exporting(),
+                                    egui::Button::new("Undo").small(),
+                                )
+                                .on_hover_text("Undo (Ctrl+Z)")
+                                .clicked()
+                            {
+                                self.perform_undo(ctx);
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.redo_stack.is_empty() && !self.is_exporting(),
+                                    egui::Button::new("Redo").small(),
+                                )
+                                .on_hover_text("Redo (Ctrl+Y)")
+                                .clicked()
+                            {
+                                self.perform_redo(ctx);
+                            }
+
+                            ui.separator();
+
+                            // Timeline Grouping Mode toggle + Group/Ungroup actions
+                            let grp_btn = ui.add_enabled(
+                                has_media && !self.is_exporting(),
+                                egui::Button::new(
+                                    RichText::new(if self.group_mode {
+                                        "Group Mode: ON"
+                                    } else {
+                                        "Group Mode"
+                                    })
+                                    .size(10.5)
+                                    .strong()
+                                    .color(if self.group_mode {
+                                        Color32::WHITE
+                                    } else {
+                                        theme::TEXT_SECONDARY
+                                    }),
+                                )
+                                .fill(if self.group_mode {
+                                    theme::VIOLET_DIM_BG
+                                } else {
+                                    theme::BG_BTN_IDLE
+                                })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if self.group_mode {
+                                        theme::VIOLET
+                                    } else {
+                                        theme::BORDER_WELL
+                                    },
+                                ))
+                                .small(),
+                            );
+                            if grp_btn
+                                .on_hover_text(
+                                    "Click track headers in the timeline to select multiple items, then Group them to move them all together at once",
+                                )
+                                .clicked()
+                            {
+                                self.group_mode = !self.group_mode;
+                                if !self.group_mode {
+                                    self.group_selection.clear();
+                                }
+                            }
+                            if self.group_mode {
+                                let sel_cnt = self.group_selection.len();
+                                if ui
+                                    .add_enabled(
+                                        sel_cnt >= 2,
+                                        egui::Button::new(format!("Group ({sel_cnt})")).small(),
+                                    )
+                                    .on_hover_text("Link selected timeline tracks so dragging any one moves all of them together")
+                                    .clicked()
+                                {
+                                    self.push_undo_now();
+                                    let gid = self.next_group_id;
+                                    self.next_group_id += 1;
+                                    for &m in &self.group_selection {
+                                        self.timeline_groups.insert(m, gid);
+                                    }
+                                    self.group_selection.clear();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        sel_cnt >= 1,
+                                        egui::Button::new("Ungroup").small(),
+                                    )
+                                    .on_hover_text("Remove selected tracks from their group")
+                                    .clicked()
+                                {
+                                    self.push_undo_now();
+                                    for &m in &self.group_selection {
+                                        self.timeline_groups.remove(&m);
+                                    }
+                                    self.group_selection.clear();
+                                }
+                            }
+
                             // Paint-area mode banner
                             if let Some(target) = self.timeline_paint_target {
                                 ui.separator();
@@ -6642,6 +8903,12 @@ impl ClipatronApp {
                                     }
                                     TimelinePaintTarget::Overlay(_) => {
                                         "Drag across timeline to select image duration"
+                                    }
+                                    TimelinePaintTarget::MuteRegion(_) => {
+                                        "Drag across timeline to select muted source audio section"
+                                    }
+                                    TimelinePaintTarget::Effect(_) => {
+                                        "Drag across timeline to select effect duration"
                                     }
                                 };
                                 ui.label(
@@ -6697,6 +8964,9 @@ impl ClipatronApp {
 
                         // ---- ROW 2: ZOOMABLE VIDEO RULER + CLIP BAR + MULTI-TRACK LANES ----
                         let show_lanes = !self.external_audios.is_empty()
+                            || !self.source_audio.mute_regions.is_empty()
+                            || !self.effects.is_empty()
+                            || self.caption.has_any_timed_text()
                             || (self.images_enabled && !self.overlays.is_empty());
                         let gutter_w: f32 = if show_lanes { 112.0 } else { 0.0 };
                         let full_w = ui.available_width().max(180.0);
@@ -6879,6 +9149,44 @@ impl ClipatronApp {
                                         );
                                     }
                                 }
+
+                                // Clip boundary dividers for multi-clip sequences
+                                if self.segments.len() > 1 {
+                                    let spans = sequence_spans(&self.segments);
+                                    for &(seg_idx, s_start, s_end) in &spans {
+                                        let sx0 = time_to_x(rail_rect, s_start);
+                                        let sx1 = time_to_x(rail_rect, s_end);
+                                        if seg_idx > 0
+                                            && sx0 >= rail_rect.left()
+                                            && sx0 <= rail_rect.right()
+                                        {
+                                            clipped.line_segment(
+                                                [
+                                                    egui::pos2(sx0, bar_rect.top()),
+                                                    egui::pos2(sx0, bar_rect.bottom()),
+                                                ],
+                                                Stroke::new(1.5_f32, theme::AMBER),
+                                            );
+                                        }
+                                        let vis_l = sx0.max(inner_bar.left());
+                                        let vis_r = sx1.min(inner_bar.right());
+                                        if vis_r - vis_l > 26.0 {
+                                            clipped.text(
+                                                egui::pos2(vis_l + 4.0, inner_bar.center().y),
+                                                Align2::LEFT_CENTER,
+                                                format!("#{}", seg_idx + 1),
+                                                egui::FontId::monospace(9.0),
+                                                if seg_idx == self.selected_segment_idx {
+                                                    theme::AMBER
+                                                } else {
+                                                    Color32::from_rgba_unmultiplied(
+                                                        230, 240, 255, 175,
+                                                    )
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
                             }
                         }
 
@@ -6937,6 +9245,20 @@ impl ClipatronApp {
                                             TimelinePaintTarget::Overlay(id) => {
                                                 self.timeline_drag =
                                                     Some(TimelineDragOp::OverlayPaint {
+                                                        id,
+                                                        anchor_secs: t,
+                                                    });
+                                            }
+                                            TimelinePaintTarget::MuteRegion(id) => {
+                                                self.timeline_drag =
+                                                    Some(TimelineDragOp::MutePaint {
+                                                        id,
+                                                        anchor_secs: t,
+                                                    });
+                                            }
+                                            TimelinePaintTarget::Effect(id) => {
+                                                self.timeline_drag =
+                                                    Some(TimelineDragOp::EffectPaint {
                                                         id,
                                                         anchor_secs: t,
                                                     });
@@ -7076,6 +9398,238 @@ impl ClipatronApp {
                                     let hover_pos = ctx.input(|i| i.pointer.hover_pos());
                                     let pointer_pos = ctx.input(|i| i.pointer.interact_pos());
 
+                                    // Source Clip Audio Mute Section lanes
+                                    for idx in 0..self.source_audio.mute_regions.len() {
+                                        let id = self.source_audio.mute_regions[idx].id;
+                                        let enabled = self.source_audio.mute_regions[idx].enabled;
+                                        let s = self.source_audio.mute_regions[idx]
+                                            .start_secs
+                                            .clamp(0.0, duration);
+                                        let e = self.source_audio.mute_regions[idx]
+                                            .end_secs
+                                            .clamp((s + 0.05).min(duration), duration);
+                                        let is_sel = self.selected_mute_region_id == Some(id);
+                                        let is_paint = self.timeline_paint_target
+                                            == Some(TimelinePaintTarget::MuteRegion(id));
+
+                                        let lane_h = 20.0;
+                                        let (lr, _) = ui.allocate_exact_size(
+                                            Vec2::new(full_w, lane_h),
+                                            Sense::hover(),
+                                        );
+                                        timeline_overall_rect = timeline_overall_rect.union(lr);
+                                        lanes_bottom = lanes_bottom.max(lr.bottom());
+
+                                        let g_rect = egui::Rect::from_min_max(
+                                            lr.min,
+                                            egui::pos2(lr.left() + gutter_w - 6.0, lr.bottom()),
+                                        );
+                                        let t_rect = egui::Rect::from_min_max(
+                                            egui::pos2(lr.left() + gutter_w, lr.top()),
+                                            egui::pos2(lr.left() + gutter_w + rail_w, lr.bottom()),
+                                        );
+
+                                        let g_resp = ui.interact(
+                                            g_rect,
+                                            Id::new(("tl_mute_gutter", id)),
+                                            Sense::click(),
+                                        );
+                                        if g_resp.hovered() {
+                                            self.hovered_timeline_item =
+                                                Some(HoveredTimelineItem::MuteRegion(id));
+                                        }
+                                        let g_member = TimelineGroupMember::MuteRegion(id);
+                                        let g_id_opt = self.timeline_groups.get(&g_member).copied();
+                                        let g_sel = self.group_selection.contains(&g_member);
+                                        if g_resp.clicked() {
+                                            if self.group_mode {
+                                                if !self.group_selection.remove(&g_member) {
+                                                    self.group_selection.insert(g_member);
+                                                }
+                                            }
+                                            self.selected_mute_region_id = Some(id);
+                                            if alt_held {
+                                                alt_seek_target = Some(s);
+                                            }
+                                        }
+                                        {
+                                            let p = ui.painter();
+                                            p.rect(
+                                                g_rect,
+                                                CornerRadius::same(3),
+                                                if g_sel {
+                                                    theme::CYAN_DIM_BG
+                                                } else if is_sel || is_paint {
+                                                    Color32::from_rgba_unmultiplied(220, 38, 68, 52)
+                                                } else {
+                                                    theme::BG_WELL
+                                                },
+                                                Stroke::new(
+                                                    if g_sel { 1.5 } else { 1.0_f32 },
+                                                    if g_sel {
+                                                        theme::CYAN_BRIGHT
+                                                    } else if is_sel || is_paint {
+                                                        theme::CRIMSON
+                                                    } else {
+                                                        theme::BORDER_WELL
+                                                    },
+                                                ),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            let g_tag = g_id_opt
+                                                .map(|g| format!("[G{g}] "))
+                                                .unwrap_or_default();
+                                            p.text(
+                                                egui::pos2(g_rect.left() + 6.0, g_rect.center().y),
+                                                Align2::LEFT_CENTER,
+                                                format!("{g_tag}MUTE #{}", idx + 1),
+                                                egui::FontId::monospace(9.5),
+                                                if enabled {
+                                                    Color32::from_rgb(255, 130, 148)
+                                                } else {
+                                                    theme::TEXT_MUTED
+                                                },
+                                            );
+                                        }
+
+                                        let l_resp = ui.interact(
+                                            t_rect,
+                                            Id::new(("tl_mute_lane", id)),
+                                            Sense::click_and_drag(),
+                                        );
+                                        let x0 = time_to_x(t_rect, s);
+                                        let x1 = time_to_x(t_rect, e);
+                                        let bar_r = egui::Rect::from_min_max(
+                                            egui::pos2(
+                                                x0.clamp(t_rect.left(), t_rect.right()),
+                                                t_rect.top() + 2.0,
+                                            ),
+                                            egui::pos2(
+                                                x1.clamp(t_rect.left(), t_rect.right()).max(
+                                                    x0.clamp(t_rect.left(), t_rect.right()) + 3.0,
+                                                ),
+                                                t_rect.bottom() - 2.0,
+                                            ),
+                                        );
+                                        if l_resp.hovered() {
+                                            self.hovered_timeline_item =
+                                                Some(HoveredTimelineItem::MuteRegion(id));
+                                            if let Some(hp) = hover_pos {
+                                                current_hover_secs = Some(x_to_time(t_rect, hp.x));
+                                                if alt_held {
+                                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                                } else if is_paint {
+                                                    ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                                                } else if (hp.x - x0).abs() <= 7.0
+                                                    || (hp.x - x1).abs() <= 7.0
+                                                {
+                                                    ctx.set_cursor_icon(
+                                                        egui::CursorIcon::ResizeHorizontal,
+                                                    );
+                                                } else if hp.x > x0 && hp.x < x1 {
+                                                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                                                } else {
+                                                    ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                                                }
+                                            }
+                                        }
+                                        if l_resp.clicked() && alt_held {
+                                            self.selected_mute_region_id = Some(id);
+                                            alt_seek_target = Some(s);
+                                        } else if l_resp.drag_started() && !alt_held {
+                                            self.selected_mute_region_id = Some(id);
+                                            if let Some(pos) = ctx
+                                                .input(|i| i.pointer.press_origin())
+                                                .or(pointer_pos)
+                                            {
+                                                let t = x_to_time(t_rect, pos.x);
+                                                if is_paint {
+                                                    self.timeline_drag =
+                                                        Some(TimelineDragOp::MutePaint {
+                                                            id,
+                                                            anchor_secs: t,
+                                                        });
+                                                } else if (pos.x - x0).abs() <= 7.0 {
+                                                    self.timeline_drag =
+                                                        Some(TimelineDragOp::MuteResizeStart { id });
+                                                } else if (pos.x - x1).abs() <= 7.0 {
+                                                    self.timeline_drag =
+                                                        Some(TimelineDragOp::MuteResizeEnd { id });
+                                                } else if pos.x > x0 && pos.x < x1 {
+                                                    self.timeline_drag =
+                                                        Some(TimelineDragOp::MuteMove {
+                                                            id,
+                                                            grab_offset_secs: t - s,
+                                                            span_secs: (e - s).max(0.05),
+                                                        });
+                                                } else {
+                                                    self.timeline_drag =
+                                                        Some(TimelineDragOp::MutePaint {
+                                                            id,
+                                                            anchor_secs: t,
+                                                        });
+                                                }
+                                            }
+                                        }
+                                        {
+                                            let p = ui.painter();
+                                            p.rect(
+                                                t_rect,
+                                                CornerRadius::same(3),
+                                                theme::BG_MONITOR,
+                                                Stroke::new(
+                                                    1.0_f32,
+                                                    if is_paint {
+                                                        theme::AMBER
+                                                    } else {
+                                                        theme::BORDER_WELL
+                                                    },
+                                                ),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            let clipped = p.with_clip_rect(t_rect);
+                                            if x1 >= t_rect.left() && x0 <= t_rect.right() {
+                                                let fill = if !enabled {
+                                                    Color32::from_rgba_unmultiplied(120, 60, 70, 42)
+                                                } else if is_sel {
+                                                    Color32::from_rgba_unmultiplied(235, 55, 85, 138)
+                                                } else {
+                                                    Color32::from_rgba_unmultiplied(220, 38, 68, 96)
+                                                };
+                                                clipped.rect(
+                                                    bar_r,
+                                                    CornerRadius::same(3),
+                                                    fill,
+                                                    Stroke::new(1.2_f32, theme::CRIMSON),
+                                                    egui::StrokeKind::Inside,
+                                                );
+                                                if bar_r.width() > 42.0 {
+                                                    clipped.text(
+                                                        egui::pos2(
+                                                            bar_r.left() + 6.0,
+                                                            bar_r.center().y,
+                                                        ),
+                                                        Align2::LEFT_CENTER,
+                                                        format!("MUTED ({:.1}s)", (e - s).max(0.0)),
+                                                        egui::FontId::monospace(9.5),
+                                                        Color32::WHITE,
+                                                    );
+                                                }
+                                            }
+                                            let px = time_to_x(t_rect, displayed_pos);
+                                            if px >= t_rect.left() && px <= t_rect.right() {
+                                                clipped.line_segment(
+                                                    [
+                                                        egui::pos2(px, t_rect.top()),
+                                                        egui::pos2(px, t_rect.bottom()),
+                                                    ],
+                                                    Stroke::new(1.4_f32, Color32::WHITE),
+                                                );
+                                            }
+                                        }
+                                        ui.add_space(2.0);
+                                    }
+
                                     // Audio track lanes
                                     for idx in 0..self.external_audios.len() {
                                         let id = self.external_audios[idx].id;
@@ -7114,7 +9668,19 @@ impl ClipatronApp {
                                             Id::new(("tl_aud_gutter", id)),
                                             Sense::click(),
                                         );
+                                        if g_resp.hovered() {
+                                            self.hovered_timeline_item =
+                                                Some(HoveredTimelineItem::ExternalAudio(id));
+                                        }
+                                        let g_member = TimelineGroupMember::Audio(id);
+                                        let g_id_opt = self.timeline_groups.get(&g_member).copied();
+                                        let g_sel = self.group_selection.contains(&g_member);
                                         if g_resp.clicked() {
+                                            if self.group_mode {
+                                                if !self.group_selection.remove(&g_member) {
+                                                    self.group_selection.insert(g_member);
+                                                }
+                                            }
                                             self.selected_audio_id = Some(id);
                                             selected_audio_inputs_dirty = true;
                                             if alt_held {
@@ -7126,14 +9692,18 @@ impl ClipatronApp {
                                             p.rect(
                                                 g_rect,
                                                 CornerRadius::same(3),
-                                                if is_sel || is_paint {
+                                                if g_sel {
+                                                    theme::CYAN_DIM_BG
+                                                } else if is_sel || is_paint {
                                                     theme::VIOLET_DIM_BG
                                                 } else {
                                                     theme::BG_WELL
                                                 },
                                                 Stroke::new(
-                                                    1.0_f32,
-                                                    if is_sel || is_paint {
+                                                    if g_sel { 1.5 } else { 1.0_f32 },
+                                                    if g_sel {
+                                                        theme::CYAN_BRIGHT
+                                                    } else if is_sel || is_paint {
                                                         theme::VIOLET
                                                     } else {
                                                         theme::BORDER_WELL
@@ -7141,7 +9711,10 @@ impl ClipatronApp {
                                                 ),
                                                 egui::StrokeKind::Inside,
                                             );
-                                            let lbl = format!("♪ {}", truncate_middle(&name, 12));
+                                            let g_tag = g_id_opt
+                                                .map(|g| format!("[G{g}] "))
+                                                .unwrap_or_default();
+                                            let lbl = format!("{g_tag}♪ {}", truncate_middle(&name, 10));
                                             p.text(
                                                 egui::pos2(g_rect.left() + 6.0, g_rect.center().y),
                                                 Align2::LEFT_CENTER,
@@ -7177,6 +9750,8 @@ impl ClipatronApp {
                                         );
 
                                         if l_resp.hovered() {
+                                            self.hovered_timeline_item =
+                                                Some(HoveredTimelineItem::ExternalAudio(id));
                                             if let Some(hp) = hover_pos {
                                                 current_hover_secs = Some(x_to_time(t_rect, hp.x));
                                                 if alt_held {
@@ -7363,7 +9938,19 @@ impl ClipatronApp {
                                                 Id::new(("tl_img_gutter", id)),
                                                 Sense::click(),
                                             );
+                                            if g_resp.hovered() {
+                                                self.hovered_timeline_item =
+                                                    Some(HoveredTimelineItem::Overlay(id));
+                                            }
+                                            let g_member = TimelineGroupMember::Overlay(id);
+                                            let g_id_opt = self.timeline_groups.get(&g_member).copied();
+                                            let g_sel = self.group_selection.contains(&g_member);
                                             if g_resp.clicked() {
+                                                if self.group_mode {
+                                                    if !self.group_selection.remove(&g_member) {
+                                                        self.group_selection.insert(g_member);
+                                                    }
+                                                }
                                                 self.selected_overlay_id = Some(id);
                                                 self.side_tab = SideTab::Images;
                                                 selected_overlay_inputs_dirty = true;
@@ -7376,14 +9963,18 @@ impl ClipatronApp {
                                                 p.rect(
                                                     g_rect,
                                                     CornerRadius::same(3),
-                                                    if is_sel || is_paint {
+                                                    if g_sel {
+                                                        theme::CYAN_DIM_BG
+                                                    } else if is_sel || is_paint {
                                                         theme::EMERALD_FILL
                                                     } else {
                                                         theme::BG_WELL
                                                     },
                                                     Stroke::new(
-                                                        1.0_f32,
-                                                        if is_sel || is_paint {
+                                                        if g_sel { 1.5 } else { 1.0_f32 },
+                                                        if g_sel {
+                                                            theme::CYAN_BRIGHT
+                                                        } else if is_sel || is_paint {
                                                             theme::EMERALD
                                                         } else {
                                                             theme::BORDER_WELL
@@ -7391,8 +9982,13 @@ impl ClipatronApp {
                                                     ),
                                                     egui::StrokeKind::Inside,
                                                 );
-                                                let lbl =
-                                                    format!("▣ {}", truncate_middle(&name, 12));
+                                                let g_tag = g_id_opt
+                                                    .map(|g| format!("[G{g}] "))
+                                                    .unwrap_or_default();
+                                                let lbl = format!(
+                                                    "{g_tag}▣ {}",
+                                                    truncate_middle(&name, 10)
+                                                );
                                                 p.text(
                                                     egui::pos2(
                                                         g_rect.left() + 6.0,
@@ -7431,6 +10027,8 @@ impl ClipatronApp {
                                             );
 
                                             if l_resp.hovered() {
+                                                self.hovered_timeline_item =
+                                                    Some(HoveredTimelineItem::Overlay(id));
                                                 if let Some(hp) = hover_pos {
                                                     current_hover_secs =
                                                         Some(x_to_time(t_rect, hp.x));
@@ -7581,6 +10179,549 @@ impl ClipatronApp {
                                             ui.add_space(2.0);
                                         }
                                     }
+
+                                    // Timed Text lanes (only shown for texts with 'On Timeline' toggled ON)
+                                    if self.caption.has_any_timed_text() {
+                                        let clip_e = if self.trim_end_secs > self.trim_start_secs {
+                                            self.trim_end_secs
+                                        } else {
+                                            duration
+                                        };
+                                        let mut timed_texts: Vec<(TimedTextTarget, String, f64, f64)> =
+                                            Vec::new();
+                                        if self.caption.is_top_bottom_enabled()
+                                            && self.caption.top_bottom_timed
+                                        {
+                                            let s = self
+                                                .caption
+                                                .top_bottom_start_secs
+                                                .unwrap_or(self.trim_start_secs)
+                                                .clamp(0.0, duration);
+                                            let e = self
+                                                .caption
+                                                .top_bottom_end_secs
+                                                .unwrap_or(clip_e)
+                                                .clamp((s + 0.05).min(duration), duration);
+                                            timed_texts.push((
+                                                TimedTextTarget::TopBottom,
+                                                "Top/Bottom".to_string(),
+                                                s,
+                                                e,
+                                            ));
+                                        }
+                                        if self.caption.is_free_enabled()
+                                            && self.caption.free_primary_timed
+                                        {
+                                            let s = self
+                                                .caption
+                                                .free_primary_start_secs
+                                                .unwrap_or(self.trim_start_secs)
+                                                .clamp(0.0, duration);
+                                            let e = self
+                                                .caption
+                                                .free_primary_end_secs
+                                                .unwrap_or(clip_e)
+                                                .clamp((s + 0.05).min(duration), duration);
+                                            let lbl = if self.caption.free_text.trim().is_empty() {
+                                                "Text #1".to_string()
+                                            } else {
+                                                truncate_middle(self.caption.free_text.trim(), 12)
+                                            };
+                                            timed_texts.push((
+                                                TimedTextTarget::FreePrimary,
+                                                lbl,
+                                                s,
+                                                e,
+                                            ));
+                                        }
+                                        for it in &self.caption.extra_free_texts {
+                                            if it.enabled && it.timed {
+                                                let s = it
+                                                    .start_secs
+                                                    .unwrap_or(self.trim_start_secs)
+                                                    .clamp(0.0, duration);
+                                                let e = it
+                                                    .end_secs
+                                                    .unwrap_or(clip_e)
+                                                    .clamp((s + 0.05).min(duration), duration);
+                                                let lbl = if it.text.trim().is_empty() {
+                                                    format!("Text #{}", it.id)
+                                                } else {
+                                                    truncate_middle(it.text.trim(), 12)
+                                                };
+                                                timed_texts.push((
+                                                    TimedTextTarget::ExtraFree(it.id),
+                                                    lbl,
+                                                    s,
+                                                    e,
+                                                ));
+                                            }
+                                        }
+
+                                        for (t_idx, (target, name, s, e)) in
+                                            timed_texts.into_iter().enumerate()
+                                        {
+                                            let lane_h = 20.0;
+                                            let (lr, _) = ui.allocate_exact_size(
+                                                Vec2::new(full_w, lane_h),
+                                                Sense::hover(),
+                                            );
+                                            timeline_overall_rect = timeline_overall_rect.union(lr);
+                                            lanes_bottom = lanes_bottom.max(lr.bottom());
+
+                                            let g_rect = egui::Rect::from_min_max(
+                                                lr.min,
+                                                egui::pos2(lr.left() + gutter_w - 6.0, lr.bottom()),
+                                            );
+                                            let t_rect = egui::Rect::from_min_max(
+                                                egui::pos2(lr.left() + gutter_w, lr.top()),
+                                                egui::pos2(
+                                                    lr.left() + gutter_w + rail_w,
+                                                    lr.bottom(),
+                                                ),
+                                            );
+
+                                            let g_resp = ui.interact(
+                                                g_rect,
+                                                Id::new(("tl_txt_gutter", t_idx)),
+                                                Sense::click(),
+                                            );
+                                            if g_resp.hovered() {
+                                                self.hovered_timeline_item =
+                                                    Some(HoveredTimelineItem::TimedText(target));
+                                            }
+                                            let g_member = TimelineGroupMember::TimedText(target);
+                                            let g_id_opt = self.timeline_groups.get(&g_member).copied();
+                                            let g_sel = self.group_selection.contains(&g_member);
+                                            if g_resp.clicked() {
+                                                if self.group_mode {
+                                                    if !self.group_selection.remove(&g_member) {
+                                                        self.group_selection.insert(g_member);
+                                                    }
+                                                }
+                                                self.side_tab = SideTab::Text;
+                                                match target {
+                                                    TimedTextTarget::FreePrimary => {
+                                                        self.selected_free_text_id = 0;
+                                                    }
+                                                    TimedTextTarget::ExtraFree(id) => {
+                                                        self.selected_free_text_id = id;
+                                                    }
+                                                    TimedTextTarget::TopBottom => {}
+                                                }
+                                                if alt_held {
+                                                    alt_seek_target = Some(s);
+                                                }
+                                            }
+                                            {
+                                                let p = ui.painter();
+                                                p.rect(
+                                                    g_rect,
+                                                    CornerRadius::same(3),
+                                                    if g_sel {
+                                                        theme::CYAN_DIM_BG
+                                                    } else {
+                                                        Color32::from_rgba_unmultiplied(
+                                                            245, 158, 11, 34,
+                                                        )
+                                                    },
+                                                    Stroke::new(
+                                                        if g_sel { 1.5 } else { 1.0_f32 },
+                                                        if g_sel {
+                                                            theme::CYAN_BRIGHT
+                                                        } else {
+                                                            theme::AMBER
+                                                        },
+                                                    ),
+                                                    egui::StrokeKind::Inside,
+                                                );
+                                                let g_tag = g_id_opt
+                                                    .map(|g| format!("[G{g}] "))
+                                                    .unwrap_or_default();
+                                                p.text(
+                                                    egui::pos2(
+                                                        g_rect.left() + 6.0,
+                                                        g_rect.center().y,
+                                                    ),
+                                                    Align2::LEFT_CENTER,
+                                                    format!(
+                                                        "{g_tag}T {}",
+                                                        truncate_middle(&name, 9)
+                                                    ),
+                                                    egui::FontId::monospace(9.5),
+                                                    theme::AMBER,
+                                                );
+                                            }
+
+                                            let l_resp = ui.interact(
+                                                t_rect,
+                                                Id::new(("tl_txt_lane", t_idx)),
+                                                Sense::click_and_drag(),
+                                            );
+                                            let x0 = time_to_x(t_rect, s);
+                                            let x1 = time_to_x(t_rect, e);
+                                            let bar_r = egui::Rect::from_min_max(
+                                                egui::pos2(
+                                                    x0.clamp(t_rect.left(), t_rect.right()),
+                                                    t_rect.top() + 2.0,
+                                                ),
+                                                egui::pos2(
+                                                    x1.clamp(t_rect.left(), t_rect.right()).max(
+                                                        x0.clamp(t_rect.left(), t_rect.right())
+                                                            + 3.0,
+                                                    ),
+                                                    t_rect.bottom() - 2.0,
+                                                ),
+                                            );
+                                            if l_resp.hovered() {
+                                                self.hovered_timeline_item =
+                                                    Some(HoveredTimelineItem::TimedText(target));
+                                                if let Some(hp) = hover_pos {
+                                                    current_hover_secs =
+                                                        Some(x_to_time(t_rect, hp.x));
+                                                    if alt_held {
+                                                        ctx.set_cursor_icon(
+                                                            egui::CursorIcon::PointingHand,
+                                                        );
+                                                    } else if (hp.x - x0).abs() <= 7.0
+                                                        || (hp.x - x1).abs() <= 7.0
+                                                    {
+                                                        ctx.set_cursor_icon(
+                                                            egui::CursorIcon::ResizeHorizontal,
+                                                        );
+                                                    } else if hp.x > x0 && hp.x < x1 {
+                                                        ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                                                    }
+                                                }
+                                            }
+                                            if l_resp.clicked() && alt_held {
+                                                alt_seek_target = Some(s);
+                                            } else if l_resp.drag_started() && !alt_held {
+                                                if let Some(pos) = ctx
+                                                    .input(|i| i.pointer.press_origin())
+                                                    .or(pointer_pos)
+                                                {
+                                                    let t = x_to_time(t_rect, pos.x);
+                                                    if (pos.x - x0).abs() <= 7.0 {
+                                                        self.timeline_drag = Some(
+                                                            TimelineDragOp::TextResizeStart {
+                                                                target,
+                                                            },
+                                                        );
+                                                    } else if (pos.x - x1).abs() <= 7.0 {
+                                                        self.timeline_drag = Some(
+                                                            TimelineDragOp::TextResizeEnd {
+                                                                target,
+                                                            },
+                                                        );
+                                                    } else if pos.x > x0 && pos.x < x1 {
+                                                        self.timeline_drag =
+                                                            Some(TimelineDragOp::TextMove {
+                                                                target,
+                                                                grab_offset_secs: t - s,
+                                                                span_secs: (e - s).max(0.05),
+                                                            });
+                                                    }
+                                                }
+                                            }
+                                            {
+                                                let p = ui.painter();
+                                                p.rect(
+                                                    t_rect,
+                                                    CornerRadius::same(3),
+                                                    theme::BG_MONITOR,
+                                                    Stroke::new(1.0_f32, theme::BORDER_WELL),
+                                                    egui::StrokeKind::Inside,
+                                                );
+                                                let clipped = p.with_clip_rect(t_rect);
+                                                if x1 >= t_rect.left() && x0 <= t_rect.right() {
+                                                    clipped.rect(
+                                                        bar_r,
+                                                        CornerRadius::same(3),
+                                                        Color32::from_rgba_unmultiplied(
+                                                            245, 158, 11, 108,
+                                                        ),
+                                                        Stroke::new(1.2_f32, theme::AMBER),
+                                                        egui::StrokeKind::Inside,
+                                                    );
+                                                    if bar_r.width() > 42.0 {
+                                                        clipped.text(
+                                                            egui::pos2(
+                                                                bar_r.left() + 6.0,
+                                                                bar_r.center().y,
+                                                            ),
+                                                            Align2::LEFT_CENTER,
+                                                            format!(
+                                                                "{} ({:.1}s)",
+                                                                name,
+                                                                (e - s).max(0.0)
+                                                            ),
+                                                            egui::FontId::monospace(9.5),
+                                                            Color32::WHITE,
+                                                        );
+                                                    }
+                                                }
+                                                let px = time_to_x(t_rect, displayed_pos);
+                                                if px >= t_rect.left() && px <= t_rect.right() {
+                                                    clipped.line_segment(
+                                                        [
+                                                            egui::pos2(px, t_rect.top()),
+                                                            egui::pos2(px, t_rect.bottom()),
+                                                        ],
+                                                        Stroke::new(1.4_f32, Color32::WHITE),
+                                                    );
+                                                }
+                                            }
+                                            ui.add_space(2.0);
+                                        }
+                                    }
+
+                                    // Timed Video Effects lanes
+                                    for idx in 0..self.effects.len() {
+                                        let id = self.effects[idx].id;
+                                        let enabled = self.effects[idx].enabled;
+                                        let label_name = self.effects[idx].kind.label();
+                                        let s = self.effects[idx].start_secs.clamp(0.0, duration);
+                                        let e = self.effects[idx]
+                                            .end_secs
+                                            .clamp((s + 0.05).min(duration), duration);
+                                        let is_sel = self.selected_effect_id == Some(id);
+                                        let is_paint = self.timeline_paint_target
+                                            == Some(TimelinePaintTarget::Effect(id));
+
+                                        let lane_h = 20.0;
+                                        let (lr, _) = ui.allocate_exact_size(
+                                            Vec2::new(full_w, lane_h),
+                                            Sense::hover(),
+                                        );
+                                        timeline_overall_rect = timeline_overall_rect.union(lr);
+                                        lanes_bottom = lanes_bottom.max(lr.bottom());
+
+                                        let g_rect = egui::Rect::from_min_max(
+                                            lr.min,
+                                            egui::pos2(lr.left() + gutter_w - 6.0, lr.bottom()),
+                                        );
+                                        let t_rect = egui::Rect::from_min_max(
+                                            egui::pos2(lr.left() + gutter_w, lr.top()),
+                                            egui::pos2(lr.left() + gutter_w + rail_w, lr.bottom()),
+                                        );
+
+                                        let g_resp = ui.interact(
+                                            g_rect,
+                                            Id::new(("tl_fx_gutter", id)),
+                                            Sense::click(),
+                                        );
+                                        if g_resp.hovered() {
+                                            self.hovered_timeline_item =
+                                                Some(HoveredTimelineItem::Effect(id));
+                                        }
+                                        let g_member = TimelineGroupMember::Effect(id);
+                                        let g_id_opt = self.timeline_groups.get(&g_member).copied();
+                                        let g_sel = self.group_selection.contains(&g_member);
+                                        if g_resp.clicked() {
+                                            if self.group_mode {
+                                                if !self.group_selection.remove(&g_member) {
+                                                    self.group_selection.insert(g_member);
+                                                }
+                                            }
+                                            self.selected_effect_id = Some(id);
+                                            self.side_tab = SideTab::Effects;
+                                            if alt_held {
+                                                alt_seek_target = Some(s);
+                                            }
+                                        }
+                                        {
+                                            let p = ui.painter();
+                                            p.rect(
+                                                g_rect,
+                                                CornerRadius::same(3),
+                                                if g_sel {
+                                                    theme::CYAN_DIM_BG
+                                                } else if is_sel || is_paint {
+                                                    Color32::from_rgba_unmultiplied(236, 72, 153, 52)
+                                                } else {
+                                                    theme::BG_WELL
+                                                },
+                                                Stroke::new(
+                                                    if g_sel { 1.5 } else { 1.0_f32 },
+                                                    if g_sel {
+                                                        theme::CYAN_BRIGHT
+                                                    } else if is_sel || is_paint {
+                                                        Color32::from_rgb(244, 114, 182)
+                                                    } else {
+                                                        theme::BORDER_WELL
+                                                    },
+                                                ),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            let g_tag = g_id_opt
+                                                .map(|g| format!("[G{g}] "))
+                                                .unwrap_or_default();
+                                            p.text(
+                                                egui::pos2(g_rect.left() + 6.0, g_rect.center().y),
+                                                Align2::LEFT_CENTER,
+                                                format!(
+                                                    "{g_tag}FX {}",
+                                                    truncate_middle(label_name, 8)
+                                                ),
+                                                egui::FontId::monospace(9.5),
+                                                if enabled {
+                                                    Color32::from_rgb(249, 168, 212)
+                                                } else {
+                                                    theme::TEXT_MUTED
+                                                },
+                                            );
+                                        }
+
+                                        let l_resp = ui.interact(
+                                            t_rect,
+                                            Id::new(("tl_fx_lane", id)),
+                                            Sense::click_and_drag(),
+                                        );
+                                        let x0 = time_to_x(t_rect, s);
+                                        let x1 = time_to_x(t_rect, e);
+                                        let bar_r = egui::Rect::from_min_max(
+                                            egui::pos2(
+                                                x0.clamp(t_rect.left(), t_rect.right()),
+                                                t_rect.top() + 2.0,
+                                            ),
+                                            egui::pos2(
+                                                x1.clamp(t_rect.left(), t_rect.right()).max(
+                                                    x0.clamp(t_rect.left(), t_rect.right()) + 3.0,
+                                                ),
+                                                t_rect.bottom() - 2.0,
+                                            ),
+                                        );
+                                        if l_resp.hovered() {
+                                            self.hovered_timeline_item =
+                                                Some(HoveredTimelineItem::Effect(id));
+                                            if let Some(hp) = hover_pos {
+                                                current_hover_secs = Some(x_to_time(t_rect, hp.x));
+                                                if alt_held {
+                                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                                } else if is_paint {
+                                                    ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                                                } else if (hp.x - x0).abs() <= 7.0
+                                                    || (hp.x - x1).abs() <= 7.0
+                                                {
+                                                    ctx.set_cursor_icon(
+                                                        egui::CursorIcon::ResizeHorizontal,
+                                                    );
+                                                } else if hp.x > x0 && hp.x < x1 {
+                                                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                                                } else {
+                                                    ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                                                }
+                                            }
+                                        }
+                                        if l_resp.clicked() && alt_held {
+                                            self.selected_effect_id = Some(id);
+                                            self.side_tab = SideTab::Effects;
+                                            alt_seek_target = Some(s);
+                                        } else if l_resp.drag_started() && !alt_held {
+                                            self.selected_effect_id = Some(id);
+                                            if let Some(pos) = ctx
+                                                .input(|i| i.pointer.press_origin())
+                                                .or(pointer_pos)
+                                            {
+                                                let t = x_to_time(t_rect, pos.x);
+                                                if is_paint {
+                                                    self.timeline_drag =
+                                                        Some(TimelineDragOp::EffectPaint {
+                                                            id,
+                                                            anchor_secs: t,
+                                                        });
+                                                } else if (pos.x - x0).abs() <= 7.0 {
+                                                    self.timeline_drag =
+                                                        Some(TimelineDragOp::EffectResizeStart {
+                                                            id,
+                                                        });
+                                                } else if (pos.x - x1).abs() <= 7.0 {
+                                                    self.timeline_drag =
+                                                        Some(TimelineDragOp::EffectResizeEnd {
+                                                            id,
+                                                        });
+                                                } else if pos.x > x0 && pos.x < x1 {
+                                                    self.timeline_drag =
+                                                        Some(TimelineDragOp::EffectMove {
+                                                            id,
+                                                            grab_offset_secs: t - s,
+                                                            span_secs: (e - s).max(0.05),
+                                                        });
+                                                } else {
+                                                    self.timeline_drag =
+                                                        Some(TimelineDragOp::EffectPaint {
+                                                            id,
+                                                            anchor_secs: t,
+                                                        });
+                                                }
+                                            }
+                                        }
+                                        {
+                                            let p = ui.painter();
+                                            p.rect(
+                                                t_rect,
+                                                CornerRadius::same(3),
+                                                theme::BG_MONITOR,
+                                                Stroke::new(
+                                                    1.0_f32,
+                                                    if is_paint {
+                                                        theme::AMBER
+                                                    } else {
+                                                        theme::BORDER_WELL
+                                                    },
+                                                ),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            let clipped = p.with_clip_rect(t_rect);
+                                            if x1 >= t_rect.left() && x0 <= t_rect.right() {
+                                                let fill = if !enabled {
+                                                    Color32::from_rgba_unmultiplied(120, 70, 100, 40)
+                                                } else if is_sel {
+                                                    Color32::from_rgba_unmultiplied(236, 72, 153, 138)
+                                                } else {
+                                                    Color32::from_rgba_unmultiplied(219, 39, 119, 96)
+                                                };
+                                                clipped.rect(
+                                                    bar_r,
+                                                    CornerRadius::same(3),
+                                                    fill,
+                                                    Stroke::new(
+                                                        1.2_f32,
+                                                        Color32::from_rgb(244, 114, 182),
+                                                    ),
+                                                    egui::StrokeKind::Inside,
+                                                );
+                                                if bar_r.width() > 42.0 {
+                                                    clipped.text(
+                                                        egui::pos2(
+                                                            bar_r.left() + 6.0,
+                                                            bar_r.center().y,
+                                                        ),
+                                                        Align2::LEFT_CENTER,
+                                                        format!(
+                                                            "{} ({:.1}s)",
+                                                            label_name,
+                                                            (e - s).max(0.0)
+                                                        ),
+                                                        egui::FontId::monospace(9.5),
+                                                        Color32::WHITE,
+                                                    );
+                                                }
+                                            }
+                                            let px = time_to_x(t_rect, displayed_pos);
+                                            if px >= t_rect.left() && px <= t_rect.right() {
+                                                clipped.line_segment(
+                                                    [
+                                                        egui::pos2(px, t_rect.top()),
+                                                        egui::pos2(px, t_rect.bottom()),
+                                                    ],
+                                                    Stroke::new(1.4_f32, Color32::WHITE),
+                                                );
+                                            }
+                                        }
+                                        ui.add_space(2.0);
+                                    }
                                 });
                             timeline_overall_rect =
                                 timeline_overall_rect.union(lanes_area_resp.inner_rect);
@@ -7649,15 +10790,30 @@ impl ClipatronApp {
                                         grab_offset_secs,
                                         span_secs,
                                     } => {
+                                        let mut delta = 0.0;
                                         if let Some(ext) =
                                             self.external_audios.iter_mut().find(|e| e.id == id)
                                         {
+                                            let old_s =
+                                                ext.play_at_secs.unwrap_or(self.trim_start_secs);
                                             let ns = (t - grab_offset_secs)
                                                 .clamp(0.0, (duration - span_secs).max(0.0));
                                             let ne = (ns + span_secs).min(duration);
+                                            delta = ns - old_s;
                                             ext.play_at_secs = Some(ns);
                                             ext.end_at_secs = Some(ne);
                                             selected_audio_inputs_dirty = true;
+                                        }
+                                        let (ed, sd) = self.shift_grouped_peers(
+                                            TimelineGroupMember::Audio(id),
+                                            delta,
+                                            duration,
+                                        );
+                                        if ed {
+                                            selected_overlay_inputs_dirty = true;
+                                        }
+                                        if sd {
+                                            source_audio_dirty = true;
                                         }
                                     }
                                     TimelineDragOp::AudioResizeStart { id } => {
@@ -7701,15 +10857,30 @@ impl ClipatronApp {
                                         grab_offset_secs,
                                         span_secs,
                                     } => {
+                                        let mut delta = 0.0;
                                         if let Some(ov) =
                                             self.overlays.iter_mut().find(|o| o.id == id)
                                         {
+                                            let old_s =
+                                                ov.start_secs.unwrap_or(self.trim_start_secs);
                                             let ns = (t - grab_offset_secs)
                                                 .clamp(0.0, (duration - span_secs).max(0.0));
                                             let ne = (ns + span_secs).min(duration);
+                                            delta = ns - old_s;
                                             ov.start_secs = Some(ns);
                                             ov.end_secs = Some(ne);
                                             selected_overlay_inputs_dirty = true;
+                                        }
+                                        let (ed, sd) = self.shift_grouped_peers(
+                                            TimelineGroupMember::Overlay(id),
+                                            delta,
+                                            duration,
+                                        );
+                                        if ed {
+                                            selected_audio_inputs_dirty = true;
+                                        }
+                                        if sd {
+                                            source_audio_dirty = true;
                                         }
                                     }
                                     TimelineDragOp::OverlayResizeStart { id } => {
@@ -7750,6 +10921,261 @@ impl ClipatronApp {
                                             selected_overlay_inputs_dirty = true;
                                         }
                                     }
+                                    TimelineDragOp::MuteMove {
+                                        id,
+                                        grab_offset_secs,
+                                        span_secs,
+                                    } => {
+                                        let mut delta = 0.0;
+                                        if let Some(m) = self
+                                            .source_audio
+                                            .mute_regions
+                                            .iter_mut()
+                                            .find(|r| r.id == id)
+                                        {
+                                            let old_s = m.start_secs;
+                                            let ns = (t - grab_offset_secs)
+                                                .clamp(0.0, (duration - span_secs).max(0.0));
+                                            delta = ns - old_s;
+                                            m.start_secs = ns;
+                                            m.end_secs = (ns + span_secs).min(duration);
+                                        }
+                                        let (ed, _) = self.shift_grouped_peers(
+                                            TimelineGroupMember::MuteRegion(id),
+                                            delta,
+                                            duration,
+                                        );
+                                        if ed {
+                                            ext_audios_dirty = true;
+                                            selected_audio_inputs_dirty = true;
+                                            selected_overlay_inputs_dirty = true;
+                                        }
+                                    }
+                                    TimelineDragOp::MuteResizeStart { id } => {
+                                        if let Some(m) = self
+                                            .source_audio
+                                            .mute_regions
+                                            .iter_mut()
+                                            .find(|r| r.id == id)
+                                        {
+                                            m.start_secs =
+                                                t.clamp(0.0, (m.end_secs - 0.05).max(0.0));
+                                        }
+                                    }
+                                    TimelineDragOp::MuteResizeEnd { id } => {
+                                        if let Some(m) = self
+                                            .source_audio
+                                            .mute_regions
+                                            .iter_mut()
+                                            .find(|r| r.id == id)
+                                        {
+                                            m.end_secs = t
+                                                .clamp((m.start_secs + 0.05).min(duration), duration);
+                                        }
+                                    }
+                                    TimelineDragOp::MutePaint { id, anchor_secs } => {
+                                        if let Some(m) = self
+                                            .source_audio
+                                            .mute_regions
+                                            .iter_mut()
+                                            .find(|r| r.id == id)
+                                        {
+                                            let ns = anchor_secs.min(t);
+                                            let ne = anchor_secs.max(t).max(ns + 0.05).min(duration);
+                                            m.start_secs = ns;
+                                            m.end_secs = ne;
+                                        }
+                                    }
+                                    TimelineDragOp::TextMove {
+                                        target,
+                                        grab_offset_secs,
+                                        span_secs,
+                                    } => {
+                                        let ns = (t - grab_offset_secs)
+                                            .clamp(0.0, (duration - span_secs).max(0.0));
+                                        let ne = (ns + span_secs).min(duration);
+                                        let old_s = match target {
+                                            TimedTextTarget::TopBottom => self
+                                                .caption
+                                                .top_bottom_start_secs
+                                                .unwrap_or(self.trim_start_secs),
+                                            TimedTextTarget::FreePrimary => self
+                                                .caption
+                                                .free_primary_start_secs
+                                                .unwrap_or(self.trim_start_secs),
+                                            TimedTextTarget::ExtraFree(id) => self
+                                                .caption
+                                                .extra_free_texts
+                                                .iter()
+                                                .find(|x| x.id == id)
+                                                .and_then(|x| x.start_secs)
+                                                .unwrap_or(self.trim_start_secs),
+                                        };
+                                        let delta = ns - old_s;
+                                        match target {
+                                            TimedTextTarget::TopBottom => {
+                                                self.caption.top_bottom_start_secs = Some(ns);
+                                                self.caption.top_bottom_end_secs = Some(ne);
+                                            }
+                                            TimedTextTarget::FreePrimary => {
+                                                self.caption.free_primary_start_secs = Some(ns);
+                                                self.caption.free_primary_end_secs = Some(ne);
+                                            }
+                                            TimedTextTarget::ExtraFree(id) => {
+                                                if let Some(it) = self
+                                                    .caption
+                                                    .extra_free_texts
+                                                    .iter_mut()
+                                                    .find(|x| x.id == id)
+                                                {
+                                                    it.start_secs = Some(ns);
+                                                    it.end_secs = Some(ne);
+                                                }
+                                            }
+                                        }
+                                        let (ed, sd) = self.shift_grouped_peers(
+                                            TimelineGroupMember::TimedText(target),
+                                            delta,
+                                            duration,
+                                        );
+                                        if ed {
+                                            ext_audios_dirty = true;
+                                            selected_audio_inputs_dirty = true;
+                                            selected_overlay_inputs_dirty = true;
+                                        }
+                                        if sd {
+                                            source_audio_dirty = true;
+                                        }
+                                    }
+                                    TimelineDragOp::TextResizeStart { target } => {
+                                        let clip_e = if self.trim_end_secs > self.trim_start_secs {
+                                            self.trim_end_secs
+                                        } else {
+                                            duration
+                                        };
+                                        match target {
+                                            TimedTextTarget::TopBottom => {
+                                                let ce =
+                                                    self.caption.top_bottom_end_secs.unwrap_or(clip_e);
+                                                self.caption.top_bottom_start_secs =
+                                                    Some(t.clamp(0.0, (ce - 0.05).max(0.0)));
+                                            }
+                                            TimedTextTarget::FreePrimary => {
+                                                let ce = self
+                                                    .caption
+                                                    .free_primary_end_secs
+                                                    .unwrap_or(clip_e);
+                                                self.caption.free_primary_start_secs =
+                                                    Some(t.clamp(0.0, (ce - 0.05).max(0.0)));
+                                            }
+                                            TimedTextTarget::ExtraFree(id) => {
+                                                if let Some(it) = self
+                                                    .caption
+                                                    .extra_free_texts
+                                                    .iter_mut()
+                                                    .find(|x| x.id == id)
+                                                {
+                                                    let ce = it.end_secs.unwrap_or(clip_e);
+                                                    it.start_secs =
+                                                        Some(t.clamp(0.0, (ce - 0.05).max(0.0)));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    TimelineDragOp::TextResizeEnd { target } => {
+                                        match target {
+                                            TimedTextTarget::TopBottom => {
+                                                let cs = self
+                                                    .caption
+                                                    .top_bottom_start_secs
+                                                    .unwrap_or(self.trim_start_secs);
+                                                self.caption.top_bottom_end_secs = Some(
+                                                    t.clamp((cs + 0.05).min(duration), duration),
+                                                );
+                                            }
+                                            TimedTextTarget::FreePrimary => {
+                                                let cs = self
+                                                    .caption
+                                                    .free_primary_start_secs
+                                                    .unwrap_or(self.trim_start_secs);
+                                                self.caption.free_primary_end_secs = Some(
+                                                    t.clamp((cs + 0.05).min(duration), duration),
+                                                );
+                                            }
+                                            TimedTextTarget::ExtraFree(id) => {
+                                                if let Some(it) = self
+                                                    .caption
+                                                    .extra_free_texts
+                                                    .iter_mut()
+                                                    .find(|x| x.id == id)
+                                                {
+                                                    let cs =
+                                                        it.start_secs.unwrap_or(self.trim_start_secs);
+                                                    it.end_secs = Some(
+                                                        t.clamp((cs + 0.05).min(duration), duration),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    TimelineDragOp::EffectMove {
+                                        id,
+                                        grab_offset_secs,
+                                        span_secs,
+                                    } => {
+                                        let mut delta = 0.0;
+                                        if let Some(fx) =
+                                            self.effects.iter_mut().find(|e| e.id == id)
+                                        {
+                                            let old_s = fx.start_secs;
+                                            let ns = (t - grab_offset_secs)
+                                                .clamp(0.0, (duration - span_secs).max(0.0));
+                                            delta = ns - old_s;
+                                            fx.start_secs = ns;
+                                            fx.end_secs = (ns + span_secs).min(duration);
+                                        }
+                                        let (ed, sd) = self.shift_grouped_peers(
+                                            TimelineGroupMember::Effect(id),
+                                            delta,
+                                            duration,
+                                        );
+                                        if ed {
+                                            ext_audios_dirty = true;
+                                            selected_audio_inputs_dirty = true;
+                                            selected_overlay_inputs_dirty = true;
+                                        }
+                                        if sd {
+                                            source_audio_dirty = true;
+                                        }
+                                    }
+                                    TimelineDragOp::EffectResizeStart { id } => {
+                                        if let Some(fx) =
+                                            self.effects.iter_mut().find(|e| e.id == id)
+                                        {
+                                            fx.start_secs =
+                                                t.clamp(0.0, (fx.end_secs - 0.05).max(0.0));
+                                        }
+                                    }
+                                    TimelineDragOp::EffectResizeEnd { id } => {
+                                        if let Some(fx) =
+                                            self.effects.iter_mut().find(|e| e.id == id)
+                                        {
+                                            fx.end_secs = t.clamp(
+                                                (fx.start_secs + 0.05).min(duration),
+                                                duration,
+                                            );
+                                        }
+                                    }
+                                    TimelineDragOp::EffectPaint { id, anchor_secs } => {
+                                        if let Some(fx) =
+                                            self.effects.iter_mut().find(|e| e.id == id)
+                                        {
+                                            let ns = anchor_secs.min(t);
+                                            let ne = anchor_secs.max(t).max(ns + 0.05).min(duration);
+                                            fx.start_secs = ns;
+                                            fx.end_secs = ne;
+                                        }
+                                    }
                                 }
                             }
                             if !pointer_down {
@@ -7781,45 +11207,62 @@ impl ClipatronApp {
                                             self.timeline_paint_target = None;
                                         }
                                     }
+                                    TimelineDragOp::MuteMove { .. }
+                                    | TimelineDragOp::MuteResizeStart { .. }
+                                    | TimelineDragOp::MuteResizeEnd { .. }
+                                    | TimelineDragOp::MutePaint { .. } => {
+                                        source_audio_dirty = true;
+                                        if matches!(op, TimelineDragOp::MutePaint { .. }) {
+                                            self.timeline_paint_target = None;
+                                        }
+                                    }
+                                    TimelineDragOp::EffectPaint { .. } => {
+                                        self.timeline_paint_target = None;
+                                    }
                                     _ => {}
                                 }
                                 self.timeline_drag = None;
                             }
                         }
 
-                        // Mouse-wheel zoom / horizontal pan over the timeline
+                        // Mouse-wheel zoom ONLY when hovering the main video clip rail (or holding Ctrl),
+                        // so scrolling vertically over the multi-track lanes smoothly scrolls the tracks!
                         if has_media && duration > 0.0 {
                             if let Some(hp) = ctx.input(|i| i.pointer.hover_pos()) {
-                                if timeline_overall_rect.contains(hp) {
-                                    let (scroll_delta, shift) = ctx.input(|i| {
-                                        (i.raw_scroll_delta, i.modifiers.shift)
-                                    });
-                                    if scroll_delta.y.abs() > 0.5 && !shift {
-                                        let factor = if scroll_delta.y > 0.0 {
-                                            1.25
-                                        } else {
-                                            1.0 / 1.25
-                                        };
-                                        let anchor = x_to_time(video_rail_rect, hp.x);
-                                        self.zoom_timeline_around(
-                                            self.timeline_zoom * factor,
-                                            anchor,
-                                            duration,
-                                        );
-                                    } else if scroll_delta.x.abs() > 0.5
-                                        || (shift && scroll_delta.y.abs() > 0.5)
-                                    {
-                                        let delta = if scroll_delta.x.abs() > 0.5 {
-                                            scroll_delta.x
-                                        } else {
-                                            scroll_delta.y
-                                        };
-                                        let max_s = (duration - view_dur).max(0.0);
-                                        self.timeline_view_start = (self.timeline_view_start
-                                            - (delta as f64 / video_rail_rect.width().max(1.0) as f64)
-                                                * view_dur)
-                                            .clamp(0.0, max_s);
-                                    }
+                                let (scroll_delta, shift, ctrl) = ctx.input(|i| {
+                                    (i.raw_scroll_delta, i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl)
+                                });
+                                let over_clip_rail = video_rail_rect.contains(hp);
+                                let over_any_timeline = timeline_overall_rect.contains(hp);
+                                if (over_clip_rail || (ctrl && over_any_timeline))
+                                    && scroll_delta.y.abs() > 0.5
+                                    && !shift
+                                {
+                                    let factor = if scroll_delta.y > 0.0 {
+                                        1.25
+                                    } else {
+                                        1.0 / 1.25
+                                    };
+                                    let anchor = x_to_time(video_rail_rect, hp.x);
+                                    self.zoom_timeline_around(
+                                        self.timeline_zoom * factor,
+                                        anchor,
+                                        duration,
+                                    );
+                                } else if over_any_timeline
+                                    && (scroll_delta.x.abs() > 0.5
+                                        || (shift && scroll_delta.y.abs() > 0.5))
+                                {
+                                    let delta = if scroll_delta.x.abs() > 0.5 {
+                                        scroll_delta.x
+                                    } else {
+                                        scroll_delta.y
+                                    };
+                                    let max_s = (duration - view_dur).max(0.0);
+                                    self.timeline_view_start = (self.timeline_view_start
+                                        - (delta as f64 / video_rail_rect.width().max(1.0) as f64)
+                                            * view_dur)
+                                        .clamp(0.0, max_s);
                                 }
                             }
                         }
@@ -7882,22 +11325,218 @@ impl ClipatronApp {
 
                         self.hovered_seek_secs = current_hover_secs;
 
+                        // ---- MULTI-CLIP SEQUENCE STRIP (when >1 clip or still image duration editable) ----
+                        let show_seq_strip = self.segments.len() > 1
+                            || self.segments.first().map(|s| s.is_still_image).unwrap_or(false);
+                        if show_seq_strip {
+                            ui.add_space(5.0);
+                            let spans = sequence_spans(&self.segments);
+                            let mut pending_move: Option<(usize, isize)> = None;
+                            let mut pending_remove: Option<usize> = None;
+                            let mut pending_still_dur: Option<(usize, f64)> = None;
+                            let mut pending_seek: Option<f64> = None;
+                            let active_play_seg = self.player.active_segment_index();
+                            let seg_count = self.segments.len();
+
+                            ScrollArea::horizontal()
+                                .id_salt("sequence_clip_strip_scroll")
+                                .max_height(32.0)
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("CLIPS ({seg_count})"))
+                                                .monospace()
+                                                .size(10.0)
+                                                .color(theme::AMBER),
+                                        );
+                                        for idx in 0..seg_count {
+                                            let seg = &self.segments[idx];
+                                            let is_sel = idx == self.selected_segment_idx;
+                                            let is_active = idx == active_play_seg;
+                                            let seg_start = spans.get(idx).map(|s| s.1).unwrap_or(0.0);
+                                            let seg_dur = seg.duration_secs();
+                                            let bg = if is_sel {
+                                                Color32::from_rgba_unmultiplied(245, 158, 11, 48)
+                                            } else if is_active {
+                                                theme::CYAN_DIM_BG
+                                            } else {
+                                                theme::BG_WELL
+                                            };
+                                            let border = if is_sel {
+                                                theme::AMBER
+                                            } else if is_active {
+                                                theme::CYAN
+                                            } else {
+                                                theme::BORDER_WELL
+                                            };
+
+                                            let chip_resp = Frame::new()
+                                                .fill(bg)
+                                                .stroke(Stroke::new(1.0_f32, border))
+                                                .corner_radius(CornerRadius::same(4))
+                                                .inner_margin(Margin::symmetric(6, 2))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                                        let kind = if seg.is_still_image {
+                                                            "IMG"
+                                                        } else if crate::media::is_animated_image_codec(
+                                                            &seg.media.video_codec,
+                                                        ) {
+                                                            "GIF"
+                                                        } else {
+                                                            "VID"
+                                                        };
+                                                        let label = format!(
+                                                            "#{} [{}] {} ({:.1}s)",
+                                                            idx + 1,
+                                                            kind,
+                                                            truncate_middle(&seg.display_name(), 16),
+                                                            seg_dur
+                                                        );
+                                                        let btn = ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    RichText::new(label)
+                                                                        .monospace()
+                                                                        .size(10.0)
+                                                                        .color(if is_sel {
+                                                                            Color32::WHITE
+                                                                        } else {
+                                                                            theme::TEXT_PRIMARY
+                                                                        }),
+                                                                )
+                                                                .frame(false),
+                                                            )
+                                                            .on_hover_text(
+                                                                "Click to select clip for Audio/Subs tracks • Alt+Click to jump to clip start",
+                                                            );
+                                                        if btn.clicked() {
+                                                            self.selected_segment_idx = idx;
+                                                            if alt_held {
+                                                                pending_seek = Some(seg_start);
+                                                            }
+                                                        }
+
+                                                        if seg.is_still_image {
+                                                            let mut dur_val = seg.still_duration_secs;
+                                                            let dv = ui.add(
+                                                                egui::DragValue::new(&mut dur_val)
+                                                                    .range(0.1..=600.0)
+                                                                    .speed(0.1)
+                                                                    .suffix("s")
+                                                                    .max_decimals(2),
+                                                            );
+                                                            if dv.changed() {
+                                                                pending_still_dur = Some((idx, dur_val));
+                                                            }
+                                                        }
+
+                                                        if seg_count > 1 {
+                                                            if idx > 0
+                                                                && ui
+                                                                    .small_button("<")
+                                                                    .on_hover_text("Move clip earlier")
+                                                                    .clicked()
+                                                            {
+                                                                pending_move = Some((idx, -1));
+                                                            }
+                                                            if idx + 1 < seg_count
+                                                                && ui
+                                                                    .small_button(">")
+                                                                    .on_hover_text("Move clip later")
+                                                                    .clicked()
+                                                            {
+                                                                pending_move = Some((idx, 1));
+                                                            }
+                                                            if ui
+                                                                .small_button("x")
+                                                                .on_hover_text("Remove clip from sequence")
+                                                                .clicked()
+                                                            {
+                                                                pending_remove = Some(idx);
+                                                            }
+                                                        }
+                                                    });
+                                                });
+                                            if seg_count > 1 && chip_resp.response.hovered() {
+                                                self.hovered_timeline_item =
+                                                    Some(HoveredTimelineItem::Segment(idx));
+                                            }
+                                        }
+
+                                        if ui
+                                            .small_button("+ Add Clip")
+                                            .on_hover_text("Append another video, image, or GIF after the last clip")
+                                            .clicked()
+                                        {
+                                            self.open_add_clips_picker(ctx);
+                                        }
+                                    });
+                                });
+
+                            if let Some((idx, new_dur)) = pending_still_dur {
+                                let old_total = sequence_total_duration(&self.segments);
+                                if let Some(seg) = self.segments.get_mut(idx) {
+                                    seg.still_duration_secs = new_dur.clamp(0.1, 600.0);
+                                }
+                                self.sync_segments_after_edit(old_total, ctx);
+                            }
+                            if let Some((idx, delta)) = pending_move {
+                                self.move_segment(idx, delta, ctx);
+                            }
+                            if let Some(idx) = pending_remove {
+                                self.remove_segment_at(idx, ctx);
+                            }
+                            if let Some(t) = pending_seek {
+                                let snapped = snap_to_exact_frame(t, self.player.fps())
+                                    .clamp(0.0, self.player.duration_secs());
+                                self.player.seek_to(snapped, ctx);
+                            }
+                        }
+
                         ui.add_space(6.0);
 
-                        // Buttons + track selectors + volume row
+                        // Buttons + per-clip track selectors + volume row
+                        let target_seg_idx = if self.segments.is_empty() {
+                            0
+                        } else {
+                            self.selected_segment_idx.min(self.segments.len() - 1)
+                        };
                         let audio_tracks = self
-                            .player
-                            .media_info()
-                            .map(|m| m.audio_tracks.clone())
+                            .segments
+                            .get(target_seg_idx)
+                            .map(|s| s.media.audio_tracks.clone())
+                            .or_else(|| {
+                                self.player
+                                    .media_info()
+                                    .map(|m| m.audio_tracks.clone())
+                            })
                             .unwrap_or_default();
                         let subtitle_tracks = self
-                            .player
-                            .media_info()
-                            .map(|m| m.subtitle_tracks.clone())
+                            .segments
+                            .get(target_seg_idx)
+                            .map(|s| s.media.subtitle_tracks.clone())
+                            .or_else(|| {
+                                self.player
+                                    .media_info()
+                                    .map(|m| m.subtitle_tracks.clone())
+                            })
                             .unwrap_or_default();
 
-                        let mut next_audio = self.player.selected_audio_track();
-                        let mut next_subtitle = self.player.selected_subtitle_track();
+                        let current_seg_audio = self
+                            .segments
+                            .get(target_seg_idx)
+                            .map(|s| s.audio_track)
+                            .unwrap_or_else(|| self.player.selected_audio_track());
+                        let current_seg_sub = self
+                            .segments
+                            .get(target_seg_idx)
+                            .map(|s| s.subtitle_track)
+                            .unwrap_or_else(|| self.player.selected_subtitle_track());
+                        let mut next_audio = current_seg_audio;
+                        let mut next_subtitle = current_seg_sub;
+                        let multi_clip = self.segments.len() > 1;
 
                         ui.horizontal(|ui| {
                             if ui
@@ -7936,7 +11575,7 @@ impl ClipatronApp {
                                 .on_hover_text("Play / Pause (Space)")
                                 .clicked()
                             {
-                                self.player.toggle_play_pause(ctx);
+                                self.toggle_play_pause_in_clip(ctx);
                             }
 
                             if ui
@@ -7964,10 +11603,19 @@ impl ClipatronApp {
                             ui.separator();
 
                             // Audio track selector
+                            let audio_lbl = if multi_clip {
+                                format!("Clip #{} Audio", target_seg_idx + 1)
+                            } else {
+                                "Audio".to_string()
+                            };
                             ui.label(
-                                RichText::new("Audio")
+                                RichText::new(audio_lbl)
                                     .size(12.0)
-                                    .color(Color32::from_rgb(154, 163, 178)),
+                                    .color(if multi_clip {
+                                        theme::AMBER
+                                    } else {
+                                        Color32::from_rgb(154, 163, 178)
+                                    }),
                             );
                             let audio_selected_label = match next_audio {
                                 Some(idx) => audio_tracks
@@ -8037,10 +11685,19 @@ impl ClipatronApp {
                             ui.add_space(4.0);
 
                             // Subtitle track selector
+                            let subs_lbl = if multi_clip {
+                                format!("Clip #{} Subs", target_seg_idx + 1)
+                            } else {
+                                "Subs".to_string()
+                            };
                             ui.label(
-                                RichText::new("Subs")
+                                RichText::new(subs_lbl)
                                     .size(12.0)
-                                    .color(Color32::from_rgb(154, 163, 178)),
+                                    .color(if multi_clip {
+                                        theme::AMBER
+                                    } else {
+                                        Color32::from_rgb(154, 163, 178)
+                                    }),
                             );
                             let sub_selected_label = match next_subtitle {
                                 Some(idx) => subtitle_tracks
@@ -8098,11 +11755,19 @@ impl ClipatronApp {
                             });
                         });
 
-                        if next_audio != self.player.selected_audio_track() {
-                            self.player.set_audio_track(next_audio, ctx);
+                        if next_audio != current_seg_audio {
+                            if let Some(seg) = self.segments.get_mut(target_seg_idx) {
+                                seg.audio_track = next_audio;
+                            }
+                            self.player
+                                .set_segment_audio_track(target_seg_idx, next_audio, ctx);
                         }
-                        if next_subtitle != self.player.selected_subtitle_track() {
-                            self.player.set_subtitle_track(next_subtitle, ctx);
+                        if next_subtitle != current_seg_sub {
+                            if let Some(seg) = self.segments.get_mut(target_seg_idx) {
+                                seg.subtitle_track = next_subtitle;
+                            }
+                            self.player
+                                .set_segment_subtitle_track(target_seg_idx, next_subtitle, ctx);
                         }
                     });
 
@@ -8164,6 +11829,9 @@ impl ClipatronApp {
         if ext_audios_dirty {
             self.sync_external_audios_to_player(ctx);
         }
+        if source_audio_dirty {
+            self.sync_source_audio_to_player(ctx);
+        }
     }
 
     fn render_viewport(&mut self, ctx: &egui::Context) {
@@ -8203,46 +11871,40 @@ impl ClipatronApp {
                     let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
                     let tex_size = texture.size_vec2();
 
-                    // Compute vid_rect (and optional AboveContent banner rect)
+                    // Compute vid_rect (and optional simultaneous AboveContent banner rect)
                     let (vid_rect, above_banner): (egui::Rect, Option<(egui::TextureId, egui::Rect)>) =
-                        match (
-                            self.caption_preview_mode,
-                            self.caption_preview_texture.as_ref(),
-                        ) {
-                            (CaptionMode::AboveContent, Some(cap_tex)) => {
-                                let cap_size = cap_tex.size_vec2();
-                                let total_w = tex_size.x.max(1.0);
-                                let total_h = tex_size.y + cap_size.y;
-                                let scale = (inner_rect.width() / total_w)
-                                    .min(inner_rect.height() / total_h);
+                        if let Some(cap_tex) = self.caption_banner_texture.as_ref() {
+                            let cap_size = cap_tex.size_vec2();
+                            let total_w = tex_size.x.max(1.0);
+                            let total_h = tex_size.y + cap_size.y;
+                            let scale = (inner_rect.width() / total_w)
+                                .min(inner_rect.height() / total_h);
 
-                                let disp_w = total_w * scale;
-                                let disp_cap_h = cap_size.y * scale;
-                                let disp_vid_h = tex_size.y * scale;
-                                let combined = egui::Rect::from_center_size(
-                                    inner_rect.center(),
-                                    Vec2::new(disp_w, disp_cap_h + disp_vid_h),
-                                );
-                                let cap_rect = egui::Rect::from_min_size(
-                                    combined.min,
-                                    Vec2::new(disp_w, disp_cap_h),
-                                );
-                                let v_rect = egui::Rect::from_min_size(
-                                    egui::pos2(combined.min.x, combined.min.y + disp_cap_h),
-                                    Vec2::new(disp_w, disp_vid_h),
-                                );
-                                (v_rect, Some((cap_tex.id(), cap_rect)))
-                            }
-                            _ => {
-                                let scale = (inner_rect.width() / tex_size.x)
-                                    .min(inner_rect.height() / tex_size.y);
-                                let display_size = tex_size * scale;
-                                let v_rect = egui::Rect::from_center_size(
-                                    inner_rect.center(),
-                                    display_size,
-                                );
-                                (v_rect, None)
-                            }
+                            let disp_w = total_w * scale;
+                            let disp_cap_h = cap_size.y * scale;
+                            let disp_vid_h = tex_size.y * scale;
+                            let combined = egui::Rect::from_center_size(
+                                inner_rect.center(),
+                                Vec2::new(disp_w, disp_cap_h + disp_vid_h),
+                            );
+                            let cap_rect = egui::Rect::from_min_size(
+                                combined.min,
+                                Vec2::new(disp_w, disp_cap_h),
+                            );
+                            let v_rect = egui::Rect::from_min_size(
+                                egui::pos2(combined.min.x, combined.min.y + disp_cap_h),
+                                Vec2::new(disp_w, disp_vid_h),
+                            );
+                            (v_rect, Some((cap_tex.id(), cap_rect)))
+                        } else {
+                            let scale = (inner_rect.width() / tex_size.x)
+                                .min(inner_rect.height() / tex_size.y);
+                            let display_size = tex_size * scale;
+                            let v_rect = egui::Rect::from_center_size(
+                                inner_rect.center(),
+                                display_size,
+                            );
+                            (v_rect, None)
                         };
 
                     // 1. Paint optional top caption banner
@@ -8250,18 +11912,67 @@ impl ClipatronApp {
                         painter.image(cap_id, cap_rect, uv, Color32::WHITE);
                     }
 
-                    // 2. Paint video frame
-                    painter.image(texture.id(), vid_rect, uv, Color32::WHITE);
-
-                    // 3. Paint all enabled image overlays visible at the current playhead time
+                    // 2. Paint video frame with live Video Effects preview (Zoom / Shake / Flash / Fade / Vignette)
                     let viewport_time = if self.scrubbing {
                         self.scrub_value
                     } else {
                         self.player.position_secs()
                     };
+                    let fx_eval = evaluate_effects_preview(&self.effects, viewport_time);
+                    let vid_uv = if fx_eval.zoom_factor > 1.005
+                        || fx_eval.shake_offset_norm.0.abs() > 1e-4
+                        || fx_eval.shake_offset_norm.1.abs() > 1e-4
+                    {
+                        let z = fx_eval.zoom_factor.clamp(1.0, 5.0);
+                        let span = 1.0 / z;
+                        let u0 = ((fx_eval.focus_x * (1.0 - span)) + fx_eval.shake_offset_norm.0)
+                            .clamp(0.0, 1.0 - span);
+                        let v0 = ((fx_eval.focus_y * (1.0 - span)) + fx_eval.shake_offset_norm.1)
+                            .clamp(0.0, 1.0 - span);
+                        egui::Rect::from_min_max(
+                            egui::pos2(u0, v0),
+                            egui::pos2(u0 + span, v0 + span),
+                        )
+                    } else {
+                        uv
+                    };
+                    painter.image(texture.id(), vid_rect, vid_uv, Color32::WHITE);
+
+                    if let Some((col, alpha)) = fx_eval.color_wash {
+                        let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+                        painter.rect_filled(
+                            vid_rect,
+                            CornerRadius::ZERO,
+                            Color32::from_rgba_unmultiplied(col[0], col[1], col[2], a),
+                        );
+                    }
+                    if fx_eval.vignette_alpha > 0.01 {
+                        let va = (fx_eval.vignette_alpha * 160.0).round().clamp(0.0, 210.0) as u8;
+                        painter.rect_stroke(
+                            vid_rect,
+                            CornerRadius::ZERO,
+                            Stroke::new(
+                                (vid_rect.width().min(vid_rect.height()) * 0.14).max(16.0),
+                                Color32::from_rgba_unmultiplied(0, 0, 0, va),
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if !fx_eval.active_badges.is_empty() {
+                        let badge_text = format!("FX: {}", fx_eval.active_badges.join(" + "));
+                        paint_transform_hud_badge(
+                            &painter,
+                            egui::pos2(vid_rect.left() + 8.0, vid_rect.top() + 8.0),
+                            &badge_text,
+                        );
+                    }
+
+                    // 3. Paint all enabled image overlays visible at the current playhead time
                     let clip_end = self.trim_end_secs;
                     let hover_pos = ctx.input(|i| i.pointer.hover_pos());
-                    let interact_rect = vid_rect.expand(26.0).intersect(outer_rect);
+                    let ctrl_held = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+                    // Cover the entire viewport frame so corners extending beyond vid_rect stay draggable
+                    let interact_rect = outer_rect;
 
                     // Determine hover target: check selected overlay handles first, then overlay bodies
                     enum ViewportHover {
@@ -8273,34 +11984,42 @@ impl ClipatronApp {
                     let mut viewport_hover = ViewportHover::None;
                     if self.images_enabled && !self.is_exporting() {
                         if let Some(hp) = hover_pos {
-                            // 1) Check selected overlay's rotate & corner resize handles first
-                            if let Some(sel_id) = self.selected_overlay_id {
-                                if let Some(ov) = self.overlays.iter().find(|o| {
-                                    o.id == sel_id && o.is_visible_at_in_clip(viewport_time, clip_end)
-                                }) {
-                                    let (lx, ty, dw, dh) =
-                                        ov.rect_in_canvas(vid_rect.width(), vid_rect.height());
-                                    let r = egui::Rect::from_min_size(
-                                        egui::pos2(vid_rect.left() + lx, vid_rect.top() + ty),
-                                        Vec2::new(dw, dh),
-                                    );
-                                    let rot_pos = overlay_rotate_handle_pos(r, ov.rotation_deg, 22.0);
-                                    if hp.distance(rot_pos) <= 11.0 {
-                                        viewport_hover = ViewportHover::RotateHandle(ov.id);
-                                    } else {
-                                        let corners = overlay_rotated_corners(r, ov.rotation_deg);
-                                        for c in corners {
-                                            if hp.distance(c) <= 10.0 {
-                                                viewport_hover =
-                                                    ViewportHover::ResizeCorner(ov.id, c - r.center());
-                                                break;
+                            // 1) Check selected overlay's rotate & corner resize handles first (when on Images tab)
+                            if self.side_tab == SideTab::Images {
+                                if let Some(sel_id) = self.selected_overlay_id {
+                                    if let Some(ov) = self.overlays.iter().find(|o| {
+                                        o.id == sel_id
+                                            && o.is_visible_at_in_clip(viewport_time, clip_end)
+                                    }) {
+                                        let (lx, ty, dw, dh) =
+                                            ov.rect_in_canvas(vid_rect.width(), vid_rect.height());
+                                        let r = egui::Rect::from_min_size(
+                                            egui::pos2(vid_rect.left() + lx, vid_rect.top() + ty),
+                                            Vec2::new(dw, dh),
+                                        );
+                                        let rot_pos =
+                                            overlay_rotate_handle_pos(r, ov.rotation_deg, 22.0);
+                                        if hp.distance(rot_pos) <= 12.0 {
+                                            viewport_hover = ViewportHover::RotateHandle(ov.id);
+                                        } else {
+                                            let corners =
+                                                overlay_rotated_corners(r, ov.rotation_deg);
+                                            for c in corners {
+                                                if hp.distance(c) <= 12.0 {
+                                                    viewport_hover = ViewportHover::ResizeCorner(
+                                                        ov.id,
+                                                        c - r.center(),
+                                                    );
+                                                    break;
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
-                            // 2) Otherwise hit-test visible overlay bodies front-to-back
-                            if matches!(viewport_hover, ViewportHover::None) && vid_rect.contains(hp)
+                            // 2) Otherwise hit-test visible overlay bodies front-to-back (even outside vid_rect)
+                            if matches!(viewport_hover, ViewportHover::None)
+                                && outer_rect.contains(hp)
                             {
                                 for ov in self.overlays.iter().rev() {
                                     if !ov.is_visible_at_in_clip(viewport_time, clip_end) {
@@ -8356,34 +12075,42 @@ impl ClipatronApp {
                                 continue;
                             }
                             if let Some(ov_tex) = self.overlay_textures.get(&ov.id) {
-                                let (lx, ty, dw, dh) =
-                                    ov.rect_in_canvas(vid_rect.width(), vid_rect.height());
+                                let pose = ov.evaluate_pose_at(
+                                    viewport_time,
+                                    self.trim_start_secs,
+                                    clip_end,
+                                );
+                                if pose.opacity <= 0.005 {
+                                    continue;
+                                }
+                                let (lx, ty, dw, dh) = ov.rect_in_canvas_for_pose(
+                                    vid_rect.width(),
+                                    vid_rect.height(),
+                                    pose,
+                                );
                                 let r = egui::Rect::from_min_size(
                                     egui::pos2(vid_rect.left() + lx, vid_rect.top() + ty),
                                     Vec2::new(dw, dh),
                                 );
-                                let alpha = (ov.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+                                let alpha = (pose.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
                                 paint_rotated_image(
                                     &clipped_painter,
                                     ov_tex.id(),
                                     r,
-                                    ov.rotation_deg,
+                                    pose.rotation_deg,
                                     Color32::from_white_alpha(alpha),
                                 );
                             }
                         }
                     }
 
-                    // 4. Paint OnContent text overlay above image overlays
-                    if self.caption_preview_mode == CaptionMode::OnContent {
-                        if let Some(cap_tex) = self.caption_preview_texture.as_ref() {
-                            painter.image(cap_tex.id(), vid_rect, uv, Color32::WHITE);
-                        }
+                    // 4. Paint OnContent text overlay above image overlays (works simultaneously with Above Banner!)
+                    if let Some(cap_tex) = self.caption_preview_texture.as_ref() {
+                        painter.image(cap_tex.id(), vid_rect, uv, Color32::WHITE);
                     }
 
                     // 4b. Paint overlay & free-floating text selection outlines and interactive transform gizmos on top
-                    let has_free_text = self.caption_preview_mode == CaptionMode::OnContent
-                        && self.caption.free_position
+                    let has_free_text = self.caption.is_free_enabled()
                         && !self.caption_floating_boxes.is_empty();
                     let free_box_rect = |fb: &FloatingTextBox| -> egui::Rect {
                         egui::Rect::from_center_size(
@@ -8453,10 +12180,12 @@ impl ClipatronApp {
                             if !ov.is_visible_at_in_clip(viewport_time, clip_end) {
                                 continue;
                             }
+                            // Only keep overlay highlighted when on the Images tab or actively dragging/clicking it
                             let is_selected = self.dragging_overlay_id == Some(ov.id)
-                                || (self.side_tab != SideTab::Text
+                                || (self.side_tab == SideTab::Images
                                     && self.selected_overlay_id == Some(ov.id));
-                            let is_hovered = hovered_overlay_id == Some(ov.id);
+                            let is_hovered = hovered_overlay_id == Some(ov.id)
+                                && (self.side_tab == SideTab::Images || ctrl_held);
                             if !is_selected && !is_hovered {
                                 continue;
                             }
@@ -8519,9 +12248,7 @@ impl ClipatronApp {
                             .iter()
                             .any(|o| o.is_visible_at_in_clip(viewport_time, clip_end));
                     let can_drag_anything = !self.is_exporting()
-                        && (has_visible_images
-                            || (self.caption_preview_mode == CaptionMode::OnContent
-                                && self.caption.free_position));
+                        && (has_visible_images || self.caption.is_free_enabled());
 
                     if can_drag_anything {
                         let drag_resp = ui.interact(
@@ -8612,9 +12339,21 @@ impl ClipatronApp {
                                     for fb in self.caption_floating_boxes.iter().rev() {
                                         let r = free_box_rect(fb);
                                         if point_in_rotated_rect(pos, r, fb.rotation_deg) {
-                                            if let Some((px, py, _, _)) =
+                                            if let Some((px, py, orig_scale, _)) =
                                                 get_block_props(fb.item_id)
                                             {
+                                                if ctrl_held {
+                                                    let center = r.center();
+                                                    return Some((
+                                                        fb.item_id,
+                                                        OverlayDragMode::Resize {
+                                                            orig_scale,
+                                                            orig_dist_px: (pos - center)
+                                                                .length()
+                                                                .max(12.0),
+                                                        },
+                                                    ));
+                                                }
                                                 return Some((
                                                     fb.item_id,
                                                     OverlayDragMode::Move {
@@ -8636,65 +12375,68 @@ impl ClipatronApp {
                                 } else {
                                     let mut hit_ov: Option<(u64, OverlayDragMode)> = None;
                                     if self.images_enabled {
-                                        // 1) Check selected overlay's rotate & resize handles first
-                                        if let Some(sel_id) = self.selected_overlay_id {
-                                            if let Some(ov) = self.overlays.iter().find(|o| {
-                                                o.id == sel_id
-                                                    && o.is_visible_at_in_clip(
-                                                        viewport_time,
-                                                        clip_end,
-                                                    )
-                                            }) {
-                                                let (lx, ty, dw, dh) = ov.rect_in_canvas(
-                                                    vid_rect.width(),
-                                                    vid_rect.height(),
-                                                );
-                                                let r = egui::Rect::from_min_size(
-                                                    egui::pos2(
-                                                        vid_rect.left() + lx,
-                                                        vid_rect.top() + ty,
-                                                    ),
-                                                    Vec2::new(dw, dh),
-                                                );
-                                                let center = r.center();
-                                                let rot_pos = overlay_rotate_handle_pos(
-                                                    r,
-                                                    ov.rotation_deg,
-                                                    22.0,
-                                                );
-                                                if pos.distance(rot_pos) <= 11.0 {
-                                                    hit_ov = Some((
-                                                        ov.id,
-                                                        OverlayDragMode::Rotate {
-                                                            orig_rot_deg: ov.rotation_deg,
-                                                            start_angle_rad: (pos - center).angle(),
-                                                        },
-                                                    ));
-                                                } else {
-                                                    let corners = overlay_rotated_corners(
+                                        // 1) Check selected overlay's rotate & resize handles first (when on Images tab)
+                                        if self.side_tab == SideTab::Images {
+                                            if let Some(sel_id) = self.selected_overlay_id {
+                                                if let Some(ov) = self.overlays.iter().find(|o| {
+                                                    o.id == sel_id
+                                                        && o.is_visible_at_in_clip(
+                                                            viewport_time,
+                                                            clip_end,
+                                                        )
+                                                }) {
+                                                    let (lx, ty, dw, dh) = ov.rect_in_canvas(
+                                                        vid_rect.width(),
+                                                        vid_rect.height(),
+                                                    );
+                                                    let r = egui::Rect::from_min_size(
+                                                        egui::pos2(
+                                                            vid_rect.left() + lx,
+                                                            vid_rect.top() + ty,
+                                                        ),
+                                                        Vec2::new(dw, dh),
+                                                    );
+                                                    let center = r.center();
+                                                    let rot_pos = overlay_rotate_handle_pos(
                                                         r,
                                                         ov.rotation_deg,
+                                                        22.0,
                                                     );
-                                                    if corners
-                                                        .iter()
-                                                        .any(|c| pos.distance(*c) <= 10.0)
-                                                    {
+                                                    if pos.distance(rot_pos) <= 12.0 {
                                                         hit_ov = Some((
                                                             ov.id,
-                                                            OverlayDragMode::Resize {
-                                                                orig_scale: ov.scale,
-                                                                orig_dist_px: (pos - center)
-                                                                    .length()
-                                                                    .max(4.0),
+                                                            OverlayDragMode::Rotate {
+                                                                orig_rot_deg: ov.rotation_deg,
+                                                                start_angle_rad: (pos - center)
+                                                                    .angle(),
                                                             },
                                                         ));
+                                                    } else {
+                                                        let corners = overlay_rotated_corners(
+                                                            r,
+                                                            ov.rotation_deg,
+                                                        );
+                                                        if corners
+                                                            .iter()
+                                                            .any(|c| pos.distance(*c) <= 12.0)
+                                                        {
+                                                            hit_ov = Some((
+                                                                ov.id,
+                                                                OverlayDragMode::Resize {
+                                                                    orig_scale: ov.scale,
+                                                                    orig_dist_px: (pos - center)
+                                                                        .length()
+                                                                        .max(4.0),
+                                                                },
+                                                            ));
+                                                        }
                                                     }
                                                 }
                                             }
                                         }
 
-                                        // 2) Otherwise hit-test visible overlay bodies front-to-back
-                                        if hit_ov.is_none() && vid_rect.contains(pos) {
+                                        // 2) Otherwise hit-test visible overlay bodies front-to-back (even outside vid_rect)
+                                        if hit_ov.is_none() && outer_rect.contains(pos) {
                                             for ov in self.overlays.iter().rev() {
                                                 if !ov.is_visible_at_in_clip(
                                                     viewport_time,
@@ -8714,15 +12456,28 @@ impl ClipatronApp {
                                                     Vec2::new(dw, dh),
                                                 );
                                                 if point_in_rotated_rect(pos, r, ov.rotation_deg) {
-                                                    hit_ov = Some((
-                                                        ov.id,
-                                                        OverlayDragMode::Move {
-                                                            grab_offset: (
-                                                                norm_x - ov.pos_x,
-                                                                norm_y - ov.pos_y,
-                                                            ),
-                                                        },
-                                                    ));
+                                                    if ctrl_held {
+                                                        let center = r.center();
+                                                        hit_ov = Some((
+                                                            ov.id,
+                                                            OverlayDragMode::Resize {
+                                                                orig_scale: ov.scale,
+                                                                orig_dist_px: (pos - center)
+                                                                    .length()
+                                                                    .max(12.0),
+                                                            },
+                                                        ));
+                                                    } else {
+                                                        hit_ov = Some((
+                                                            ov.id,
+                                                            OverlayDragMode::Move {
+                                                                grab_offset: (
+                                                                    norm_x - ov.pos_x,
+                                                                    norm_y - ov.pos_y,
+                                                                ),
+                                                            },
+                                                        ));
+                                                    }
                                                     break;
                                                 }
                                             }
@@ -8732,9 +12487,9 @@ impl ClipatronApp {
                                     if let Some((id, mode)) = hit_ov {
                                         self.dragging_overlay_id = Some(id);
                                         self.selected_overlay_id = Some(id);
+                                        self.side_tab = SideTab::Images;
                                         self.overlay_drag_mode = mode;
-                                    } else if self.caption_preview_mode == CaptionMode::OnContent
-                                        && self.caption.free_position
+                                    } else if self.caption.is_free_enabled()
                                         && vid_rect.contains(pos)
                                     {
                                         // Dragging anywhere on empty canvas while in Free Floating mode repositions selected text directly
@@ -8778,7 +12533,7 @@ impl ClipatronApp {
                                                     let cur_dist = (pos - center).length().max(2.0);
                                                     ov.scale = (orig_scale
                                                         * (cur_dist / orig_dist_px))
-                                                        .clamp(0.05, 2.5);
+                                                        .clamp(0.05, 4.0);
                                                     ctx.set_cursor_icon(resize_cursor_for_delta(
                                                         pos - center,
                                                     ));
@@ -8912,7 +12667,31 @@ impl ClipatronApp {
                                 self.selected_overlay_id = Some(ov_id);
                                 self.side_tab = SideTab::Images;
                             } else if hover_pos.is_some_and(|p| vid_rect.contains(p)) {
-                                self.player.toggle_play_pause(ctx);
+                                self.toggle_play_pause_in_clip(ctx);
+                            }
+                        }
+
+                        // Ctrl + mouse-wheel while hovering an image overlay or floating text scales freely at will
+                        if ctrl_held && self.dragging_overlay_id.is_none() && self.dragging_free_text_id.is_none() {
+                            let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
+                            if scroll_y.abs() > 0.5 {
+                                let factor = if scroll_y > 0.0 { 1.08_f32 } else { 1.0 / 1.08_f32 };
+                                if let Some(ov_id) = hovered_overlay_id {
+                                    if let Some(ov) = self.overlays.iter_mut().find(|o| o.id == ov_id) {
+                                        ov.scale = (ov.scale * factor).clamp(0.05, 4.0);
+                                        self.selected_overlay_id = Some(ov_id);
+                                    }
+                                } else if let Some(ft_id) = hovered_free_text_id {
+                                    if ft_id == 0 {
+                                        self.caption.size_scale = (self.caption.size_scale * factor).clamp(0.2, 12.0);
+                                    } else if let Some(it) = self.caption.extra_free_texts.iter_mut().find(|t| t.id == ft_id) {
+                                        it.size_scale = (it.size_scale * factor).clamp(0.2, 12.0);
+                                    }
+                                    self.selected_free_text_id = ft_id;
+                                }
+                            }
+                            if hovered_overlay_id.is_some() || hovered_free_text_id.is_some() {
+                                ctx.set_cursor_icon(egui::CursorIcon::ResizeNwSe);
                             }
                         } else if drag_resp.hovered() {
                             match free_text_hover {
@@ -10809,7 +14588,7 @@ impl ClipatronApp {
                         self.batch_items[item_idx].custom_overlays = Some((true, cloned));
                     }
                 }
-                SideTab::Export => {}
+                SideTab::Export | SideTab::Effects => {}
             }
         }
         if let Some(id) = open_frame_manager_for {
@@ -11128,12 +14907,30 @@ impl ClipatronApp {
                                                     if badge_resp.clicked() {
                                                         open_frame_manager_for = Some(item_id);
                                                     }
+                                                    if ui
+                                                        .add_enabled(
+                                                            !running,
+                                                            egui::Button::new(
+                                                                RichText::new("Frames")
+                                                                    .size(10.5)
+                                                                    .color(theme::CYAN_BRIGHT),
+                                                            )
+                                                            .small(),
+                                                        )
+                                                        .on_hover_text(
+                                                            "View all frames in this sequence and exclude any unwanted ones",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        open_frame_manager_for = Some(item_id);
+                                                    }
                                                 }
 
                                                 // Clickable path: single click inspects, double-click opens Sequence Frame Manager
+                                                let shown_rel_path = truncate_middle(&rel_path, 48);
                                                 let path_resp = ui.selectable_label(
                                                     is_inspected,
-                                                    RichText::new(&rel_path)
+                                                    RichText::new(&shown_rel_path)
                                                         .strong()
                                                         .size(12.5)
                                                         .color(theme::TEXT_PRIMARY),
@@ -12140,9 +15937,10 @@ impl ClipatronApp {
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .default_width(470.0)
+            .fixed_size(Vec2::new(490.0, 170.0))
             .frame(theme::deck_frame().inner_margin(Margin::same(14)))
             .show(ctx, |ui| {
+                ui.set_max_width(462.0);
                 ui.label(
                     RichText::new(
                         "Default folder used for exports across Clip Editor, Batch Crawler, and Combine mode.",
@@ -12153,10 +15951,9 @@ impl ClipatronApp {
                 ui.add_space(8.0);
 
                 ui.horizontal(|ui| {
-                    let w = (ui.available_width() - 96.0).max(200.0);
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.global_output_dir_input)
-                            .desired_width(w)
+                            .desired_width(360.0)
                             .font(egui::TextStyle::Monospace)
                             .hint_text("Choose or paste an output directory..."),
                     );
@@ -12341,6 +16138,7 @@ impl ClipatronApp {
             &sampled_refs,
             &sampled_frames,
             self.combine_layout,
+            self.combine_layout_opts,
             self.combine_gap_px,
             bg_rgba,
         ) {
@@ -12403,7 +16201,12 @@ impl ClipatronApp {
                                         });
                                 });
 
-                                if self.combine_layout != CombineLayout::OverlayOnTop {
+                                if matches!(
+                                    self.combine_layout,
+                                    CombineLayout::SideBySide
+                                        | CombineLayout::StackedVertical
+                                        | CombineLayout::Grid
+                                ) {
                                     ui.add_space(4.0);
                                     ui.horizontal(|ui| {
                                         ui.add_sized([74.0, 20.0], egui::Label::new("Gap"));
@@ -12411,6 +16214,64 @@ impl ClipatronApp {
                                             egui::Slider::new(&mut self.combine_gap_px, 0..=40)
                                                 .suffix(" px"),
                                         );
+                                    });
+                                }
+
+                                if self.combine_layout == CombineLayout::Grid {
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized([74.0, 20.0], egui::Label::new("Columns"));
+                                        ui.add(
+                                            egui::DragValue::new(
+                                                &mut self.combine_layout_opts.grid_columns,
+                                            )
+                                            .range(0..=12),
+                                        )
+                                        .on_hover_text("0 = Auto square grid, or set exact column count");
+                                        if self.combine_layout_opts.grid_columns == 0 {
+                                            ui.label(
+                                                RichText::new("(Auto)")
+                                                    .size(10.5)
+                                                    .color(theme::TEXT_MUTED),
+                                            );
+                                        }
+                                    });
+                                }
+
+                                if self.combine_layout == CombineLayout::Freeform {
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized([74.0, 20.0], egui::Label::new("Canvas"));
+                                        ui.add(
+                                            egui::DragValue::new(
+                                                &mut self.combine_layout_opts.canvas_width,
+                                            )
+                                            .range(64..=4096)
+                                            .speed(8)
+                                            .suffix("w"),
+                                        );
+                                        ui.label("×");
+                                        ui.add(
+                                            egui::DragValue::new(
+                                                &mut self.combine_layout_opts.canvas_height,
+                                            )
+                                            .range(64..=4096)
+                                            .speed(8)
+                                            .suffix("h"),
+                                        );
+                                    });
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (lbl, cw, ch) in [
+                                            ("512²", 512, 512),
+                                            ("800×600", 800, 600),
+                                            ("1280×720", 1280, 720),
+                                            ("1080²", 1080, 1080),
+                                        ] {
+                                            if ui.small_button(lbl).clicked() {
+                                                self.combine_layout_opts.canvas_width = cw;
+                                                self.combine_layout_opts.canvas_height = ch;
+                                            }
+                                        }
                                     });
                                 }
 
@@ -12720,8 +16581,11 @@ impl ClipatronApp {
                                     RichText::new(match self.combine_layout {
                                         CombineLayout::SideBySide => "Order: Left → Right",
                                         CombineLayout::StackedVertical => "Order: Top → Bottom",
-                                        CombineLayout::OverlayOnTop => {
-                                            "Order: Bottom → Top (drag layers in preview)"
+                                        CombineLayout::Grid => {
+                                            "Order: Grid (Left → Right, Top → Bottom)"
+                                        }
+                                        CombineLayout::OverlayOnTop | CombineLayout::Freeform => {
+                                            "Order: Bottom → Top (drag layers in preview, Ctrl+wheel to resize)"
                                         }
                                     })
                                     .size(11.0)
@@ -12916,8 +16780,8 @@ impl ClipatronApp {
                                                     );
                                                 });
 
-                                                // Extra positioning / scale / opacity row in OverlayOnTop layout
-                                                if self.combine_layout == CombineLayout::OverlayOnTop
+                                                // Extra positioning / scale / opacity row in OverlayOnTop / Freeform Canvas layout
+                                                if self.combine_layout.supports_free_drag()
                                                     && is_sel
                                                 {
                                                     ui.add_space(4.0);
@@ -13127,15 +16991,37 @@ impl ClipatronApp {
                                 egui::StrokeKind::Inside,
                             );
 
-                            // Interactive drag-to-position when in OverlayOnTop layout!
-                            if self.combine_layout == CombineLayout::OverlayOnTop
-                                && !self.is_exporting()
-                            {
+                            // Interactive drag-to-position & Ctrl+scroll resize in OverlayOnTop / Freeform Canvas!
+                            if self.combine_layout.supports_free_drag() && !self.is_exporting() {
                                 let drag_resp = ui.interact(
                                     img_rect,
                                     Id::new("combine_overlay_drag_area"),
                                     Sense::click_and_drag(),
                                 );
+                                if drag_resp.hovered()
+                                    && ctx.input(|i| i.modifiers.ctrl || i.modifiers.command)
+                                {
+                                    let sy = ctx.input(|i| i.raw_scroll_delta.y);
+                                    if sy.abs() > 0.5 {
+                                        let factor = if sy > 0.0 { 1.08_f32 } else { 1.0 / 1.08_f32 };
+                                        let tid = self.combine_selected_id.or_else(|| {
+                                            self.combine_items
+                                                .iter()
+                                                .rev()
+                                                .find(|it| it.enabled)
+                                                .map(|it| it.id)
+                                        });
+                                        if let Some(tid) = tid {
+                                            if let Some(it) = self
+                                                .combine_items
+                                                .iter_mut()
+                                                .find(|i| i.id == tid)
+                                            {
+                                                it.scale = (it.scale * factor).clamp(0.05, 4.0);
+                                            }
+                                        }
+                                    }
+                                }
                                 if drag_resp.drag_started() {
                                     self.combine_dragging_id = None;
                                     if let Some(pos) = ctx.input(|i| {
@@ -13254,10 +17140,23 @@ impl eframe::App for ClipatronApp {
         match self.app_mode {
             AppMode::SingleClip => {
                 self.player.tick(ctx);
+                // Auto-pause cleanly at Clip Finish instead of continuing past the end of the clip
+                if self.player.is_playing()
+                    && !self.scrubbing
+                    && self.trim_end_secs > self.trim_start_secs + 0.02
+                    && self.player.position_secs() >= self.trim_end_secs - 0.015
+                {
+                    self.player.pause();
+                    let clamped_end = self.trim_end_secs.clamp(0.0, self.player.duration_secs());
+                    if (self.player.position_secs() - clamped_end).abs() > 0.02 {
+                        self.player.seek_to(clamped_end, ctx);
+                    }
+                }
                 self.render_bottom_panel(ctx);
                 self.render_export_panel(ctx);
                 self.refresh_caption_preview(ctx);
                 self.render_viewport(ctx);
+                self.record_undo_checkpoint_if_needed();
             }
             AppMode::BatchCrawler => {
                 self.refresh_batch_preview(ctx);

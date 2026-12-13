@@ -54,8 +54,7 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-#[cfg(feature = "bundled-ffmpeg")]
-fn cache_root_dir() -> PathBuf {
+pub fn cache_root_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
@@ -83,6 +82,17 @@ fn cache_root_dir() -> PathBuf {
         }
     }
     std::env::temp_dir().join("clipatron9000")
+}
+
+/// Path where CLIPATRON9000 caches a downloaded standalone `yt-dlp` binary on systems
+/// that neither bundle nor pre-install `yt-dlp`.
+pub fn cached_yt_dlp_path() -> PathBuf {
+    let exe_name = if cfg!(windows) {
+        "yt-dlp.exe"
+    } else {
+        "yt-dlp"
+    };
+    cache_root_dir().join("helpers").join(exe_name)
 }
 
 #[cfg(feature = "bundled-ffmpeg")]
@@ -169,7 +179,10 @@ fn ensure_bundled_tools_extracted(compressed: &[u8]) -> Result<PathBuf, String> 
     let ready_marker = bin_dir.join(".ready");
 
     if ready_marker.is_file() {
-        return Ok(bin_dir);
+        let ff_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+        if bin_dir.join(ff_name).is_file() {
+            return Ok(bin_dir);
+        }
     }
 
     fs::create_dir_all(&bin_dir)
@@ -215,6 +228,13 @@ pub fn resolve_tool(program: &str) -> PathBuf {
         let bundled = dir.join(&exe_name);
         if bundled.is_file() {
             return bundled;
+        }
+    }
+
+    if program == "yt-dlp" {
+        let cached = cached_yt_dlp_path();
+        if cached.is_file() {
+            return cached;
         }
     }
 

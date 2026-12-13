@@ -66,8 +66,36 @@ pub fn section_heading(title: &str) -> egui::RichText {
         .color(CYAN)
 }
 
+const UI_SYMBOLS_FALLBACK_FONT: &[u8] =
+    include_bytes!("../assets/fonts/NotoSansSymbols2-Regular.ttf");
+const UI_EMOJI_FALLBACK_FONT: &[u8] = include_bytes!("../assets/fonts/NotoEmoji-Regular.ttf");
+
+/// Install embedded Unicode Symbol & Emoji fallback fonts into egui so UI glyphs and emojis
+/// never render as empty square boxes on any OS.
+pub fn install_ui_fallback_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "noto_symbols2".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(UI_SYMBOLS_FALLBACK_FONT)),
+    );
+    fonts.font_data.insert(
+        "noto_emoji".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(UI_EMOJI_FALLBACK_FONT)),
+    );
+    if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        fam.push("noto_symbols2".to_owned());
+        fam.push("noto_emoji".to_owned());
+    }
+    if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+        fam.push("noto_symbols2".to_owned());
+        fam.push("noto_emoji".to_owned());
+    }
+    ctx.set_fonts(fonts);
+}
+
 /// Apply the CLIPATRON9000 cyber-deck visuals to the egui context.
 pub fn apply_futuristic_theme(ctx: &egui::Context) {
+    install_ui_fallback_fonts(ctx);
     let mut visuals = egui::Visuals::dark();
 
     visuals.window_fill = BG_PANEL;

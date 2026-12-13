@@ -154,6 +154,129 @@ fn has_yt_dlp() -> bool {
         .unwrap_or(false)
 }
 
+fn standalone_yt_dlp_download_url() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+    } else if cfg!(target_os = "macos") {
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"
+    } else {
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux"
+    }
+}
+
+/// Download the official standalone `yt-dlp` binary into CLIPATRON9000's helper cache
+/// when the system neither has `yt-dlp` on PATH nor bundled inside the executable.
+fn ensure_yt_dlp_available(
+    cancel_flag: &Arc<AtomicBool>,
+    send: &(impl Fn(LoadEvent) + Sync),
+) -> Result<(), DownloadError> {
+    if has_yt_dlp() {
+        return Ok(());
+    }
+    let dest = crate::platform::cached_yt_dlp_path();
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            DownloadError::Message(format!("Could not create helper cache directory: {e}"))
+        })?;
+    }
+
+    send(LoadEvent::Status(
+        "Downloading standalone yt-dlp helper (one-time setup)...".to_string(),
+    ));
+    send(LoadEvent::Progress(None));
+
+    let client = reqwest::blocking::Client::builder()
+        .user_agent("Mozilla/5.0 (CLIPATRON9000)")
+        .timeout(Duration::from_secs(120))
+        .build()
+        .map_err(|e| DownloadError::Message(format!("HTTP client error fetching yt-dlp: {e}")))?;
+
+    let mut resp = client
+        .get(standalone_yt_dlp_download_url())
+        .send()
+        .map_err(|e| {
+            DownloadError::Message(format!(
+                "yt-dlp is not installed and automatic download failed: {e}"
+            ))
+        })?;
+    if !resp.status().is_success() {
+        return Err(DownloadError::Message(format!(
+            "Could not auto-download standalone yt-dlp (HTTP {}).",
+            resp.status()
+        )));
+    }
+
+    let tmp_path = dest.with_extension(format!("tmp.{}", std::process::id()));
+    let mut file = File::create(&tmp_path).map_err(|e| {
+        DownloadError::Message(format!("Failed creating temp yt-dlp binary: {e}"))
+    })?;
+    let total = resp.content_length().unwrap_or(0);
+    let mut got: u64 = 0;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        if cancel_flag.load(Ordering::Relaxed) {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(DownloadError::Cancelled);
+        }
+        let n = resp
+            .read(&mut buf)
+            .map_err(|e| DownloadError::Message(format!("yt-dlp download interrupted: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])
+            .map_err(|e| DownloadError::Message(format!("Failed writing yt-dlp binary: {e}")))?;
+        got += n as u64;
+        if total > 0 {
+            let ratio = (got as f32 / total as f32).clamp(0.0, 1.0);
+            send(LoadEvent::Progress(Some(ratio)));
+            send(LoadEvent::Status(format!(
+                "Downloading standalone yt-dlp... {:.0}%",
+                ratio * 100.0
+            )));
+        }
+    }
+    drop(file);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755));
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, &dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(DownloadError::Message(format!(
+            "Failed installing cached yt-dlp helper: {err}"
+        )));
+    }
+
+    if has_yt_dlp() {
+        Ok(())
+    } else {
+        let _ = fs::remove_file(&dest);
+        Err(DownloadError::Message(
+            "Downloaded standalone yt-dlp helper could not execute on this system.".to_string(),
+        ))
+    }
+}
+
+pub fn payload_looks_like_html(bytes: &[u8]) -> bool {
+    let trimmed = bytes
+        .iter()
+        .skip_while(|b| b.is_ascii_whitespace())
+        .take(64)
+        .copied()
+        .collect::<Vec<u8>>();
+    let lower = String::from_utf8_lossy(&trimmed).to_ascii_lowercase();
+    lower.starts_with("<!doctype html")
+        || lower.starts_with("<html")
+        || lower.starts_with("<head")
+        || lower.starts_with("<!--")
+        || (lower.starts_with("<!doctype") && lower.contains("html"))
+}
+
 fn looks_like_direct_media_url(url: &str) -> bool {
     let Ok(parsed) = Url::parse(url) else {
         return false;
@@ -202,8 +325,15 @@ fn download_remote(
         }
     }
 
-    if has_yt_dlp() {
-        match download_with_yt_dlp(url, job_dir, cancel_flag, send) {
+    // Ensure yt-dlp is available (uses bundled binary, cached helper, PATH, or auto-downloads standalone yt-dlp)
+    let yt_ready = if has_yt_dlp() {
+        Ok(())
+    } else {
+        ensure_yt_dlp_available(cancel_flag, send)
+    };
+
+    match yt_ready {
+        Ok(()) => match download_with_yt_dlp(url, job_dir, cancel_flag, send) {
             Ok(res) => Ok(res),
             Err(DownloadError::Cancelled) => Err(DownloadError::Cancelled),
             Err(yt_err) => {
@@ -216,14 +346,16 @@ fn download_remote(
                     Err(yt_err)
                 }
             }
+        },
+        Err(DownloadError::Cancelled) => Err(DownloadError::Cancelled),
+        Err(setup_err) => {
+            // Only try direct HTTP if yt-dlp setup failed (e.g. offline direct CDN URL)
+            match download_direct_http(url, job_dir, cancel_flag, send) {
+                Ok(res) => Ok(res),
+                Err(DownloadError::Cancelled) => Err(DownloadError::Cancelled),
+                Err(_) => Err(setup_err),
+            }
         }
-    } else {
-        download_direct_http(url, job_dir, cancel_flag, send).map_err(|err| match err {
-            DownloadError::Cancelled => DownloadError::Cancelled,
-            DownloadError::Message(msg) => DownloadError::Message(format!(
-                "{msg} (Tip: for YouTube or social media links, yt-dlp is required.)"
-            )),
-        })
     }
 }
 
@@ -290,6 +422,7 @@ fn download_direct_http(
     let total_bytes = response.content_length().unwrap_or(0);
     let mut downloaded: u64 = 0;
     let mut buf = [0u8; 64 * 1024];
+    let mut checked_header = false;
 
     loop {
         if cancel_flag.load(Ordering::Relaxed) {
@@ -303,6 +436,17 @@ fn download_direct_http(
             .map_err(|err| DownloadError::Message(format!("Download interrupted: {err}")))?;
         if n == 0 {
             break;
+        }
+        if !checked_header {
+            checked_header = true;
+            if payload_looks_like_html(&buf[..n]) {
+                drop(file);
+                let _ = fs::remove_file(&dest);
+                return Err(DownloadError::Message(
+                    "URL returned an HTML webpage instead of a direct video or image file."
+                        .to_string(),
+                ));
+            }
         }
         file.write_all(&buf[..n])
             .map_err(|err| DownloadError::Message(format!("Disk write error: {err}")))?;
@@ -551,5 +695,15 @@ mod tests {
             normalize_local_path("file:///tmp/hello%20world.mp4"),
             PathBuf::from("/tmp/hello world.mp4")
         );
+    }
+
+    #[test]
+    fn detects_html_payloads_vs_binary_media() {
+        assert!(payload_looks_like_html(
+            b"<!DOCTYPE html><html><body>hi</body></html>"
+        ));
+        assert!(payload_looks_like_html(b"  \n<html lang=\"en\">"));
+        assert!(!payload_looks_like_html(b"\x00\x00\x00\x18ftypmp42"));
+        assert!(!payload_looks_like_html(b"GIF89a\x20\x00"));
     }
 }
