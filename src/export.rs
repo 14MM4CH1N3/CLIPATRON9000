@@ -273,17 +273,21 @@ pub struct ExternalAudioConfig {
 }
 
 impl ExternalAudioConfig {
-    /// Resolve the visual `[start, end]` span on a video timeline of `video_duration`.
-    pub fn resolved_timeline_span(&self, video_duration: f64) -> (f64, f64) {
+    /// Resolve the `[start, end]` span on a video timeline, where unspecified start/end
+    /// automatically track the current clip selection `[clip_start, clip_end]` and grow with it.
+    pub fn resolved_timeline_span(
+        &self,
+        clip_start: f64,
+        clip_end: f64,
+        video_duration: f64,
+    ) -> (f64, f64) {
         let dur = video_duration.max(0.05);
-        let start = self.play_at_secs.unwrap_or(0.0).clamp(0.0, dur);
-        let default_end = match self.audio_duration_secs {
-            Some(ad) => (start + (ad - self.offset_secs).max(0.1)).min(dur),
-            None => dur,
-        };
+        let c_start = clip_start.clamp(0.0, dur);
+        let c_end = clip_end.clamp(c_start, dur);
+        let start = self.play_at_secs.unwrap_or(c_start).clamp(0.0, dur);
         let end = self
             .end_at_secs
-            .unwrap_or(default_end)
+            .unwrap_or(c_end)
             .clamp((start + 0.05).min(dur), dur);
         (start, end)
     }
@@ -2074,6 +2078,7 @@ mod tests {
             pos_x: 0.8,
             pos_y: 0.2,
             scale: 0.2,
+            rotation_deg: 0.0,
             opacity: 0.9,
             start_secs: None,
             end_secs: None,
@@ -2417,6 +2422,7 @@ mod tests {
             pos_x: 0.5,
             pos_y: 0.5,
             scale: 0.6,
+            rotation_deg: 0.0,
             opacity: 1.0,
             start_secs: Some(0.8),
             end_secs: Some(1.6),
@@ -2512,5 +2518,28 @@ mod tests {
         assert!(r_before < 60, "overlay should be hidden at 0.25s, got R={r_before}");
         assert!(r_during > 180, "overlay should be bright red at 1.20s, got R={r_during}");
         assert!(r_after < 60, "overlay should be hidden again at 2.00s, got R={r_after}");
+    }
+
+    #[test]
+    fn external_audio_unspecified_end_tracks_and_grows_with_clip_finish() {
+        let ext = ExternalAudioConfig {
+            id: 1,
+            path: PathBuf::from("music.mp3"),
+            name: "music.mp3".to_string(),
+            enabled: true,
+            mode: ExternalAudioMode::Mix,
+            volume: 1.0,
+            offset_secs: 0.0,
+            play_at_secs: Some(2.0),
+            end_at_secs: None,
+            audio_duration_secs: Some(30.0),
+        };
+        assert_eq!(ext.resolved_timeline_span(1.0, 6.0, 20.0), (2.0, 6.0));
+        // Growing Clip Finish automatically grows the resolved audio end time
+        assert_eq!(ext.resolved_timeline_span(1.0, 11.5, 20.0), (2.0, 11.5));
+        // Explicit end_at_secs stays pinned even when Clip Finish grows
+        let mut pinned = ext.clone();
+        pinned.end_at_secs = Some(4.5);
+        assert_eq!(pinned.resolved_timeline_span(1.0, 11.5, 20.0), (2.0, 4.5));
     }
 }

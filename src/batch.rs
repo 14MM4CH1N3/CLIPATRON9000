@@ -1980,6 +1980,7 @@ mod tests {
             pos_x: 0.5,
             pos_y: 0.5,
             scale: 0.6,
+            rotation_deg: 0.0,
             opacity: 1.0,
             start_secs: None,
             end_secs: None,

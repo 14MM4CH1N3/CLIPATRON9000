@@ -79,6 +79,13 @@ enum ExportKind {
     AnimatedImage,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum OverlayDragMode {
+    Move { grab_offset: (f32, f32) },
+    Resize { orig_scale: f32, orig_dist_px: f32 },
+    Rotate { orig_rot_deg: f32, start_angle_rad: f32 },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TimelinePaintTarget {
     Audio(u64),
@@ -229,7 +236,7 @@ pub struct ClipatronApp {
     overlay_end_input: String,
     overlay_end_valid: bool,
     dragging_overlay_id: Option<u64>,
-    drag_grab_offset: (f32, f32),
+    overlay_drag_mode: OverlayDragMode,
     dragging_free_text: bool,
 
     // Trim state
@@ -299,7 +306,7 @@ pub struct ClipatronApp {
     batch_selected_overlay_id: Option<u64>,
     batch_dragging_overlay_id: Option<u64>,
     batch_dragging_free_text: bool,
-    batch_drag_grab_offset: (f32, f32),
+    batch_overlay_drag_mode: OverlayDragMode,
     batch_caption_preview_key: Option<u64>,
     batch_caption_preview_texture: Option<TextureHandle>,
     batch_caption_preview_mode: CaptionMode,
@@ -425,7 +432,9 @@ impl ClipatronApp {
             overlay_end_input: String::new(),
             overlay_end_valid: true,
             dragging_overlay_id: None,
-            drag_grab_offset: (0.0, 0.0),
+            overlay_drag_mode: OverlayDragMode::Move {
+                grab_offset: (0.0, 0.0),
+            },
             dragging_free_text: false,
             trim_start_secs: 0.0,
             trim_end_secs: 0.0,
@@ -484,7 +493,9 @@ impl ClipatronApp {
             batch_selected_overlay_id: None,
             batch_dragging_overlay_id: None,
             batch_dragging_free_text: false,
-            batch_drag_grab_offset: (0.0, 0.0),
+            batch_overlay_drag_mode: OverlayDragMode::Move {
+                grab_offset: (0.0, 0.0),
+            },
             batch_caption_preview_key: None,
             batch_caption_preview_texture: None,
             batch_caption_preview_mode: CaptionMode::Off,
@@ -636,18 +647,20 @@ impl ClipatronApp {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "Audio Track".to_string());
             let audio_dur = probe_audio_duration(&path);
-            let start = if vid_dur > 0.0 && cur_pos > 0.05 && cur_pos < vid_dur - 0.1 {
-                cur_pos
+            let clip_s = self.trim_start_secs;
+            let clip_e = if self.trim_end_secs > clip_s {
+                self.trim_end_secs
             } else {
-                0.0
+                vid_dur
             };
-            let end = audio_dur.map(|ad| {
-                if vid_dur > 0.0 {
-                    (start + ad).min(vid_dur)
-                } else {
-                    start + ad
-                }
-            });
+            // If playhead is inside the active clip after clip start, place at playhead;
+            // otherwise leave Start unspecified so it tracks Clip Start.
+            // Always leave End unspecified (None) so it defaults to Clip Finish and grows with it!
+            let start = if cur_pos > clip_s + 0.05 && cur_pos < clip_e - 0.05 {
+                Some(cur_pos)
+            } else {
+                None
+            };
 
             let id = self.next_audio_id;
             self.next_audio_id += 1;
@@ -659,8 +672,8 @@ impl ClipatronApp {
                 mode,
                 volume: 1.0,
                 offset_secs: 0.0,
-                play_at_secs: Some(start),
-                end_at_secs: end,
+                play_at_secs: start,
+                end_at_secs: None,
                 audio_duration_secs: audio_dur,
             });
             last_added_id = Some(id);
@@ -1088,6 +1101,7 @@ impl ClipatronApp {
         self.trim_start_secs = clamped;
         self.trim_start_input = format_timestamp(clamped, true);
         self.trim_start_valid = true;
+        self.player.set_clip_bounds(self.trim_start_secs, self.trim_end_secs);
     }
 
     fn set_trim_end(&mut self, secs: f64) {
@@ -1100,6 +1114,7 @@ impl ClipatronApp {
         self.trim_end_secs = clamped;
         self.trim_end_input = format_timestamp(clamped, true);
         self.trim_end_valid = true;
+        self.player.set_clip_bounds(self.trim_start_secs, self.trim_end_secs);
     }
 
     fn reset_trim(&mut self) {
@@ -1122,6 +1137,8 @@ impl ClipatronApp {
                 if reformat {
                     self.trim_start_input = format_timestamp(clamped, true);
                 }
+                self.player
+                    .set_clip_bounds(self.trim_start_secs, self.trim_end_secs);
             }
             Err(_) => {
                 self.trim_start_valid = false;
@@ -1143,6 +1160,8 @@ impl ClipatronApp {
                 if reformat {
                     self.trim_end_input = format_timestamp(clamped, true);
                 }
+                self.player
+                    .set_clip_bounds(self.trim_start_secs, self.trim_end_secs);
             }
             Err(_) => {
                 self.trim_end_valid = false;
@@ -4327,7 +4346,11 @@ impl ClipatronApp {
                 let is_selected = self.selected_audio_id == Some(id);
                 let is_painting =
                     self.timeline_paint_target == Some(TimelinePaintTarget::Audio(id));
-                let (s, e) = self.external_audios[idx].resolved_timeline_span(duration);
+                let (s, e) = self.external_audios[idx].resolved_timeline_span(
+                    self.trim_start_secs,
+                    self.trim_end_secs,
+                    duration,
+                );
                 let range_text = format!(
                     "{}–{}",
                     format_timestamp(s, false),
@@ -4461,12 +4484,12 @@ impl ClipatronApp {
                             egui::TextEdit::singleline(&mut self.ext_audio_end_input)
                                 .desired_width(82.0)
                                 .font(egui::TextStyle::Monospace)
-                                .hint_text("Full length");
+                                .hint_text("Clip finish");
                         if !self.ext_audio_end_valid {
                             edit = edit.text_color(theme::CRIMSON);
                         }
                         let resp = ui.add(edit).on_hover_text(
-                            "Video timestamp where this audio stops playing (leave blank to play full length)",
+                            "Video timestamp where this audio stops playing (leave blank to automatically follow Clip Finish)",
                         );
                         if resp.changed() {
                             play_end_sync_live = true;
@@ -4483,8 +4506,8 @@ impl ClipatronApp {
                         }
                         if !self.ext_audio_end_input.trim().is_empty()
                             && ui
-                                .small_button("Full")
-                                .on_hover_text("Play until end of audio file")
+                                .small_button("Clip End")
+                                .on_hover_text("Automatically match Clip Finish (grows with selection)")
                                 .clicked()
                         {
                             play_end_clear = true;
@@ -4565,10 +4588,19 @@ impl ClipatronApp {
                         }
                     });
 
-                    let (rs, re) = ext.resolved_timeline_span(duration);
+                    let (rs, re) = ext.resolved_timeline_span(
+                        self.trim_start_secs,
+                        self.trim_end_secs,
+                        duration,
+                    );
+                    let end_note = if ext.end_at_secs.is_none() {
+                        " (follows Clip Finish)"
+                    } else {
+                        ""
+                    };
                     ui.label(
                         RichText::new(format!(
-                            "Plays {} → {} ({:.2}s)",
+                            "Plays {} → {} ({:.2}s){end_note}",
                             format_timestamp(rs, true),
                             format_timestamp(re, true),
                             (re - rs).max(0.0)
@@ -4910,6 +4942,38 @@ impl ClipatronApp {
                                 }
                             });
 
+                            // Rotation
+                            ui.horizontal(|ui| {
+                                ui.add_sized([50.0, 18.0], egui::Label::new("Rotate"));
+                                ui.spacing_mut().slider_width =
+                                    (ui.available_width() - 68.0).max(70.0);
+                                ui.add(
+                                    egui::Slider::new(&mut ov.rotation_deg, -180.0..=180.0)
+                                        .show_value(false),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut ov.rotation_deg)
+                                        .range(-360.0..=360.0)
+                                        .speed(1.0)
+                                        .fixed_decimals(0)
+                                        .suffix("°"),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_sized([50.0, 18.0], egui::Label::new(""));
+                                if ui.small_button("-90°").clicked() {
+                                    ov.rotation_deg =
+                                        ((ov.rotation_deg - 90.0 + 180.0).rem_euclid(360.0)) - 180.0;
+                                }
+                                if ui.small_button("+90°").clicked() {
+                                    ov.rotation_deg =
+                                        ((ov.rotation_deg + 90.0 + 180.0).rem_euclid(360.0)) - 180.0;
+                                }
+                                if ov.rotation_deg.abs() > 0.1 && ui.small_button("0°").clicked() {
+                                    ov.rotation_deg = 0.0;
+                                }
+                            });
+
                             // Opacity
                             ui.horizontal(|ui| {
                                 ui.add_sized([50.0, 18.0], egui::Label::new("Opacity"));
@@ -5069,12 +5133,12 @@ impl ClipatronApp {
                                         egui::TextEdit::singleline(&mut self.overlay_end_input)
                                             .desired_width(78.0)
                                             .font(egui::TextStyle::Monospace)
-                                            .hint_text("End");
+                                            .hint_text("Clip finish");
                                     if !self.overlay_end_valid {
                                         edit = edit.text_color(theme::CRIMSON);
                                     }
                                     let resp = ui.add(edit).on_hover_text(
-                                        "Timestamp when this image disappears (leave blank to stay until end of video)",
+                                        "Timestamp when this image disappears (leave blank to automatically follow Clip Finish)",
                                     );
                                     if resp.changed() || resp.lost_focus() {
                                         let trimmed = self.overlay_end_input.trim();
@@ -5082,7 +5146,7 @@ impl ClipatronApp {
                                             ov.end_secs = None;
                                             self.overlay_end_valid = true;
                                         } else if let Ok(v) = parse_timestamp(trimmed) {
-                                            let s = ov.start_secs.unwrap_or(0.0);
+                                            let s = ov.start_secs.unwrap_or(self.trim_start_secs);
                                             let clamped = if video_dur > 0.0 {
                                                 v.clamp((s + 0.05).min(video_dur), video_dur)
                                             } else {
@@ -5103,7 +5167,7 @@ impl ClipatronApp {
                                         .on_hover_text("Hide at current playhead position")
                                         .clicked()
                                     {
-                                        let s = ov.start_secs.unwrap_or(0.0);
+                                        let s = ov.start_secs.unwrap_or(self.trim_start_secs);
                                         let e = if video_dur > 0.0 {
                                             cur_playhead.clamp((s + 0.05).min(video_dur), video_dur)
                                         } else {
@@ -5117,10 +5181,15 @@ impl ClipatronApp {
                                 ui.add_space(2.0);
 
                                 // Duration control
-                                let eff_start = ov.start_secs.unwrap_or(0.0);
-                                let eff_end = ov
-                                    .end_secs
-                                    .unwrap_or(if video_dur > 0.0 { video_dur } else { 5.0 });
+                                let clip_end = if self.trim_end_secs > self.trim_start_secs {
+                                    self.trim_end_secs
+                                } else if video_dur > 0.0 {
+                                    video_dur
+                                } else {
+                                    5.0
+                                };
+                                let eff_start = ov.start_secs.unwrap_or(self.trim_start_secs);
+                                let eff_end = ov.end_secs.unwrap_or(clip_end);
                                 let mut dur_secs = (eff_end - eff_start).max(0.1);
                                 ui.horizontal(|ui| {
                                     ui.add_sized([50.0, 18.0], egui::Label::new("Length"));
@@ -5137,7 +5206,7 @@ impl ClipatronApp {
                                         )
                                         .changed()
                                     {
-                                        let s = ov.start_secs.unwrap_or(0.0);
+                                        let s = ov.start_secs.unwrap_or(self.trim_start_secs);
                                         ov.start_secs = Some(s);
                                         let ne = if video_dur > 0.0 {
                                             (s + dur_secs).min(video_dur)
@@ -5153,18 +5222,14 @@ impl ClipatronApp {
                                         .clicked()
                                     {
                                         ov.start_secs = Some(cur_playhead);
-                                        let ne = if video_dur > 0.0 {
-                                            (cur_playhead + 2.0).min(video_dur)
-                                        } else {
-                                            cur_playhead + 2.0
-                                        };
-                                        ov.end_secs = Some(ne);
+                                        let ne = (cur_playhead + 2.0).min(clip_end);
+                                        ov.end_secs = Some(ne.max(cur_playhead + 0.05));
                                         resync_overlay_inputs = true;
                                     }
                                     if ov.has_custom_timing()
                                         && ui
-                                            .small_button("Full")
-                                            .on_hover_text("Show for entire video")
+                                            .small_button("Full Clip")
+                                            .on_hover_text("Automatically match Clip Start → Clip Finish")
                                             .clicked()
                                     {
                                         ov.start_secs = None;
@@ -5212,7 +5277,7 @@ impl ClipatronApp {
                                             Some(TimelinePaintTarget::Overlay(sel_id))
                                         };
                                     }
-                                    if !ov.is_visible_at(cur_playhead) && ov.enabled {
+                                    if !ov.is_visible_at_in_clip(cur_playhead, clip_end) && ov.enabled {
                                         if ui
                                             .small_button("Jump to Image")
                                             .on_hover_text(
@@ -5220,7 +5285,7 @@ impl ClipatronApp {
                                             )
                                             .clicked()
                                         {
-                                            jump_to_overlay_secs = Some(ov.start_secs.unwrap_or(0.0));
+                                            jump_to_overlay_secs = Some(ov.start_secs.unwrap_or(self.trim_start_secs));
                                         }
                                     }
                                 });
@@ -6353,6 +6418,8 @@ impl ClipatronApp {
                         }
 
                         // Handle interactions on the Main Video Rail
+                        let alt_held = ctx.input(|i| i.modifiers.alt);
+                        let mut alt_seek_target: Option<f64> = None;
                         if has_media && duration > 0.0 {
                             let pointer_pos = ctx.input(|i| i.pointer.interact_pos());
                             let hover_pos = ctx.input(|i| i.pointer.hover_pos());
@@ -6362,7 +6429,9 @@ impl ClipatronApp {
                                 if rail_rect.contains(hp) && self.timeline_drag.is_none() {
                                     let sx = time_to_x(rail_rect, self.trim_start_secs);
                                     let ex = time_to_x(rail_rect, self.trim_end_secs);
-                                    if self.timeline_paint_target.is_some() {
+                                    if alt_held {
+                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    } else if self.timeline_paint_target.is_some() {
                                         ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
                                     } else if (hp.x - sx).abs() <= 7.0 || (hp.x - ex).abs() <= 7.0 {
                                         ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
@@ -6370,7 +6439,17 @@ impl ClipatronApp {
                                 }
                             }
 
-                            if video_resp.drag_started() {
+                            if video_resp.clicked() && alt_held && self.timeline_drag.is_none() {
+                                if let Some(pos) = pointer_pos {
+                                    let ex = time_to_x(rail_rect, self.trim_end_secs);
+                                    let target = if (pos.x - ex).abs() <= 10.0 {
+                                        self.trim_end_secs
+                                    } else {
+                                        self.trim_start_secs
+                                    };
+                                    alt_seek_target = Some(target);
+                                }
+                            } else if video_resp.drag_started() && !alt_held {
                                 if let Some(pos) = ctx
                                     .input(|i| i.pointer.press_origin())
                                     .or(pointer_pos)
@@ -6537,8 +6616,12 @@ impl ClipatronApp {
                                         let id = self.external_audios[idx].id;
                                         let enabled = self.external_audios[idx].enabled;
                                         let name = self.external_audios[idx].name.clone();
-                                        let (s, e) =
-                                            self.external_audios[idx].resolved_timeline_span(duration);
+                                        let (s, e) = self.external_audios[idx]
+                                            .resolved_timeline_span(
+                                                self.trim_start_secs,
+                                                self.trim_end_secs,
+                                                duration,
+                                            );
                                         let is_sel = self.selected_audio_id == Some(id);
                                         let is_paint = self.timeline_paint_target
                                             == Some(TimelinePaintTarget::Audio(id));
@@ -6560,7 +6643,7 @@ impl ClipatronApp {
                                             egui::pos2(lr.left() + gutter_w + rail_w, lr.bottom()),
                                         );
 
-                                        // Gutter label (click to select track)
+                                        // Gutter label (click to select track, Alt+Click to jump playhead to start frame)
                                         let g_resp = ui.interact(
                                             g_rect,
                                             Id::new(("tl_aud_gutter", id)),
@@ -6569,6 +6652,9 @@ impl ClipatronApp {
                                         if g_resp.clicked() {
                                             self.selected_audio_id = Some(id);
                                             selected_audio_inputs_dirty = true;
+                                            if alt_held {
+                                                alt_seek_target = Some(s);
+                                            }
                                         }
                                         {
                                             let p = ui.painter();
@@ -6628,7 +6714,11 @@ impl ClipatronApp {
                                         if l_resp.hovered() {
                                             if let Some(hp) = hover_pos {
                                                 current_hover_secs = Some(x_to_time(t_rect, hp.x));
-                                                if is_paint {
+                                                if alt_held {
+                                                    ctx.set_cursor_icon(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
+                                                } else if is_paint {
                                                     ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
                                                 } else if (hp.x - x0).abs() <= 7.0
                                                     || (hp.x - x1).abs() <= 7.0
@@ -6644,7 +6734,11 @@ impl ClipatronApp {
                                             }
                                         }
 
-                                        if l_resp.drag_started() {
+                                        if l_resp.clicked() && alt_held {
+                                            self.selected_audio_id = Some(id);
+                                            selected_audio_inputs_dirty = true;
+                                            alt_seek_target = Some(s);
+                                        } else if l_resp.drag_started() && !alt_held {
                                             self.selected_audio_id = Some(id);
                                             selected_audio_inputs_dirty = true;
                                             if let Some(pos) = ctx
@@ -6763,11 +6857,17 @@ impl ClipatronApp {
                                             let name = self.overlays[idx].name.clone();
                                             let s = self.overlays[idx]
                                                 .start_secs
-                                                .unwrap_or(0.0)
+                                                .unwrap_or(self.trim_start_secs)
                                                 .clamp(0.0, duration);
+                                            let clip_e = if self.trim_end_secs > self.trim_start_secs
+                                            {
+                                                self.trim_end_secs
+                                            } else {
+                                                duration
+                                            };
                                             let e = self.overlays[idx]
                                                 .end_secs
-                                                .unwrap_or(duration)
+                                                .unwrap_or(clip_e)
                                                 .clamp((s + 0.05).min(duration), duration);
                                             let is_sel = self.selected_overlay_id == Some(id);
                                             let is_paint = self.timeline_paint_target
@@ -6802,6 +6902,9 @@ impl ClipatronApp {
                                                 self.selected_overlay_id = Some(id);
                                                 self.side_tab = SideTab::Images;
                                                 selected_overlay_inputs_dirty = true;
+                                                if alt_held {
+                                                    alt_seek_target = Some(s);
+                                                }
                                             }
                                             {
                                                 let p = ui.painter();
@@ -6866,7 +6969,11 @@ impl ClipatronApp {
                                                 if let Some(hp) = hover_pos {
                                                     current_hover_secs =
                                                         Some(x_to_time(t_rect, hp.x));
-                                                    if is_paint {
+                                                    if alt_held {
+                                                        ctx.set_cursor_icon(
+                                                            egui::CursorIcon::PointingHand,
+                                                        );
+                                                    } else if is_paint {
                                                         ctx.set_cursor_icon(
                                                             egui::CursorIcon::Crosshair,
                                                         );
@@ -6886,7 +6993,12 @@ impl ClipatronApp {
                                                 }
                                             }
 
-                                            if l_resp.drag_started() {
+                                            if l_resp.clicked() && alt_held {
+                                                self.selected_overlay_id = Some(id);
+                                                self.side_tab = SideTab::Images;
+                                                selected_overlay_inputs_dirty = true;
+                                                alt_seek_target = Some(s);
+                                            } else if l_resp.drag_started() && !alt_held {
                                                 self.selected_overlay_id = Some(id);
                                                 selected_overlay_inputs_dirty = true;
                                                 if let Some(pos) = ctx
@@ -7087,12 +7199,13 @@ impl ClipatronApp {
                                         if let Some(ext) =
                                             self.external_audios.iter_mut().find(|e| e.id == id)
                                         {
-                                            let (_, cur_e) = ext.resolved_timeline_span(duration);
+                                            let (_, cur_e) = ext.resolved_timeline_span(
+                                                self.trim_start_secs,
+                                                self.trim_end_secs,
+                                                duration,
+                                            );
                                             let ns = t.clamp(0.0, (cur_e - 0.05).max(0.0));
                                             ext.play_at_secs = Some(ns);
-                                            if ext.end_at_secs.is_none() {
-                                                ext.end_at_secs = Some(cur_e);
-                                            }
                                             selected_audio_inputs_dirty = true;
                                         }
                                     }
@@ -7100,7 +7213,8 @@ impl ClipatronApp {
                                         if let Some(ext) =
                                             self.external_audios.iter_mut().find(|e| e.id == id)
                                         {
-                                            let cur_s = ext.play_at_secs.unwrap_or(0.0);
+                                            let cur_s =
+                                                ext.play_at_secs.unwrap_or(self.trim_start_secs);
                                             let ne = t.clamp((cur_s + 0.05).min(duration), duration);
                                             ext.end_at_secs = Some(ne);
                                             selected_audio_inputs_dirty = true;
@@ -7137,7 +7251,13 @@ impl ClipatronApp {
                                         if let Some(ov) =
                                             self.overlays.iter_mut().find(|o| o.id == id)
                                         {
-                                            let cur_e = ov.end_secs.unwrap_or(duration);
+                                            let clip_e = if self.trim_end_secs > self.trim_start_secs
+                                            {
+                                                self.trim_end_secs
+                                            } else {
+                                                duration
+                                            };
+                                            let cur_e = ov.end_secs.unwrap_or(clip_e);
                                             let ns = t.clamp(0.0, (cur_e - 0.05).max(0.0));
                                             ov.start_secs = Some(ns);
                                             selected_overlay_inputs_dirty = true;
@@ -7147,7 +7267,8 @@ impl ClipatronApp {
                                         if let Some(ov) =
                                             self.overlays.iter_mut().find(|o| o.id == id)
                                         {
-                                            let cur_s = ov.start_secs.unwrap_or(0.0);
+                                            let cur_s =
+                                                ov.start_secs.unwrap_or(self.trim_start_secs);
                                             let ne = t.clamp((cur_s + 0.05).min(duration), duration);
                                             ov.end_secs = Some(ne);
                                             selected_overlay_inputs_dirty = true;
@@ -7280,6 +7401,12 @@ impl ClipatronApp {
                                 CornerRadius::same(3),
                                 Color32::from_rgba_unmultiplied(0, 216, 255, 130),
                             );
+                        }
+
+                        if let Some(target_secs) = alt_seek_target {
+                            let snapped = snap_to_exact_frame(target_secs, self.player.fps())
+                                .clamp(0.0, duration);
+                            self.player.seek_to(snapped, ctx);
                         }
 
                         self.hovered_seek_secs = current_hover_secs;
@@ -7661,13 +7788,51 @@ impl ClipatronApp {
                     } else {
                         self.player.position_secs()
                     };
+                    let clip_end = self.trim_end_secs;
                     let hover_pos = ctx.input(|i| i.pointer.hover_pos());
-                    let mut hovered_overlay_id: Option<u64> = None;
-                    if self.images_enabled {
+                    let interact_rect = vid_rect.expand(26.0).intersect(outer_rect);
+
+                    // Determine hover target: check selected overlay handles first, then overlay bodies
+                    enum ViewportHover {
+                        None,
+                        RotateHandle(u64),
+                        ResizeCorner(u64, Vec2),
+                        Body(u64),
+                    }
+                    let mut viewport_hover = ViewportHover::None;
+                    if self.images_enabled && !self.is_exporting() {
                         if let Some(hp) = hover_pos {
-                            if vid_rect.contains(hp) {
+                            // 1) Check selected overlay's rotate & corner resize handles first
+                            if let Some(sel_id) = self.selected_overlay_id {
+                                if let Some(ov) = self.overlays.iter().find(|o| {
+                                    o.id == sel_id && o.is_visible_at_in_clip(viewport_time, clip_end)
+                                }) {
+                                    let (lx, ty, dw, dh) =
+                                        ov.rect_in_canvas(vid_rect.width(), vid_rect.height());
+                                    let r = egui::Rect::from_min_size(
+                                        egui::pos2(vid_rect.left() + lx, vid_rect.top() + ty),
+                                        Vec2::new(dw, dh),
+                                    );
+                                    let rot_pos = overlay_rotate_handle_pos(r, ov.rotation_deg, 22.0);
+                                    if hp.distance(rot_pos) <= 11.0 {
+                                        viewport_hover = ViewportHover::RotateHandle(ov.id);
+                                    } else {
+                                        let corners = overlay_rotated_corners(r, ov.rotation_deg);
+                                        for c in corners {
+                                            if hp.distance(c) <= 10.0 {
+                                                viewport_hover =
+                                                    ViewportHover::ResizeCorner(ov.id, c - r.center());
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // 2) Otherwise hit-test visible overlay bodies front-to-back
+                            if matches!(viewport_hover, ViewportHover::None) && vid_rect.contains(hp)
+                            {
                                 for ov in self.overlays.iter().rev() {
-                                    if !ov.is_visible_at(viewport_time) {
+                                    if !ov.is_visible_at_in_clip(viewport_time, clip_end) {
                                         continue;
                                     }
                                     let (lx, ty, dw, dh) =
@@ -7676,17 +7841,26 @@ impl ClipatronApp {
                                         egui::pos2(vid_rect.left() + lx, vid_rect.top() + ty),
                                         Vec2::new(dw, dh),
                                     );
-                                    if r.contains(hp) {
-                                        hovered_overlay_id = Some(ov.id);
+                                    if point_in_rotated_rect(hp, r, ov.rotation_deg) {
+                                        viewport_hover = ViewportHover::Body(ov.id);
                                         break;
                                     }
                                 }
                             }
                         }
+                    }
 
+                    let hovered_overlay_id = match viewport_hover {
+                        ViewportHover::RotateHandle(id)
+                        | ViewportHover::ResizeCorner(id, _)
+                        | ViewportHover::Body(id) => Some(id),
+                        ViewportHover::None => None,
+                    };
+
+                    if self.images_enabled {
                         let clipped_painter = painter.with_clip_rect(vid_rect);
                         for ov in &self.overlays {
-                            if !ov.is_visible_at(viewport_time) {
+                            if !ov.is_visible_at_in_clip(viewport_time, clip_end) {
                                 continue;
                             }
                             if let Some(ov_tex) = self.overlay_textures.get(&ov.id) {
@@ -7697,32 +7871,13 @@ impl ClipatronApp {
                                     Vec2::new(dw, dh),
                                 );
                                 let alpha = (ov.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
-                                clipped_painter.image(
+                                paint_rotated_image(
+                                    &clipped_painter,
                                     ov_tex.id(),
                                     r,
-                                    uv,
+                                    ov.rotation_deg,
                                     Color32::from_white_alpha(alpha),
                                 );
-
-                                let is_active = self.dragging_overlay_id == Some(ov.id)
-                                    || (self.side_tab == SideTab::Images
-                                        && self.selected_overlay_id == Some(ov.id))
-                                    || hovered_overlay_id == Some(ov.id);
-                                if is_active && !self.is_exporting() {
-                                    let stroke_col = if self.dragging_overlay_id == Some(ov.id)
-                                        || self.selected_overlay_id == Some(ov.id)
-                                    {
-                                        theme::CYAN
-                                    } else {
-                                        Color32::from_rgba_unmultiplied(142, 240, 255, 175)
-                                    };
-                                    clipped_painter.rect_stroke(
-                                        r,
-                                        CornerRadius::ZERO,
-                                        Stroke::new(1.5_f32, stroke_col),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                }
                             }
                         }
                     }
@@ -7734,9 +7889,48 @@ impl ClipatronApp {
                         }
                     }
 
-                    // 5. Interactive hit-test & drag-to-move for image overlays and free-position text
+                    // 4b. Paint overlay selection outlines and interactive transform gizmos on top
+                    if self.images_enabled && !self.is_exporting() {
+                        for ov in &self.overlays {
+                            if !ov.is_visible_at_in_clip(viewport_time, clip_end) {
+                                continue;
+                            }
+                            let is_selected = self.dragging_overlay_id == Some(ov.id)
+                                || self.selected_overlay_id == Some(ov.id);
+                            let is_hovered = hovered_overlay_id == Some(ov.id);
+                            if !is_selected && !is_hovered {
+                                continue;
+                            }
+                            let (lx, ty, dw, dh) =
+                                ov.rect_in_canvas(vid_rect.width(), vid_rect.height());
+                            let r = egui::Rect::from_min_size(
+                                egui::pos2(vid_rect.left() + lx, vid_rect.top() + ty),
+                                Vec2::new(dw, dh),
+                            );
+                            let stroke_col = if is_selected {
+                                theme::CYAN
+                            } else {
+                                Color32::from_rgba_unmultiplied(142, 240, 255, 175)
+                            };
+                            paint_overlay_transform_gizmo(
+                                &painter,
+                                r,
+                                ov.rotation_deg,
+                                is_selected,
+                                stroke_col,
+                                22.0,
+                                5.0,
+                                5.5,
+                            );
+                        }
+                    }
+
+                    // 5. Interactive hit-test & drag-to-move/resize/rotate for image overlays and free-position text
                     let has_visible_images = self.images_enabled
-                        && self.overlays.iter().any(|o| o.is_visible_at(viewport_time));
+                        && self
+                            .overlays
+                            .iter()
+                            .any(|o| o.is_visible_at_in_clip(viewport_time, clip_end));
                     let can_drag_anything = !self.is_exporting()
                         && (has_visible_images
                             || (self.caption_preview_mode == CaptionMode::OnContent
@@ -7744,7 +7938,7 @@ impl ClipatronApp {
 
                     if can_drag_anything {
                         let drag_resp = ui.interact(
-                            vid_rect,
+                            interact_rect,
                             Id::new("video_overlay_drag_area"),
                             Sense::click_and_drag(),
                         );
@@ -7752,35 +7946,101 @@ impl ClipatronApp {
                         if drag_resp.drag_started() {
                             self.dragging_overlay_id = None;
                             self.dragging_free_text = false;
-                            if let Some(pos) = ctx.input(|i| i.pointer.press_origin().or_else(|| i.pointer.interact_pos())) {
-                                // Hit-test overlays front-to-back first
-                                let mut hit_ov: Option<(u64, f32, f32)> = None;
+                            if let Some(pos) = ctx.input(|i| {
+                                i.pointer.press_origin().or_else(|| i.pointer.interact_pos())
+                            }) {
+                                let mut hit_ov: Option<(u64, OverlayDragMode)> = None;
                                 if self.images_enabled {
-                                    for ov in self.overlays.iter().rev() {
-                                        if !ov.is_visible_at(viewport_time) {
-                                            continue;
+                                    // 1) Check selected overlay's rotate & resize handles first
+                                    if let Some(sel_id) = self.selected_overlay_id {
+                                        if let Some(ov) = self.overlays.iter().find(|o| {
+                                            o.id == sel_id
+                                                && o.is_visible_at_in_clip(viewport_time, clip_end)
+                                        }) {
+                                            let (lx, ty, dw, dh) = ov.rect_in_canvas(
+                                                vid_rect.width(),
+                                                vid_rect.height(),
+                                            );
+                                            let r = egui::Rect::from_min_size(
+                                                egui::pos2(
+                                                    vid_rect.left() + lx,
+                                                    vid_rect.top() + ty,
+                                                ),
+                                                Vec2::new(dw, dh),
+                                            );
+                                            let center = r.center();
+                                            let rot_pos =
+                                                overlay_rotate_handle_pos(r, ov.rotation_deg, 22.0);
+                                            if pos.distance(rot_pos) <= 11.0 {
+                                                hit_ov = Some((
+                                                    ov.id,
+                                                    OverlayDragMode::Rotate {
+                                                        orig_rot_deg: ov.rotation_deg,
+                                                        start_angle_rad: (pos - center).angle(),
+                                                    },
+                                                ));
+                                            } else {
+                                                let corners =
+                                                    overlay_rotated_corners(r, ov.rotation_deg);
+                                                if corners.iter().any(|c| pos.distance(*c) <= 10.0) {
+                                                    hit_ov = Some((
+                                                        ov.id,
+                                                        OverlayDragMode::Resize {
+                                                            orig_scale: ov.scale,
+                                                            orig_dist_px: (pos - center)
+                                                                .length()
+                                                                .max(4.0),
+                                                        },
+                                                    ));
+                                                }
+                                            }
                                         }
-                                        let (lx, ty, dw, dh) =
-                                            ov.rect_in_canvas(vid_rect.width(), vid_rect.height());
-                                        let r = egui::Rect::from_min_size(
-                                            egui::pos2(vid_rect.left() + lx, vid_rect.top() + ty),
-                                            Vec2::new(dw, dh),
-                                        );
-                                        if r.contains(pos) {
-                                            let norm_x = (pos.x - vid_rect.left()) / vid_rect.width().max(1.0);
-                                            let norm_y = (pos.y - vid_rect.top()) / vid_rect.height().max(1.0);
-                                            hit_ov = Some((ov.id, norm_x - ov.pos_x, norm_y - ov.pos_y));
-                                            break;
+                                    }
+
+                                    // 2) Otherwise hit-test visible overlay bodies front-to-back
+                                    if hit_ov.is_none() && vid_rect.contains(pos) {
+                                        for ov in self.overlays.iter().rev() {
+                                            if !ov.is_visible_at_in_clip(viewport_time, clip_end) {
+                                                continue;
+                                            }
+                                            let (lx, ty, dw, dh) = ov.rect_in_canvas(
+                                                vid_rect.width(),
+                                                vid_rect.height(),
+                                            );
+                                            let r = egui::Rect::from_min_size(
+                                                egui::pos2(
+                                                    vid_rect.left() + lx,
+                                                    vid_rect.top() + ty,
+                                                ),
+                                                Vec2::new(dw, dh),
+                                            );
+                                            if point_in_rotated_rect(pos, r, ov.rotation_deg) {
+                                                let norm_x = (pos.x - vid_rect.left())
+                                                    / vid_rect.width().max(1.0);
+                                                let norm_y = (pos.y - vid_rect.top())
+                                                    / vid_rect.height().max(1.0);
+                                                hit_ov = Some((
+                                                    ov.id,
+                                                    OverlayDragMode::Move {
+                                                        grab_offset: (
+                                                            norm_x - ov.pos_x,
+                                                            norm_y - ov.pos_y,
+                                                        ),
+                                                    },
+                                                ));
+                                                break;
+                                            }
                                         }
                                     }
                                 }
 
-                                if let Some((id, off_x, off_y)) = hit_ov {
+                                if let Some((id, mode)) = hit_ov {
                                     self.dragging_overlay_id = Some(id);
                                     self.selected_overlay_id = Some(id);
-                                    self.drag_grab_offset = (off_x, off_y);
+                                    self.overlay_drag_mode = mode;
                                 } else if self.caption_preview_mode == CaptionMode::OnContent
                                     && self.caption.free_position
+                                    && vid_rect.contains(pos)
                                 {
                                     self.dragging_free_text = true;
                                 }
@@ -7794,15 +8054,68 @@ impl ClipatronApp {
                                     let norm_y = (pos.y - vid_rect.top()) / vid_rect.height();
 
                                     if let Some(drag_id) = self.dragging_overlay_id {
+                                        let shift_held = ctx.input(|i| i.modifiers.shift);
                                         if let Some(ov) =
                                             self.overlays.iter_mut().find(|o| o.id == drag_id)
                                         {
-                                            ov.pos_x = (norm_x - self.drag_grab_offset.0)
-                                                .clamp(-0.25, 1.25);
-                                            ov.pos_y = (norm_y - self.drag_grab_offset.1)
-                                                .clamp(-0.25, 1.25);
+                                            let center = egui::pos2(
+                                                vid_rect.left() + ov.pos_x * vid_rect.width(),
+                                                vid_rect.top() + ov.pos_y * vid_rect.height(),
+                                            );
+                                            match self.overlay_drag_mode {
+                                                OverlayDragMode::Move { grab_offset } => {
+                                                    ov.pos_x = (norm_x - grab_offset.0)
+                                                        .clamp(-0.25, 1.25);
+                                                    ov.pos_y = (norm_y - grab_offset.1)
+                                                        .clamp(-0.25, 1.25);
+                                                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                                                }
+                                                OverlayDragMode::Resize {
+                                                    orig_scale,
+                                                    orig_dist_px,
+                                                } => {
+                                                    let cur_dist = (pos - center).length().max(2.0);
+                                                    ov.scale = (orig_scale
+                                                        * (cur_dist / orig_dist_px))
+                                                        .clamp(0.05, 2.5);
+                                                    ctx.set_cursor_icon(resize_cursor_for_delta(
+                                                        pos - center,
+                                                    ));
+                                                    paint_transform_hud_badge(
+                                                        &painter,
+                                                        pos + Vec2::new(14.0, -14.0),
+                                                        &format!("{:.0}%", ov.scale * 100.0),
+                                                    );
+                                                }
+                                                OverlayDragMode::Rotate {
+                                                    orig_rot_deg,
+                                                    start_angle_rad,
+                                                } => {
+                                                    let cur_angle = (pos - center).angle();
+                                                    let delta_deg =
+                                                        (cur_angle - start_angle_rad).to_degrees();
+                                                    let mut deg =
+                                                        normalize_deg_signed(orig_rot_deg + delta_deg);
+                                                    if shift_held {
+                                                        deg = normalize_deg_signed(
+                                                            (deg / 15.0).round() * 15.0,
+                                                        );
+                                                    }
+                                                    ov.rotation_deg = deg;
+                                                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                                                    let badge = if shift_held {
+                                                        format!("{:.0}° (snap)", ov.rotation_deg)
+                                                    } else {
+                                                        format!("{:.1}°", ov.rotation_deg)
+                                                    };
+                                                    paint_transform_hud_badge(
+                                                        &painter,
+                                                        pos + Vec2::new(14.0, -14.0),
+                                                        &badge,
+                                                    );
+                                                }
+                                            }
                                         }
-                                        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                                     } else if self.dragging_free_text {
                                         self.caption.pos_x = norm_x.clamp(0.0, 1.0);
                                         self.caption.pos_y = norm_y.clamp(0.0, 1.0);
@@ -7811,10 +8124,7 @@ impl ClipatronApp {
                                             + self.caption.pos_x * vid_rect.width();
                                         let cy = vid_rect.top()
                                             + self.caption.pos_y * vid_rect.height();
-                                        let cross = Stroke::new(
-                                            1.4_f32,
-                                            theme::CYAN,
-                                        );
+                                        let cross = Stroke::new(1.4_f32, theme::CYAN);
                                         painter.line_segment(
                                             [egui::pos2(cx - 10.0, cy), egui::pos2(cx + 10.0, cy)],
                                             cross,
@@ -7834,16 +8144,28 @@ impl ClipatronApp {
                             if let Some(ov_id) = hovered_overlay_id {
                                 self.selected_overlay_id = Some(ov_id);
                                 self.side_tab = SideTab::Images;
-                            } else {
+                            } else if hover_pos.is_some_and(|p| vid_rect.contains(p)) {
                                 self.player.toggle_play_pause(ctx);
                             }
                         } else if drag_resp.hovered() {
-                            if hovered_overlay_id.is_some() {
-                                ctx.set_cursor_icon(egui::CursorIcon::Grab);
-                            } else if self.caption_preview_mode == CaptionMode::OnContent
-                                && self.caption.free_position
-                            {
-                                ctx.set_cursor_icon(egui::CursorIcon::Move);
+                            match viewport_hover {
+                                ViewportHover::RotateHandle(_) => {
+                                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                                }
+                                ViewportHover::ResizeCorner(_, delta) => {
+                                    ctx.set_cursor_icon(resize_cursor_for_delta(delta));
+                                }
+                                ViewportHover::Body(_) => {
+                                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                                }
+                                ViewportHover::None => {
+                                    if self.caption_preview_mode == CaptionMode::OnContent
+                                        && self.caption.free_position
+                                        && hover_pos.is_some_and(|p| vid_rect.contains(p))
+                                    {
+                                        ctx.set_cursor_icon(egui::CursorIcon::Move);
+                                    }
+                                }
                             }
                         }
                     } else {
@@ -8776,8 +9098,13 @@ impl ClipatronApp {
         let disp_vid_h = (frame_size.y * scale).max(32.0);
         let total_disp_h = disp_banner_h + disp_vid_h;
 
+        enum BatchOverlayEdit {
+            Move(u64, f32, f32),
+            Resize(u64, f32),
+            Rotate(u64, f32),
+        }
         let mut next_free_text_pos: Option<(f32, f32)> = None;
-        let mut next_overlay_move: Option<(u64, f32, f32)> = None;
+        let mut next_overlay_edit: Option<BatchOverlayEdit> = None;
         let mut clicked_ov_id: Option<u64> = None;
 
         theme::well_frame().show(ui, |ui| {
@@ -8828,14 +9155,15 @@ impl ClipatronApp {
             paint_transparency_checkerboard(painter, vid_rect, 6.0);
             painter.image(frame_tex_id, vid_rect, uv, Color32::WHITE);
 
-            // 3) Image overlays
+            let active_sel = if self.batch_edit_per_item {
+                self.batch_selected_overlay_id
+            } else {
+                self.selected_overlay_id
+            };
+
+            // 3) Image overlays (with rotation support)
             if eff_img_enabled {
                 let clipped = painter.with_clip_rect(vid_rect);
-                let active_sel = if self.batch_edit_per_item {
-                    self.batch_selected_overlay_id
-                } else {
-                    self.selected_overlay_id
-                };
                 for ov in &eff_ovs_snapshot {
                     if !ov.enabled || ov.opacity <= 0.005 {
                         continue;
@@ -8848,15 +9176,13 @@ impl ClipatronApp {
                             Vec2::new(dw, dh),
                         );
                         let alpha = (ov.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
-                        clipped.image(tex.id(), r, uv, Color32::from_white_alpha(alpha));
-                        if active_sel == Some(ov.id) && !running {
-                            clipped.rect_stroke(
-                                r,
-                                CornerRadius::ZERO,
-                                Stroke::new(1.3_f32, theme::CYAN_BRIGHT),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
+                        paint_rotated_image(
+                            &clipped,
+                            tex.id(),
+                            r,
+                            ov.rotation_deg,
+                            Color32::from_white_alpha(alpha),
+                        );
                     }
                 }
             }
@@ -8875,7 +9201,7 @@ impl ClipatronApp {
                 egui::StrokeKind::Inside,
             );
 
-            // 5) Direct drag-to-move for images and free-position text!
+            // 4b) Transform gizmo on selected overlay
             let can_drag_img = !running
                 && eff_img_enabled
                 && eff_ovs_snapshot.iter().any(|o| o.enabled && o.opacity > 0.005)
@@ -8885,9 +9211,36 @@ impl ClipatronApp {
                 && eff_cap.free_position
                 && (!self.batch_edit_per_item || editing_custom_cap);
 
+            if can_drag_img {
+                if let Some(sel_id) = active_sel.or(self.batch_dragging_overlay_id) {
+                    if let Some(ov) = eff_ovs_snapshot
+                        .iter()
+                        .find(|o| o.id == sel_id && o.enabled && o.opacity > 0.005)
+                    {
+                        let (lx, ty, dw, dh) =
+                            ov.rect_in_canvas(vid_rect.width(), vid_rect.height());
+                        let r = egui::Rect::from_min_size(
+                            egui::pos2(vid_rect.left() + lx, vid_rect.top() + ty),
+                            Vec2::new(dw, dh),
+                        );
+                        paint_overlay_transform_gizmo(
+                            painter,
+                            r,
+                            ov.rotation_deg,
+                            true,
+                            theme::CYAN_BRIGHT,
+                            15.0,
+                            3.8,
+                            4.2,
+                        );
+                    }
+                }
+            }
+
+            // 5) Direct drag-to-move/resize/rotate for images and free-position text!
             if can_drag_img || can_drag_txt {
                 let drag_resp = ui.interact(
-                    vid_rect,
+                    vid_rect.expand(18.0).intersect(outer_rect.expand(12.0)),
                     Id::new(("batch_live_preview_drag", item_id)),
                     Sense::click_and_drag(),
                 );
@@ -8897,31 +9250,80 @@ impl ClipatronApp {
                     if let Some(pos) = ctx
                         .input(|i| i.pointer.press_origin().or_else(|| i.pointer.interact_pos()))
                     {
-                        let mut hit: Option<(u64, f32, f32)> = None;
+                        let mut hit: Option<(u64, OverlayDragMode)> = None;
                         if can_drag_img {
-                            for ov in eff_ovs_snapshot.iter().rev() {
-                                if !ov.enabled || ov.opacity <= 0.005 {
-                                    continue;
+                            // 1) Check selected overlay's rotate & corner resize handles first
+                            if let Some(sel_id) = active_sel {
+                                if let Some(ov) = eff_ovs_snapshot
+                                    .iter()
+                                    .find(|o| o.id == sel_id && o.enabled && o.opacity > 0.005)
+                                {
+                                    let (lx, ty, dw, dh) =
+                                        ov.rect_in_canvas(vid_rect.width(), vid_rect.height());
+                                    let r = egui::Rect::from_min_size(
+                                        egui::pos2(vid_rect.left() + lx, vid_rect.top() + ty),
+                                        Vec2::new(dw, dh),
+                                    );
+                                    let center = r.center();
+                                    let rot_pos =
+                                        overlay_rotate_handle_pos(r, ov.rotation_deg, 15.0);
+                                    if pos.distance(rot_pos) <= 9.0 {
+                                        hit = Some((
+                                            ov.id,
+                                            OverlayDragMode::Rotate {
+                                                orig_rot_deg: ov.rotation_deg,
+                                                start_angle_rad: (pos - center).angle(),
+                                            },
+                                        ));
+                                    } else {
+                                        let corners = overlay_rotated_corners(r, ov.rotation_deg);
+                                        if corners.iter().any(|c| pos.distance(*c) <= 8.0) {
+                                            hit = Some((
+                                                ov.id,
+                                                OverlayDragMode::Resize {
+                                                    orig_scale: ov.scale,
+                                                    orig_dist_px: (pos - center)
+                                                        .length()
+                                                        .max(4.0),
+                                                },
+                                            ));
+                                        }
+                                    }
                                 }
-                                let (lx, ty, dw, dh) =
-                                    ov.rect_in_canvas(vid_rect.width(), vid_rect.height());
-                                let r = egui::Rect::from_min_size(
-                                    egui::pos2(vid_rect.left() + lx, vid_rect.top() + ty),
-                                    Vec2::new(dw, dh),
-                                );
-                                if r.contains(pos) {
-                                    let nx = (pos.x - vid_rect.left()) / vid_rect.width().max(1.0);
-                                    let ny = (pos.y - vid_rect.top()) / vid_rect.height().max(1.0);
-                                    hit = Some((ov.id, nx - ov.pos_x, ny - ov.pos_y));
-                                    break;
+                            }
+                            // 2) Otherwise hit-test visible overlay bodies front-to-back
+                            if hit.is_none() && vid_rect.contains(pos) {
+                                for ov in eff_ovs_snapshot.iter().rev() {
+                                    if !ov.enabled || ov.opacity <= 0.005 {
+                                        continue;
+                                    }
+                                    let (lx, ty, dw, dh) =
+                                        ov.rect_in_canvas(vid_rect.width(), vid_rect.height());
+                                    let r = egui::Rect::from_min_size(
+                                        egui::pos2(vid_rect.left() + lx, vid_rect.top() + ty),
+                                        Vec2::new(dw, dh),
+                                    );
+                                    if point_in_rotated_rect(pos, r, ov.rotation_deg) {
+                                        let nx =
+                                            (pos.x - vid_rect.left()) / vid_rect.width().max(1.0);
+                                        let ny =
+                                            (pos.y - vid_rect.top()) / vid_rect.height().max(1.0);
+                                        hit = Some((
+                                            ov.id,
+                                            OverlayDragMode::Move {
+                                                grab_offset: (nx - ov.pos_x, ny - ov.pos_y),
+                                            },
+                                        ));
+                                        break;
+                                    }
                                 }
                             }
                         }
-                        if let Some((oid, ox, oy)) = hit {
+                        if let Some((oid, mode)) = hit {
                             self.batch_dragging_overlay_id = Some(oid);
-                            self.batch_drag_grab_offset = (ox, oy);
+                            self.batch_overlay_drag_mode = mode;
                             clicked_ov_id = Some(oid);
-                        } else if can_drag_txt {
+                        } else if can_drag_txt && vid_rect.contains(pos) {
                             self.batch_dragging_free_text = true;
                         }
                     }
@@ -8931,12 +9333,50 @@ impl ClipatronApp {
                         let nx = (pos.x - vid_rect.left()) / vid_rect.width().max(1.0);
                         let ny = (pos.y - vid_rect.top()) / vid_rect.height().max(1.0);
                         if let Some(oid) = self.batch_dragging_overlay_id {
-                            let (ox, oy) = self.batch_drag_grab_offset;
-                            next_overlay_move = Some((
-                                oid,
-                                (nx - ox).clamp(-0.25, 1.25),
-                                (ny - oy).clamp(-0.25, 1.25),
-                            ));
+                            if let Some(ov) = eff_ovs_snapshot.iter().find(|o| o.id == oid) {
+                                let center = egui::pos2(
+                                    vid_rect.left() + ov.pos_x * vid_rect.width(),
+                                    vid_rect.top() + ov.pos_y * vid_rect.height(),
+                                );
+                                match self.batch_overlay_drag_mode {
+                                    OverlayDragMode::Move { grab_offset } => {
+                                        next_overlay_edit = Some(BatchOverlayEdit::Move(
+                                            oid,
+                                            (nx - grab_offset.0).clamp(-0.25, 1.25),
+                                            (ny - grab_offset.1).clamp(-0.25, 1.25),
+                                        ));
+                                        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                                    }
+                                    OverlayDragMode::Resize {
+                                        orig_scale,
+                                        orig_dist_px,
+                                    } => {
+                                        let cur_dist = (pos - center).length().max(2.0);
+                                        let new_scale = (orig_scale * (cur_dist / orig_dist_px))
+                                            .clamp(0.05, 2.5);
+                                        next_overlay_edit =
+                                            Some(BatchOverlayEdit::Resize(oid, new_scale));
+                                        ctx.set_cursor_icon(resize_cursor_for_delta(pos - center));
+                                    }
+                                    OverlayDragMode::Rotate {
+                                        orig_rot_deg,
+                                        start_angle_rad,
+                                    } => {
+                                        let shift_held = ctx.input(|i| i.modifiers.shift);
+                                        let cur_angle = (pos - center).angle();
+                                        let delta_deg = (cur_angle - start_angle_rad).to_degrees();
+                                        let mut deg =
+                                            normalize_deg_signed(orig_rot_deg + delta_deg);
+                                        if shift_held {
+                                            deg =
+                                                normalize_deg_signed((deg / 15.0).round() * 15.0);
+                                        }
+                                        next_overlay_edit =
+                                            Some(BatchOverlayEdit::Rotate(oid, deg));
+                                        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                                    }
+                                }
+                            }
                         } else if self.batch_dragging_free_text {
                             next_free_text_pos = Some((nx.clamp(0.0, 1.0), ny.clamp(0.0, 1.0)));
                         }
@@ -8956,17 +9396,32 @@ impl ClipatronApp {
                 self.selected_overlay_id = Some(oid);
             }
         }
-        if let Some((oid, nx, ny)) = next_overlay_move {
+        if let Some(edit) = next_overlay_edit {
+            let apply = |ov: &mut ImageOverlay, edit: &BatchOverlayEdit| match *edit {
+                BatchOverlayEdit::Move(_, nx, ny) => {
+                    ov.pos_x = nx;
+                    ov.pos_y = ny;
+                }
+                BatchOverlayEdit::Resize(_, sc) => {
+                    ov.scale = sc;
+                }
+                BatchOverlayEdit::Rotate(_, deg) => {
+                    ov.rotation_deg = deg;
+                }
+            };
+            let target_id = match edit {
+                BatchOverlayEdit::Move(id, _, _)
+                | BatchOverlayEdit::Resize(id, _)
+                | BatchOverlayEdit::Rotate(id, _) => id,
+            };
             if self.batch_edit_per_item {
                 if let Some((_, ovs)) = &mut self.batch_items[item_idx].custom_overlays {
-                    if let Some(ov) = ovs.iter_mut().find(|o| o.id == oid) {
-                        ov.pos_x = nx;
-                        ov.pos_y = ny;
+                    if let Some(ov) = ovs.iter_mut().find(|o| o.id == target_id) {
+                        apply(ov, &edit);
                     }
                 }
-            } else if let Some(ov) = self.overlays.iter_mut().find(|o| o.id == oid) {
-                ov.pos_x = nx;
-                ov.pos_y = ny;
+            } else if let Some(ov) = self.overlays.iter_mut().find(|o| o.id == target_id) {
+                apply(ov, &edit);
             }
         }
         if let Some((nx, ny)) = next_free_text_pos {
@@ -12175,4 +12630,197 @@ where
         });
     }
     rx
+}
+
+fn snap_to_exact_frame(secs: f64, fps: f64) -> f64 {
+    let fps = if fps.is_finite() && fps > 0.1 {
+        fps
+    } else {
+        30.0
+    };
+    ((secs.max(0.0) * fps).round() / fps).max(0.0)
+}
+
+fn normalize_deg_signed(deg: f32) -> f32 {
+    let mut d = ((deg + 180.0).rem_euclid(360.0)) - 180.0;
+    if d <= -180.0 {
+        d += 360.0;
+    }
+    if d.abs() < 1e-4 {
+        0.0
+    } else {
+        d
+    }
+}
+
+fn rotate_vec2(v: Vec2, rad: f32) -> Vec2 {
+    let (s, c) = rad.sin_cos();
+    Vec2::new(v.x * c - v.y * s, v.x * s + v.y * c)
+}
+
+fn overlay_rotated_corners(rect: egui::Rect, rotation_deg: f32) -> [egui::Pos2; 4] {
+    let center = rect.center();
+    let rad = rotation_deg.to_radians();
+    let hw = rect.width() * 0.5;
+    let hh = rect.height() * 0.5;
+    let local = [
+        Vec2::new(-hw, -hh),
+        Vec2::new(hw, -hh),
+        Vec2::new(hw, hh),
+        Vec2::new(-hw, hh),
+    ];
+    [
+        center + rotate_vec2(local[0], rad),
+        center + rotate_vec2(local[1], rad),
+        center + rotate_vec2(local[2], rad),
+        center + rotate_vec2(local[3], rad),
+    ]
+}
+
+fn overlay_rotate_handle_pos(rect: egui::Rect, rotation_deg: f32, stem_px: f32) -> egui::Pos2 {
+    let center = rect.center();
+    let rad = rotation_deg.to_radians();
+    let top_off = Vec2::new(0.0, -(rect.height() * 0.5 + stem_px));
+    center + rotate_vec2(top_off, rad)
+}
+
+fn point_in_rotated_rect(pt: egui::Pos2, rect: egui::Rect, rotation_deg: f32) -> bool {
+    let local = rotate_vec2(pt - rect.center(), -rotation_deg.to_radians());
+    local.x.abs() <= rect.width() * 0.5 && local.y.abs() <= rect.height() * 0.5
+}
+
+fn paint_rotated_image(
+    painter: &egui::Painter,
+    tex_id: egui::TextureId,
+    rect: egui::Rect,
+    rotation_deg: f32,
+    tint: Color32,
+) {
+    if rotation_deg.abs() < 0.01 {
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        painter.image(tex_id, rect, uv, tint);
+        return;
+    }
+    let corners = overlay_rotated_corners(rect, rotation_deg);
+    let uvs = [
+        egui::pos2(0.0, 0.0),
+        egui::pos2(1.0, 0.0),
+        egui::pos2(1.0, 1.0),
+        egui::pos2(0.0, 1.0),
+    ];
+    let mut mesh = egui::Mesh::with_texture(tex_id);
+    for i in 0..4 {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: corners[i],
+            uv: uvs[i],
+            color: tint,
+        });
+    }
+    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_overlay_transform_gizmo(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    rotation_deg: f32,
+    show_handles: bool,
+    stroke_col: Color32,
+    stem_px: f32,
+    corner_r: f32,
+    rot_r: f32,
+) {
+    let corners = overlay_rotated_corners(rect, rotation_deg);
+    let outline = Stroke::new(1.5_f32, stroke_col);
+    for i in 0..4 {
+        painter.line_segment([corners[i], corners[(i + 1) % 4]], outline);
+    }
+    if !show_handles {
+        return;
+    }
+
+    // Top-center stem + rotate handle
+    let top_mid = egui::pos2(
+        (corners[0].x + corners[1].x) * 0.5,
+        (corners[0].y + corners[1].y) * 0.5,
+    );
+    let rot_pos = overlay_rotate_handle_pos(rect, rotation_deg, stem_px);
+    painter.line_segment([top_mid, rot_pos], Stroke::new(1.4_f32, stroke_col));
+    painter.circle(
+        rot_pos,
+        rot_r,
+        theme::BG_PANEL,
+        Stroke::new(1.6_f32, theme::CYAN_BRIGHT),
+    );
+    painter.circle_filled(rot_pos, (rot_r * 0.35).max(1.5), theme::CYAN_BRIGHT);
+
+    // 4 corner resize handles
+    for c in corners {
+        let hrect = egui::Rect::from_center_size(c, Vec2::splat(corner_r * 2.0));
+        painter.rect(
+            hrect,
+            CornerRadius::same(2),
+            theme::BG_PANEL,
+            Stroke::new(1.6_f32, stroke_col),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+fn resize_cursor_for_delta(delta: Vec2) -> egui::CursorIcon {
+    let deg = delta.angle().to_degrees().rem_euclid(180.0);
+    if !(22.5..157.5).contains(&deg) {
+        egui::CursorIcon::ResizeHorizontal
+    } else if deg < 67.5 {
+        egui::CursorIcon::ResizeNwSe
+    } else if deg < 112.5 {
+        egui::CursorIcon::ResizeVertical
+    } else {
+        egui::CursorIcon::ResizeNeSw
+    }
+}
+
+fn paint_transform_hud_badge(painter: &egui::Painter, pos: egui::Pos2, text: &str) {
+    let font = egui::FontId::monospace(10.5);
+    let galley = painter.layout_no_wrap(text.to_string(), font, theme::CYAN_BRIGHT);
+    let pad = Vec2::new(6.0, 3.0);
+    let bg_rect = egui::Rect::from_min_size(pos, galley.size() + pad * 2.0);
+    painter.rect(
+        bg_rect,
+        CornerRadius::same(3),
+        Color32::from_rgba_unmultiplied(9, 14, 24, 232),
+        Stroke::new(1.0_f32, theme::CYAN),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(bg_rect.min + pad, galley, theme::CYAN_BRIGHT);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snaps_timeline_jump_to_exact_video_frame_boundary() {
+        let fps = 30.0;
+        let snapped = snap_to_exact_frame(1.01, fps);
+        assert!((snapped - (30.0 / 30.0)).abs() < 1e-9);
+        let snapped2 = snap_to_exact_frame(1.03, fps);
+        assert!((snapped2 - (31.0 / 30.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rotated_rect_hit_test_and_angle_normalization_work() {
+        let r = egui::Rect::from_center_size(egui::pos2(100.0, 100.0), Vec2::new(80.0, 20.0));
+        // Unrotated: (130, 100) is inside, (100, 130) is outside
+        assert!(point_in_rotated_rect(egui::pos2(130.0, 100.0), r, 0.0));
+        assert!(!point_in_rotated_rect(egui::pos2(100.0, 130.0), r, 0.0));
+        // Rotated 90 degrees: (100, 130) is inside, (130, 100) is outside
+        assert!(point_in_rotated_rect(egui::pos2(100.0, 130.0), r, 90.0));
+        assert!(!point_in_rotated_rect(egui::pos2(130.0, 100.0), r, 90.0));
+
+        assert!((normalize_deg_signed(270.0) - (-90.0)).abs() < 1e-4);
+        assert!((normalize_deg_signed(-270.0) - 90.0).abs() < 1e-4);
+        assert!((normalize_deg_signed(180.0) - 180.0).abs() < 1e-4);
+    }
 }

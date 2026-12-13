@@ -108,6 +108,7 @@ impl PlaybackSession {
         start_secs: f64,
         audio_track: Option<usize>,
         external_audios: &[ExternalAudioConfig],
+        clip_bounds: Option<(f64, f64)>,
         subtitle_track: Option<usize>,
         stream_handle: Option<&OutputStreamHandle>,
         effective_volume: f32,
@@ -209,10 +210,15 @@ impl PlaybackSession {
             ext_dur: Option<f64>,
             delay_ms: u64,
         }
+        let (default_clip_start, default_clip_end) =
+            clip_bounds.unwrap_or((0.0, info.duration_secs));
         let mut live_exts: Vec<LiveExtAudio<'_>> = Vec::new();
         for ext in &enabled_exts {
-            let track_start = ext.play_at_secs.unwrap_or(0.0).max(0.0);
-            if let Some(track_end) = ext.end_at_secs {
+            let track_start = ext.play_at_secs.unwrap_or(default_clip_start).max(0.0);
+            let effective_end = ext.end_at_secs.or_else(|| {
+                (default_clip_end > 0.0).then_some(default_clip_end)
+            });
+            if let Some(track_end) = effective_end {
                 if track_end <= start_secs + 0.005 || track_end <= track_start + 0.005 {
                     continue;
                 }
@@ -220,7 +226,7 @@ impl PlaybackSession {
             let ov_start = track_start.max(start_secs);
             let pre_elapsed = (ov_start - track_start).max(0.0);
             let ext_ts = (ext.offset_secs + pre_elapsed).max(0.0);
-            let ext_dur = ext.end_at_secs.map(|e| (e - ov_start).max(0.05));
+            let ext_dur = effective_end.map(|e| (e - ov_start).max(0.05));
             let delay_ms = ((ov_start - start_secs).max(0.0) * 1000.0).round() as u64;
             live_exts.push(LiveExtAudio {
                 ext,
@@ -676,6 +682,7 @@ pub struct VideoPlayer {
 
     selected_audio_track: Option<usize>,
     external_audios: Vec<ExternalAudioConfig>,
+    clip_bounds: Option<(f64, f64)>,
     selected_subtitle_track: Option<usize>,
 
     texture: Option<TextureHandle>,
@@ -731,6 +738,7 @@ impl VideoPlayer {
             thumb_h: 136,
             selected_audio_track: None,
             external_audios: Vec::new(),
+            clip_bounds: None,
             selected_subtitle_track: None,
             texture: None,
             session: None,
@@ -940,6 +948,16 @@ impl VideoPlayer {
         }
     }
 
+    pub fn set_clip_bounds(&mut self, start_secs: f64, end_secs: f64) {
+        let next = Some((start_secs, end_secs));
+        if self.clip_bounds != next {
+            self.clip_bounds = next;
+            if !self.external_audios.is_empty() && !self.playing {
+                self.session_desynced_by_step = true;
+            }
+        }
+    }
+
     pub fn set_external_audios(
         &mut self,
         exts: Vec<ExternalAudioConfig>,
@@ -1082,6 +1100,7 @@ impl VideoPlayer {
                         start_ts,
                         None,
                         &[],
+                        None,
                         self.selected_subtitle_track,
                         None,
                         0.0,
@@ -1246,6 +1265,7 @@ impl VideoPlayer {
             start_secs,
             self.selected_audio_track,
             &self.external_audios,
+            self.clip_bounds,
             self.selected_subtitle_track,
             self.audio_handle.as_ref(),
             self.effective_volume(),
@@ -1779,7 +1799,7 @@ mod tests {
 
         // Live streaming session forward step check (verifies pull_next_frame advances frame-by-frame)
         let mut session =
-            PlaybackSession::start(&info, pw, ph, 0.5, None, &[], Some(0), None, 0.0, true)
+            PlaybackSession::start(&info, pw, ph, 0.5, None, &[], None, Some(0), None, 0.0, true)
                 .expect("start stepper session");
         let f1 = session
             .pull_next_frame(Duration::from_secs(2))
