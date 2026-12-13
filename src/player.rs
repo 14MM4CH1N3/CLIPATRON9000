@@ -3,7 +3,7 @@ use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -334,9 +334,124 @@ impl Drop for PlaybackSession {
     }
 }
 
+struct ScrubRequest {
+    generation: u64,
+    info: MediaInfo,
+    ts_secs: f64,
+    preview_w: u32,
+    preview_h: u32,
+    subtitle_track: Option<usize>,
+    fast_scrub: bool,
+    ctx: egui::Context,
+}
+
 struct ScrubResult {
     generation: u64,
+    fast_scrub: bool,
     result: Result<DecodedFrame, String>,
+}
+
+struct ScrubSlot {
+    pending: Option<ScrubRequest>,
+    shutdown: bool,
+}
+
+/// Single-flight background frame decoder that coalesces rapid scrub drags so only
+/// the latest requested timestamp is decoded without spawning competing FFmpeg jobs.
+struct ScrubWorker {
+    slot: Arc<(Mutex<ScrubSlot>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ScrubWorker {
+    fn new(tx: mpsc::Sender<ScrubResult>) -> Self {
+        let slot = Arc::new((
+            Mutex::new(ScrubSlot {
+                pending: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_slot = Arc::clone(&slot);
+        let thread = thread::spawn(move || {
+            let (lock, cvar) = &*worker_slot;
+            loop {
+                let req = {
+                    let mut guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                    while guard.pending.is_none() && !guard.shutdown {
+                        guard = match cvar.wait(guard) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    if guard.shutdown {
+                        break;
+                    }
+                    guard.pending.take()
+                };
+
+                if let Some(req) = req {
+                    // During fast live scrubbing, skip heavy libass subtitle burn-in so
+                    // dragging stays ultra-responsive; full subtitles render on release.
+                    let sub = if req.fast_scrub {
+                        None
+                    } else {
+                        req.subtitle_track
+                    };
+                    let result = extract_single_frame(
+                        &req.info,
+                        req.ts_secs,
+                        req.preview_w,
+                        req.preview_h,
+                        sub,
+                    );
+                    let _ = tx.send(ScrubResult {
+                        generation: req.generation,
+                        fast_scrub: req.fast_scrub,
+                        result,
+                    });
+                    req.ctx.request_repaint();
+                }
+            }
+        });
+
+        Self {
+            slot,
+            thread: Some(thread),
+        }
+    }
+
+    fn submit(&self, req: ScrubRequest) {
+        let (lock, cvar) = &*self.slot;
+        if let Ok(mut guard) = lock.lock() {
+            guard.pending = Some(req);
+            cvar.notify_one();
+        }
+    }
+
+    fn clear_pending(&self) {
+        let (lock, _) = &*self.slot;
+        if let Ok(mut guard) = lock.lock() {
+            guard.pending = None;
+        }
+    }
+}
+
+impl Drop for ScrubWorker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.slot;
+        if let Ok(mut guard) = lock.lock() {
+            guard.shutdown = true;
+            guard.pending = None;
+            cvar.notify_all();
+        }
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 pub struct VideoPlayer {
@@ -366,8 +481,9 @@ pub struct VideoPlayer {
     muted: bool,
 
     scrub_generation: u64,
+    last_scrub_ts: Option<f64>,
     scrub_rx: mpsc::Receiver<ScrubResult>,
-    scrub_tx: mpsc::Sender<ScrubResult>,
+    scrub_worker: ScrubWorker,
 
     last_error: Option<String>,
 }
@@ -379,6 +495,7 @@ impl VideoPlayer {
             Err(_) => (None, None),
         };
         let (scrub_tx, scrub_rx) = mpsc::channel();
+        let scrub_worker = ScrubWorker::new(scrub_tx);
 
         Self {
             info: None,
@@ -400,8 +517,9 @@ impl VideoPlayer {
             volume: 0.8,
             muted: false,
             scrub_generation: 0,
+            last_scrub_ts: None,
             scrub_rx,
-            scrub_tx,
+            scrub_worker,
             last_error: None,
         }
     }
@@ -512,7 +630,9 @@ impl VideoPlayer {
         self.clock_origin = None;
         self.clock_base_secs = 0.0;
         self.current_pos_secs = 0.0;
+        self.last_scrub_ts = None;
         self.scrub_generation = self.scrub_generation.wrapping_add(1);
+        self.scrub_worker.clear_pending();
     }
 
     pub fn set_audio_track(&mut self, track: Option<usize>, ctx: &egui::Context) {
@@ -720,6 +840,32 @@ impl VideoPlayer {
         self.request_preview_frame(decode_ts, ctx);
     }
 
+    /// Request a live video frame preview while actively dragging the timeline scrubber.
+    /// Coalesces rapid drags onto a single background worker so the viewport stays smooth.
+    pub fn preview_scrub(&mut self, target_secs: f64, ctx: &egui::Context) {
+        if !self.has_media() {
+            return;
+        }
+        let duration = self.duration_secs();
+        let clamped = if duration > 0.0 {
+            target_secs.clamp(0.0, (duration - 0.01).max(0.0))
+        } else {
+            target_secs.max(0.0)
+        };
+        if let Some(prev) = self.last_scrub_ts {
+            if (clamped - prev).abs() < 0.02 {
+                return;
+            }
+        }
+        self.last_scrub_ts = Some(clamped);
+        self.current_pos_secs = clamped;
+        self.clock_base_secs = clamped;
+        self.session = None;
+        self.session_desynced_by_step = true;
+        self.clear_history();
+        self.request_preview_frame_mode(clamped, true, ctx);
+    }
+
     pub fn seek_to(&mut self, target_secs: f64, ctx: &egui::Context) {
         if !self.has_media() {
             return;
@@ -730,6 +876,7 @@ impl VideoPlayer {
         } else {
             target_secs.max(0.0)
         };
+        self.last_scrub_ts = None;
         self.current_pos_secs = clamped;
         self.clock_base_secs = clamped;
         self.clear_history();
@@ -778,7 +925,9 @@ impl VideoPlayer {
         self.session = None;
         self.session_desynced_by_step = false;
         self.clear_history();
+        self.last_scrub_ts = None;
         self.scrub_generation = self.scrub_generation.wrapping_add(1);
+        self.scrub_worker.clear_pending();
 
         match PlaybackSession::start(
             &info,
@@ -807,40 +956,56 @@ impl VideoPlayer {
     }
 
     fn request_preview_frame(&mut self, ts_secs: f64, ctx: &egui::Context) {
+        self.request_preview_frame_mode(ts_secs, false, ctx);
+    }
+
+    fn request_preview_frame_mode(
+        &mut self,
+        ts_secs: f64,
+        fast_scrub: bool,
+        ctx: &egui::Context,
+    ) {
         let Some(info) = self.info.clone() else {
             return;
         };
-        self.scrub_generation = self.scrub_generation.wrapping_add(1);
+        // Fast live scrubbing shares the current generation so every decoded frame renders
+        // immediately as you drag, while explicit seeks/plays bump generation to discard stale frames.
+        if !fast_scrub {
+            self.scrub_generation = self.scrub_generation.wrapping_add(1);
+        }
         let generation = self.scrub_generation;
-        let pw = self.preview_w;
-        let ph = self.preview_h;
-        let subtitle_track = self.selected_subtitle_track;
-        let tx = self.scrub_tx.clone();
-        let ctx_clone = ctx.clone();
-
-        thread::spawn(move || {
-            let result = extract_single_frame(&info, ts_secs, pw, ph, subtitle_track);
-            let _ = tx.send(ScrubResult { generation, result });
-            ctx_clone.request_repaint();
+        self.scrub_worker.submit(ScrubRequest {
+            generation,
+            info,
+            ts_secs,
+            preview_w: self.preview_w,
+            preview_h: self.preview_h,
+            subtitle_track: self.selected_subtitle_track,
+            fast_scrub,
+            ctx: ctx.clone(),
         });
     }
 
     pub fn tick(&mut self, ctx: &egui::Context) {
         // Apply any finished single-frame scrub or backward-step previews
-        let mut latest_scrub: Option<Result<DecodedFrame, String>> = None;
+        let mut latest_scrub: Option<(bool, Result<DecodedFrame, String>)> = None;
         while let Ok(res) = self.scrub_rx.try_recv() {
             if res.generation == self.scrub_generation {
-                latest_scrub = Some(res.result);
+                latest_scrub = Some((res.fast_scrub, res.result));
             }
         }
-        if let Some(outcome) = latest_scrub {
+        if let Some((fast_scrub, outcome)) = latest_scrub {
             match outcome {
                 Ok(frame) => {
                     self.upload_frame(ctx, &frame);
-                    self.push_history(frame);
+                    if !fast_scrub {
+                        self.push_history(frame);
+                    }
                 }
                 Err(err) => {
-                    self.last_error = Some(err);
+                    if !fast_scrub {
+                        self.last_error = Some(err);
+                    }
                 }
             }
         }

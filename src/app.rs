@@ -52,6 +52,7 @@ pub struct ClipatronApp {
     player: VideoPlayer,
     scrubbing: bool,
     scrub_value: f64,
+    was_playing_before_scrub: bool,
 
     // Trim state
     trim_start_secs: f64,
@@ -116,6 +117,7 @@ impl ClipatronApp {
             player: VideoPlayer::new(),
             scrubbing: false,
             scrub_value: 0.0,
+            was_playing_before_scrub: false,
             trim_start_secs: 0.0,
             trim_end_secs: 0.0,
             trim_start_input: "00:00.000".to_string(),
@@ -1650,16 +1652,41 @@ impl ClipatronApp {
                             slider_rect = Some(slider_resp.rect);
 
                             if slider_resp.drag_started() {
+                                self.was_playing_before_scrub = self.player.is_playing();
+                                if self.was_playing_before_scrub {
+                                    self.player.pause();
+                                }
                                 self.scrubbing = true;
                                 self.scrub_value = slider_val;
+                                self.player.preview_scrub(slider_val, ctx);
                             } else if slider_resp.dragged() {
                                 self.scrubbing = true;
                                 self.scrub_value = slider_val;
+                                self.player.preview_scrub(slider_val, ctx);
                             } else if slider_resp.drag_stopped() {
                                 self.scrubbing = false;
+                                let resume = self.was_playing_before_scrub;
+                                self.was_playing_before_scrub = false;
                                 self.player.seek_to(slider_val, ctx);
+                                if resume {
+                                    self.player.play(ctx);
+                                }
                             } else if slider_resp.changed() {
                                 self.player.seek_to(slider_val, ctx);
+                            }
+
+                            if has_media && duration > 0.0 && slider_resp.hovered() {
+                                if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
+                                    let rect = slider_resp.rect;
+                                    if rect.width() > 0.0 {
+                                        let ratio = ((pos.x - rect.left()) / rect.width())
+                                            .clamp(0.0, 1.0) as f64;
+                                        let hover_secs = ratio * duration;
+                                        slider_resp.on_hover_ui_at_pointer(|ui| {
+                                            ui.monospace(format_timestamp(hover_secs, true));
+                                        });
+                                    }
+                                }
                             }
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
