@@ -2,10 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ab_glyph::{point, Font, FontVec, GlyphId, PxScale, ScaleFont};
-use image::{Rgba, RgbaImage};
+use image::{ImageFormat, Rgba, RgbaImage};
 
 const FONT_CONDENSED_BOLD: &[u8] = include_bytes!("../assets/fonts/NotoSans-CondensedBold.ttf");
 const FONT_IMPACT_BLACK: &[u8] = include_bytes!("../assets/fonts/NotoSans-CondensedBlack.ttf");
@@ -13,9 +13,224 @@ const FONT_MODERN_BOLD: &[u8] = include_bytes!("../assets/fonts/NotoSans-Bold.tt
 const FONT_CLASSIC_SERIF: &[u8] = include_bytes!("../assets/fonts/Caladea-Bold.ttf");
 const FONT_EMOJI_FALLBACK: &[u8] = include_bytes!("../assets/fonts/NotoEmoji-Regular.ttf");
 const FONT_SYMBOLS_FALLBACK: &[u8] = include_bytes!("../assets/fonts/NotoSansSymbols2-Regular.ttf");
+const NOTO_3D_EMOJI_PACK: &[u8] = include_bytes!("../assets/fonts/noto-3d-emoji.pack");
 
 static EMOJI_FONT_VEC: OnceLock<FontVec> = OnceLock::new();
 static SYMBOLS_FONT_VEC: OnceLock<FontVec> = OnceLock::new();
+static NOTO_3D_ATLAS: OnceLock<Noto3dEmojiAtlas> = OnceLock::new();
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EmojiStyle {
+    Color3D,
+    Monochrome,
+}
+
+impl EmojiStyle {
+    pub fn label(self) -> &'static str {
+        match self {
+            EmojiStyle::Color3D => "3D Color",
+            EmojiStyle::Monochrome => "Monochrome",
+        }
+    }
+}
+
+struct Noto3dEmojiAtlas {
+    /// Canonical FE0F-stripped Unicode codepoint sequence -> (glyph_idx, requires_fe0f).
+    sequences: HashMap<Vec<u32>, (u16, bool)>,
+    max_seq_len: usize,
+    glyph_offsets: Vec<(u32, u32)>,
+    decoded_cache: Mutex<HashMap<u16, Arc<RgbaImage>>>,
+}
+
+impl Noto3dEmojiAtlas {
+    fn load() -> Self {
+        let data = NOTO_3D_EMOJI_PACK;
+        assert!(
+            data.len() >= 20 && &data[0..4] == b"N3DE",
+            "embedded noto-3d-emoji.pack header is invalid"
+        );
+        let read_u32 = |off: usize| -> u32 {
+            u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+        };
+        let read_u16 = |off: usize| -> u16 { u16::from_le_bytes([data[off], data[off + 1]]) };
+
+        let _version = read_u32(4);
+        let glyph_count = read_u32(8) as usize;
+        let seq_count = read_u32(12) as usize;
+        let _emoji_px = read_u32(16);
+
+        let mut pos = 20usize;
+        let mut sequences = HashMap::with_capacity(seq_count);
+        let mut max_seq_len = 1usize;
+        for _ in 0..seq_count {
+            let glyph_idx = read_u16(pos);
+            let len = data[pos + 2] as usize;
+            let flags = data[pos + 3];
+            pos += 4;
+            let mut cps = Vec::with_capacity(len);
+            for _ in 0..len {
+                cps.push(read_u32(pos));
+                pos += 4;
+            }
+            max_seq_len = max_seq_len.max(len);
+            sequences.insert(cps, (glyph_idx, (flags & 1) != 0));
+        }
+
+        let mut glyph_offsets = Vec::with_capacity(glyph_count);
+        for _ in 0..glyph_count {
+            let off = read_u32(pos);
+            let len = read_u32(pos + 4);
+            pos += 8;
+            glyph_offsets.push((off, len));
+        }
+
+        Self {
+            sequences,
+            max_seq_len,
+            glyph_offsets,
+            decoded_cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn decode_glyph(&self, glyph_idx: u16) -> Option<Arc<RgbaImage>> {
+        if let Ok(cache) = self.decoded_cache.lock() {
+            if let Some(img) = cache.get(&glyph_idx) {
+                return Some(Arc::clone(img));
+            }
+        }
+        let &(off, len) = self.glyph_offsets.get(glyph_idx as usize)?;
+        let start = off as usize;
+        let end = start.checked_add(len as usize)?;
+        let slice = NOTO_3D_EMOJI_PACK.get(start..end)?;
+        let decoded = image::load_from_memory_with_format(slice, ImageFormat::WebP)
+            .ok()?
+            .to_rgba8();
+        let arc = Arc::new(decoded);
+        if let Ok(mut cache) = self.decoded_cache.lock() {
+            if cache.len() > 512 {
+                cache.clear();
+            }
+            cache.insert(glyph_idx, Arc::clone(&arc));
+        }
+        Some(arc)
+    }
+}
+
+fn noto_3d_atlas() -> &'static Noto3dEmojiAtlas {
+    NOTO_3D_ATLAS.get_or_init(Noto3dEmojiAtlas::load)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LineToken {
+    Char(char),
+    ColorEmoji(u16),
+}
+
+fn tokenize_line(line: &str, emoji_style: EmojiStyle) -> Vec<(LineToken, usize, usize)> {
+    let mut out = Vec::new();
+    let indexed: Vec<(usize, char)> = line.char_indices().collect();
+    let n = indexed.len();
+    if emoji_style == EmojiStyle::Monochrome {
+        for (idx, &(byte_start, ch)) in indexed.iter().enumerate() {
+            if is_ignorable_text_char(ch) {
+                continue;
+            }
+            let byte_end = if idx + 1 < n {
+                indexed[idx + 1].0
+            } else {
+                line.len()
+            };
+            out.push((LineToken::Char(ch), byte_start, byte_end));
+        }
+        return out;
+    }
+
+    let atlas = noto_3d_atlas();
+    let mut i = 0usize;
+    let mut cand: Vec<u32> = Vec::with_capacity(atlas.max_seq_len.min(16));
+    while i < n {
+        let (byte_start, ch) = indexed[i];
+        if is_ignorable_text_char(ch) {
+            i += 1;
+            continue;
+        }
+
+        // Greedy longest-match canonical emoji sequence lookup (skipping U+FE0F, honoring U+FE0E)
+        cand.clear();
+        let mut best: Option<(u16, usize)> = None;
+        let mut j = i;
+        let mut has_fe0f = false;
+        while j < n && cand.len() < atlas.max_seq_len {
+            let c = indexed[j].1;
+            if c == '\u{FE0F}' {
+                has_fe0f = true;
+                j += 1;
+                continue;
+            }
+            if c == '\u{FE0E}' {
+                break;
+            }
+            cand.push(c as u32);
+            j += 1;
+            // Absorb trailing U+FE0F variation selectors attached to this codepoint
+            let mut k = j;
+            let mut local_fe0f = has_fe0f;
+            let mut blocked_fe0e = false;
+            while k < n {
+                match indexed[k].1 {
+                    '\u{FE0F}' => {
+                        local_fe0f = true;
+                        k += 1;
+                    }
+                    '\u{FE0E}' => {
+                        blocked_fe0e = true;
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            if !blocked_fe0e {
+                if let Some(&(gid, req_fe0f)) = atlas.sequences.get(&cand) {
+                    if !req_fe0f || local_fe0f {
+                        best = Some((gid, k));
+                    }
+                }
+            }
+            has_fe0f = local_fe0f;
+            j = k;
+            if blocked_fe0e {
+                break;
+            }
+        }
+
+        if let Some((gid, next_i)) = best {
+            let byte_end = if next_i < n {
+                indexed[next_i].0
+            } else {
+                line.len()
+            };
+            out.push((LineToken::ColorEmoji(gid), byte_start, byte_end));
+            i = next_i;
+        } else {
+            let byte_end = if i + 1 < n {
+                indexed[i + 1].0
+            } else {
+                line.len()
+            };
+            out.push((LineToken::Char(ch), byte_start, byte_end));
+            i += 1;
+        }
+    }
+    out
+}
+
+fn emoji_display_px(font_px: f32) -> f32 {
+    (font_px * 1.04).max(8.0)
+}
+
+fn emoji_advance_px(font_px: f32) -> f32 {
+    emoji_display_px(font_px) * 1.08
+}
 
 fn emoji_fallback_font() -> &'static FontVec {
     EMOJI_FONT_VEC.get_or_init(|| {
@@ -183,8 +398,12 @@ pub struct CaptionConfig {
     pub free_primary_start_secs: Option<f64>,
     pub free_primary_end_secs: Option<f64>,
     pub font: FontChoice,
+    pub emoji_style: EmojiStyle,
     pub size_scale: f32,
-    pub text_color: [u8; 3],
+    /// Independent font colors per text type: Above Video Banner, Top/Bottom, and primary Free Floating (#1).
+    pub above_text_color: [u8; 3],
+    pub top_bottom_text_color: [u8; 3],
+    pub free_text_color: [u8; 3],
     pub banner_bg_color: [u8; 3],
     pub outline_enabled: bool,
     pub outline_thickness: f32,
@@ -218,8 +437,11 @@ impl Default for CaptionConfig {
             free_primary_start_secs: None,
             free_primary_end_secs: None,
             font: FontChoice::Builtin(BuiltinFont::CondensedBold),
+            emoji_style: EmojiStyle::Color3D,
             size_scale: 1.0,
-            text_color: [16, 16, 16],
+            above_text_color: [16, 16, 16],
+            top_bottom_text_color: [255, 255, 255],
+            free_text_color: [255, 255, 255],
             banner_bg_color: [255, 255, 255],
             outline_enabled: false,
             outline_thickness: 1.0,
@@ -255,8 +477,6 @@ impl CaptionConfig {
                     }
                 }
                 self.font = FontChoice::Builtin(BuiltinFont::CondensedBold);
-                self.text_color = [16, 16, 16];
-                self.banner_bg_color = [255, 255, 255];
                 self.outline_enabled = false;
                 self.uppercase = false;
             }
@@ -273,7 +493,6 @@ impl CaptionConfig {
                     }
                 }
                 self.font = FontChoice::Builtin(BuiltinFont::ImpactBlack);
-                self.text_color = [255, 255, 255];
                 self.outline_color = [0, 0, 0];
                 self.outline_enabled = true;
                 self.outline_thickness = 1.0;
@@ -438,8 +657,11 @@ impl CaptionConfig {
         }
         self.uppercase.hash(&mut h);
         self.font.hash(&mut h);
+        self.emoji_style.hash(&mut h);
         self.size_scale.to_bits().hash(&mut h);
-        self.text_color.hash(&mut h);
+        self.above_text_color.hash(&mut h);
+        self.top_bottom_text_color.hash(&mut h);
+        self.free_text_color.hash(&mut h);
         self.banner_bg_color.hash(&mut h);
         self.outline_enabled.hash(&mut h);
         self.outline_thickness.to_bits().hash(&mut h);
@@ -656,7 +878,8 @@ fn render_above_banner_only(
     let desired_px = compute_dynamic_font_px(video_w, video_h, config.size_scale);
     let text = apply_case(&config.caption_text, config.uppercase);
     let (font_px, lines) = if config.banner_grow_height {
-        let wrapped = wrap_text_break_long_words(font, desired_px, &text, max_text_w);
+        let wrapped =
+            wrap_text_break_long_words(font, desired_px, &text, max_text_w, config.emoji_style);
         (desired_px, wrapped)
     } else {
         fit_wrapped_lines(
@@ -665,6 +888,7 @@ fn render_above_banner_only(
             desired_px,
             max_text_w,
             Some((video_h as f32 * 0.24).max(40.0)),
+            config.emoji_style,
         )
     };
     if lines.is_empty() {
@@ -688,15 +912,16 @@ fn render_above_banner_only(
     let w = video_w as usize;
     let h = banner_h as usize;
     let mut fill_alpha = vec![0u8; w * h];
+    let mut color_layer: Option<Vec<u8>> = None;
 
     let block_h = line_h * lines.len() as f32;
     let start_y = ((banner_h as f32 - block_h) * 0.5).max(pad_y * 0.5);
 
     for (idx, line) in lines.iter().enumerate() {
-        let line_w = measure_line_width(font, font_px, line);
+        let line_w = measure_line_width(font, font_px, line, config.emoji_style);
         let x = ((video_w as f32 - line_w) * 0.5).max(4.0);
         let baseline_y = start_y + idx as f32 * line_h + ascent;
-        rasterize_line_into_mask(
+        rasterize_line_into_layers(
             font,
             font_px,
             line,
@@ -705,15 +930,13 @@ fn render_above_banner_only(
             w,
             h,
             &mut fill_alpha,
+            &mut color_layer,
             config.style,
+            config.emoji_style,
         );
     }
 
-    let outline_alpha = if stroke_px > 0 {
-        Some(dilate_alpha_disk(&fill_alpha, w, h, stroke_px))
-    } else {
-        None
-    };
+    let outline_alpha = build_outline_alpha(&fill_alpha, color_layer.as_deref(), w, h, stroke_px);
 
     let bg = config.banner_bg_color;
     let mut img = RgbaImage::from_pixel(video_w, banner_h, Rgba([bg[0], bg[1], bg[2], 255]));
@@ -721,7 +944,8 @@ fn render_above_banner_only(
         &mut img,
         &fill_alpha,
         outline_alpha.as_deref(),
-        config.text_color,
+        color_layer.as_deref(),
+        config.above_text_color,
         config.outline_color,
         true,
     );
@@ -750,6 +974,7 @@ fn render_top_bottom_only(
     let w = video_w as usize;
     let h = video_h as usize;
     let mut fill_alpha = vec![0u8; w * h];
+    let mut color_layer: Option<Vec<u8>> = None;
 
     let max_block_h = if has_top && has_bottom {
         Some(video_h as f32 * 0.43)
@@ -758,12 +983,26 @@ fn render_top_bottom_only(
     };
 
     let (top_px, top_lines) = if has_top {
-        fit_wrapped_lines(font, &top_clean, desired_px, max_text_w, max_block_h)
+        fit_wrapped_lines(
+            font,
+            &top_clean,
+            desired_px,
+            max_text_w,
+            max_block_h,
+            config.emoji_style,
+        )
     } else {
         (desired_px, Vec::new())
     };
     let (bottom_px, bottom_lines) = if has_bottom {
-        fit_wrapped_lines(font, &bottom_clean, desired_px, max_text_w, max_block_h)
+        fit_wrapped_lines(
+            font,
+            &bottom_clean,
+            desired_px,
+            max_text_w,
+            max_block_h,
+            config.emoji_style,
+        )
     } else {
         (desired_px, Vec::new())
     };
@@ -789,10 +1028,10 @@ fn render_top_bottom_only(
         let ascent = scaled.ascent();
         let line_h = (ascent - scaled.descent() + scaled.line_gap()).max(top_px * 1.12);
         for (idx, line) in top_lines.iter().enumerate() {
-            let line_w = measure_line_width(font, top_px, line);
+            let line_w = measure_line_width(font, top_px, line, config.emoji_style);
             let x = ((video_w as f32 - line_w) * 0.5).max(4.0);
             let baseline_y = margin_y + idx as f32 * line_h + ascent;
-            rasterize_line_into_mask(
+            rasterize_line_into_layers(
                 font,
                 top_px,
                 line,
@@ -801,7 +1040,9 @@ fn render_top_bottom_only(
                 w,
                 h,
                 &mut fill_alpha,
+                &mut color_layer,
                 config.style,
+                config.emoji_style,
             );
         }
     }
@@ -813,10 +1054,10 @@ fn render_top_bottom_only(
         let block_h = line_h * bottom_lines.len() as f32;
         let start_y = (video_h as f32 - margin_y - block_h).max(margin_y);
         for (idx, line) in bottom_lines.iter().enumerate() {
-            let line_w = measure_line_width(font, bottom_px, line);
+            let line_w = measure_line_width(font, bottom_px, line, config.emoji_style);
             let x = ((video_w as f32 - line_w) * 0.5).max(4.0);
             let baseline_y = start_y + idx as f32 * line_h + ascent;
-            rasterize_line_into_mask(
+            rasterize_line_into_layers(
                 font,
                 bottom_px,
                 line,
@@ -825,23 +1066,22 @@ fn render_top_bottom_only(
                 w,
                 h,
                 &mut fill_alpha,
+                &mut color_layer,
                 config.style,
+                config.emoji_style,
             );
         }
     }
 
-    let outline_alpha = if stroke_px > 0 {
-        Some(dilate_alpha_disk(&fill_alpha, w, h, stroke_px))
-    } else {
-        None
-    };
+    let outline_alpha = build_outline_alpha(&fill_alpha, color_layer.as_deref(), w, h, stroke_px);
 
     let mut img = RgbaImage::from_pixel(video_w, video_h, Rgba([0, 0, 0, 0]));
     composite_text_onto_image(
         &mut img,
         &fill_alpha,
         outline_alpha.as_deref(),
-        config.text_color,
+        color_layer.as_deref(),
+        config.top_bottom_text_color,
         config.outline_color,
         false,
     );
@@ -897,11 +1137,12 @@ pub fn render_caption_layers(
                     config.pos_y,
                     config.size_scale,
                     config.free_rotation_deg,
-                    config.text_color,
+                    config.free_text_color,
                     config.outline_enabled,
                     config.outline_thickness,
                     config.outline_color,
                     config.style,
+                    config.emoji_style,
                 ) {
                     font_px = px;
                     timed_layers.push(TimedCaptionLayer {
@@ -923,11 +1164,12 @@ pub fn render_caption_layers(
                     config.pos_y,
                     config.size_scale,
                     config.free_rotation_deg,
-                    config.text_color,
+                    config.free_text_color,
                     config.outline_enabled,
                     config.outline_thickness,
                     config.outline_color,
                     config.style,
+                    config.emoji_style,
                 ) {
                     font_px = px;
                 }
@@ -955,6 +1197,7 @@ pub fn render_caption_layers(
                     config.outline_thickness,
                     config.outline_color,
                     item.style,
+                    config.emoji_style,
                 )
                 .is_some()
                 {
@@ -982,6 +1225,7 @@ pub fn render_caption_layers(
                     config.outline_thickness,
                     config.outline_color,
                     item.style,
+                    config.emoji_style,
                 );
             }
         }
@@ -1066,11 +1310,12 @@ pub fn render_caption_preview_at(
                 config.pos_y,
                 config.size_scale,
                 config.free_rotation_deg,
-                config.text_color,
+                config.free_text_color,
                 config.outline_enabled,
                 config.outline_thickness,
                 config.outline_color,
                 config.style,
+                config.emoji_style,
             ) {
                 font_px = px;
                 floating_boxes.push(fbox);
@@ -1106,6 +1351,7 @@ pub fn render_caption_preview_at(
                 config.outline_thickness,
                 config.outline_color,
                 item.style,
+                config.emoji_style,
             ) {
                 floating_boxes.push(fbox);
             }
@@ -1168,6 +1414,7 @@ fn render_floating_text_block(
     outline_thickness: f32,
     outline_color: [u8; 3],
     style: TextStyleFlags,
+    emoji_style: EmojiStyle,
 ) -> Option<(FloatingTextBox, f32)> {
     if text.trim().is_empty() {
         return None;
@@ -1182,6 +1429,7 @@ fn render_floating_text_block(
         desired_px,
         max_text_w,
         Some(video_h as f32 * 0.92),
+        emoji_style,
     );
     if lines.is_empty() {
         return None;
@@ -1199,7 +1447,7 @@ fn render_floating_text_block(
     let block_h = line_h * lines.len() as f32;
     let max_line_w = lines
         .iter()
-        .map(|l| measure_line_width(font, font_px, l))
+        .map(|l| measure_line_width(font, font_px, l, emoji_style))
         .fold(0.0f32, f32::max)
         .max(8.0);
 
@@ -1211,11 +1459,12 @@ fn render_floating_text_block(
     let bh = box_h as usize;
 
     let mut fill_alpha = vec![0u8; bw * bh];
+    let mut color_layer: Option<Vec<u8>> = None;
     for (idx, line) in lines.iter().enumerate() {
-        let line_w = measure_line_width(font, font_px, line);
+        let line_w = measure_line_width(font, font_px, line, emoji_style);
         let x = ((box_w as f32 - line_w) * 0.5).max(0.0);
         let baseline_y = pad + idx as f32 * line_h + ascent;
-        rasterize_line_into_mask(
+        rasterize_line_into_layers(
             font,
             font_px,
             line,
@@ -1224,21 +1473,20 @@ fn render_floating_text_block(
             bw,
             bh,
             &mut fill_alpha,
+            &mut color_layer,
             style,
+            emoji_style,
         );
     }
 
-    let outline_alpha = if stroke_px > 0 {
-        Some(dilate_alpha_disk(&fill_alpha, bw, bh, stroke_px))
-    } else {
-        None
-    };
+    let outline_alpha = build_outline_alpha(&fill_alpha, color_layer.as_deref(), bw, bh, stroke_px);
 
     let mut block_img = RgbaImage::from_pixel(box_w, box_h, Rgba([0, 0, 0, 0]));
     composite_text_onto_image(
         &mut block_img,
         &fill_alpha,
         outline_alpha.as_deref(),
+        color_layer.as_deref(),
         text_color,
         outline_color,
         false,
@@ -1276,12 +1524,14 @@ fn render_floating_text_block(
     ))
 }
 
-/// Word-wrap text at a fixed `font_px` without shrinking the font, breaking extra-long words if needed.
+/// Word-wrap text at a fixed `font_px` without shrinking the font, breaking extra-long words cleanly
+/// on token boundaries so multi-codepoint ZWJ emojis are never split mid-sequence.
 fn wrap_text_break_long_words(
     font: &FontVec,
     font_px: f32,
     text: &str,
     max_width: f32,
+    emoji_style: EmojiStyle,
 ) -> Vec<String> {
     let mut lines = Vec::new();
 
@@ -1293,18 +1543,21 @@ fn wrap_text_break_long_words(
         }
         let mut current = String::new();
         for word in trimmed.split_whitespace() {
-            // If a single word is wider than max_width, break it across lines by character
-            if measure_line_width(font, font_px, word) > max_width {
+            // If a single word is wider than max_width, break it across lines by token
+            if measure_line_width(font, font_px, word, emoji_style) > max_width {
                 if !current.is_empty() {
                     lines.push(std::mem::take(&mut current));
                 }
                 let mut chunk = String::new();
-                for ch in word.chars() {
+                for (_, b_start, b_end) in tokenize_line(word, emoji_style) {
+                    let piece = &word[b_start..b_end];
                     let mut next = chunk.clone();
-                    next.push(ch);
-                    if measure_line_width(font, font_px, &next) > max_width && !chunk.is_empty() {
+                    next.push_str(piece);
+                    if measure_line_width(font, font_px, &next, emoji_style) > max_width
+                        && !chunk.is_empty()
+                    {
                         lines.push(std::mem::take(&mut chunk));
-                        chunk.push(ch);
+                        chunk.push_str(piece);
                     } else {
                         chunk = next;
                     }
@@ -1320,7 +1573,9 @@ fn wrap_text_break_long_words(
             } else {
                 format!("{current} {word}")
             };
-            if measure_line_width(font, font_px, &candidate) <= max_width || current.is_empty() {
+            if measure_line_width(font, font_px, &candidate, emoji_style) <= max_width
+                || current.is_empty()
+            {
                 current = candidate;
             } else {
                 lines.push(current);
@@ -1349,34 +1604,51 @@ fn apply_case(text: &str, uppercase: bool) -> String {
     }
 }
 
-fn measure_line_width(font: &FontVec, font_px: f32, line: &str) -> f32 {
+fn measure_line_width(
+    font: &FontVec,
+    font_px: f32,
+    line: &str,
+    emoji_style: EmojiStyle,
+) -> f32 {
     let scale = PxScale::from(font_px);
     let primary_scaled = font.as_scaled(scale);
     let mut width = 0.0f32;
     let mut prev: Option<(*const FontVec, GlyphId)> = None;
-    for ch in line.chars() {
-        if is_ignorable_text_char(ch) {
-            continue;
-        }
-        let (use_font, gid) = resolve_glyph_for_char(font, ch);
-        let font_ptr = use_font as *const FontVec;
-        let scaled = if std::ptr::eq(use_font, font) {
-            primary_scaled
-        } else {
-            use_font.as_scaled(scale)
-        };
-        if let Some((prev_ptr, p)) = prev {
-            if prev_ptr == font_ptr {
-                width += scaled.kern(p, gid);
+    let emoji_adv = emoji_advance_px(font_px);
+    for (tok, _, _) in tokenize_line(line, emoji_style) {
+        match tok {
+            LineToken::ColorEmoji(_) => {
+                width += emoji_adv;
+                prev = None;
+            }
+            LineToken::Char(ch) => {
+                let (use_font, gid) = resolve_glyph_for_char(font, ch);
+                let font_ptr = use_font as *const FontVec;
+                let scaled = if std::ptr::eq(use_font, font) {
+                    primary_scaled
+                } else {
+                    use_font.as_scaled(scale)
+                };
+                if let Some((prev_ptr, p)) = prev {
+                    if prev_ptr == font_ptr {
+                        width += scaled.kern(p, gid);
+                    }
+                }
+                width += scaled.h_advance(gid);
+                prev = Some((font_ptr, gid));
             }
         }
-        width += scaled.h_advance(gid);
-        prev = Some((font_ptr, gid));
     }
     width
 }
 
-fn wrap_text(font: &FontVec, font_px: f32, text: &str, max_width: f32) -> (Vec<String>, f32) {
+fn wrap_text(
+    font: &FontVec,
+    font_px: f32,
+    text: &str,
+    max_width: f32,
+    emoji_style: EmojiStyle,
+) -> (Vec<String>, f32) {
     let mut lines = Vec::new();
     let mut widest = 0.0f32;
 
@@ -1393,18 +1665,18 @@ fn wrap_text(font: &FontVec, font_px: f32, text: &str, max_width: f32) -> (Vec<S
             } else {
                 format!("{current} {word}")
             };
-            let cand_w = measure_line_width(font, font_px, &candidate);
+            let cand_w = measure_line_width(font, font_px, &candidate, emoji_style);
             if cand_w <= max_width || current.is_empty() {
                 current = candidate;
             } else {
-                let cur_w = measure_line_width(font, font_px, &current);
+                let cur_w = measure_line_width(font, font_px, &current, emoji_style);
                 widest = widest.max(cur_w);
                 lines.push(current);
                 current = word.to_string();
             }
         }
         if !current.is_empty() {
-            let cur_w = measure_line_width(font, font_px, &current);
+            let cur_w = measure_line_width(font, font_px, &current, emoji_style);
             widest = widest.max(cur_w);
             lines.push(current);
         }
@@ -1427,10 +1699,11 @@ fn fit_wrapped_lines(
     desired_px: f32,
     max_width: f32,
     max_height: Option<f32>,
+    emoji_style: EmojiStyle,
 ) -> (f32, Vec<String>) {
     let mut px = desired_px;
     for _ in 0..8 {
-        let (lines, widest) = wrap_text(font, px, text, max_width);
+        let (lines, widest) = wrap_text(font, px, text, max_width, emoji_style);
         if lines.is_empty() {
             return (px, lines);
         }
@@ -1457,12 +1730,147 @@ fn fit_wrapped_lines(
         px = (px * shrink_factor).max(14.0);
     }
 
-    let (lines, _) = wrap_text(font, px, text, max_width);
+    let (lines, _) = wrap_text(font, px, text, max_width, emoji_style);
     (px, lines)
 }
 
+/// Premultiplied-alpha high-quality resampler for stamping a 128x128 Noto 3D Emoji onto
+/// `color_layer` (straight RGBA) with optional italic shear and zero dark-halo edge artifacts.
 #[allow(clippy::too_many_arguments)]
-fn rasterize_line_into_mask(
+fn stamp_color_emoji_premul(
+    src: &RgbaImage,
+    dst_x0: f32,
+    dst_y0: f32,
+    dst_size: f32,
+    baseline_y: f32,
+    italic_shear: f32,
+    width: usize,
+    height: usize,
+    color_layer: &mut [u8],
+) {
+    let sw = src.width() as f32;
+    let sh = src.height() as f32;
+    if sw < 1.0 || sh < 1.0 || dst_size < 1.0 {
+        return;
+    }
+    let src_raw = src.as_raw();
+    let sw_u = src.width() as usize;
+    let sh_u = src.height() as usize;
+
+    let pad_shear = if italic_shear > 0.0 {
+        (dst_size * italic_shear).ceil() as i32 + 2
+    } else {
+        1
+    };
+    let min_x = (dst_x0.floor() as i32 - pad_shear).max(0);
+    let max_x = ((dst_x0 + dst_size).ceil() as i32 + pad_shear).min(width as i32);
+    let min_y = (dst_y0.floor() as i32).max(0);
+    let max_y = ((dst_y0 + dst_size).ceil() as i32).min(height as i32);
+    if min_x >= max_x || min_y >= max_y {
+        return;
+    }
+
+    // Supersample factor when downscaling steeply (e.g. 128px -> 24px) for ultra-crisp 3D shading
+    let scale_ratio = sw / dst_size;
+    let taps: usize = if scale_ratio > 2.5 {
+        3
+    } else if scale_ratio > 1.35 {
+        2
+    } else {
+        1
+    };
+    let inv_taps = 1.0 / (taps * taps) as f32;
+
+    let sample_premul = |u: f32, v: f32| -> [f32; 4] {
+        let fx = u.clamp(0.0, sw - 1.001);
+        let fy = v.clamp(0.0, sh - 1.001);
+        let x0 = fx.floor() as usize;
+        let y0 = fy.floor() as usize;
+        let x1 = (x0 + 1).min(sw_u - 1);
+        let y1 = (y0 + 1).min(sh_u - 1);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+        let w00 = (1.0 - tx) * (1.0 - ty);
+        let w10 = tx * (1.0 - ty);
+        let w01 = (1.0 - tx) * ty;
+        let w11 = tx * ty;
+
+        let mut acc = [0.0f32; 4];
+        for (px, py, w) in [(x0, y0, w00), (x1, y0, w10), (x0, y1, w01), (x1, y1, w11)] {
+            let o = (py * sw_u + px) * 4;
+            let a = src_raw[o + 3] as f32 / 255.0;
+            let wa = w * a;
+            acc[0] += src_raw[o] as f32 * wa;
+            acc[1] += src_raw[o + 1] as f32 * wa;
+            acc[2] += src_raw[o + 2] as f32 * wa;
+            acc[3] += wa;
+        }
+        acc
+    };
+
+    for py in min_y..max_y {
+        let py_f = py as f32 + 0.5;
+        let shear_dx = if italic_shear > 0.0 {
+            (baseline_y - py_f) * italic_shear
+        } else {
+            0.0
+        };
+        let row_off = (py as usize) * width * 4;
+        for px in min_x..max_x {
+            let px_f = px as f32 + 0.5 - shear_dx;
+            let nx = (px_f - dst_x0) / dst_size;
+            let ny = (py_f - dst_y0) / dst_size;
+            if nx < 0.0 || nx >= 1.0 || ny < 0.0 || ny >= 1.0 {
+                continue;
+            }
+            let mut sum = [0.0f32; 4];
+            if taps == 1 {
+                sum = sample_premul(nx * sw - 0.5, ny * sh - 0.5);
+            } else {
+                let step = 1.0 / (taps as f32 * dst_size);
+                let base_nx = (px as f32 - shear_dx - dst_x0) / dst_size;
+                let base_ny = (py as f32 - dst_y0) / dst_size;
+                for sy in 0..taps {
+                    let v = ((base_ny + (sy as f32 + 0.5) * step) * sh - 0.5).clamp(0.0, sh - 1.0);
+                    for sx in 0..taps {
+                        let u =
+                            ((base_nx + (sx as f32 + 0.5) * step) * sw - 0.5).clamp(0.0, sw - 1.0);
+                        let s = sample_premul(u, v);
+                        sum[0] += s[0];
+                        sum[1] += s[1];
+                        sum[2] += s[2];
+                        sum[3] += s[3];
+                    }
+                }
+                sum[0] *= inv_taps;
+                sum[1] *= inv_taps;
+                sum[2] *= inv_taps;
+                sum[3] *= inv_taps;
+            }
+
+            let sa = sum[3];
+            if sa <= 0.002 {
+                continue;
+            }
+            let off = row_off + (px as usize) * 4;
+            let da = color_layer[off + 3] as f32 / 255.0;
+            let out_a = sa + da * (1.0 - sa);
+            if out_a > 0.001 {
+                let inv_a = 1.0 / out_a;
+                let pr = sum[0] + color_layer[off] as f32 * da * (1.0 - sa);
+                let pg = sum[1] + color_layer[off + 1] as f32 * da * (1.0 - sa);
+                let pb = sum[2] + color_layer[off + 2] as f32 * da * (1.0 - sa);
+                color_layer[off] = (pr * inv_a).round().clamp(0.0, 255.0) as u8;
+                color_layer[off + 1] = (pg * inv_a).round().clamp(0.0, 255.0) as u8;
+                color_layer[off + 2] = (pb * inv_a).round().clamp(0.0, 255.0) as u8;
+                color_layer[off + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_line_into_layers(
     font: &FontVec,
     font_px: f32,
     line: &str,
@@ -1471,7 +1879,9 @@ fn rasterize_line_into_mask(
     width: usize,
     height: usize,
     mask: &mut [u8],
+    color_layer: &mut Option<Vec<u8>>,
     style: TextStyleFlags,
+    emoji_style: EmojiStyle,
 ) {
     let scale = PxScale::from(font_px);
     let primary_scaled = font.as_scaled(scale);
@@ -1512,44 +1922,68 @@ fn rasterize_line_into_mask(
         }
     };
 
-    for ch in line.chars() {
-        if is_ignorable_text_char(ch) {
-            continue;
-        }
-        let (use_font, gid) = resolve_glyph_for_char(font, ch);
-        let font_ptr = use_font as *const FontVec;
-        let scaled = if std::ptr::eq(use_font, font) {
-            primary_scaled
-        } else {
-            use_font.as_scaled(scale)
-        };
-        if let Some((prev_ptr, p)) = prev {
-            if prev_ptr == font_ptr {
-                caret_x += scaled.kern(p, gid);
+    let emoji_px = emoji_display_px(font_px);
+    let emoji_adv = emoji_advance_px(font_px);
+
+    for (tok, _, _) in tokenize_line(line, emoji_style) {
+        match tok {
+            LineToken::ColorEmoji(glyph_idx) => {
+                if let Some(emoji_img) = noto_3d_atlas().decode_glyph(glyph_idx) {
+                    let layer = color_layer.get_or_insert_with(|| vec![0u8; width * height * 4]);
+                    let dst_x0 = caret_x + (emoji_adv - emoji_px) * 0.5;
+                    let dst_y0 = baseline_y - ascent * 0.42 - emoji_px * 0.5;
+                    stamp_color_emoji_premul(
+                        &emoji_img,
+                        dst_x0,
+                        dst_y0,
+                        emoji_px,
+                        baseline_y,
+                        italic_shear,
+                        width,
+                        height,
+                        layer,
+                    );
+                }
+                caret_x += emoji_adv;
+                prev = None;
+            }
+            LineToken::Char(ch) => {
+                let (use_font, gid) = resolve_glyph_for_char(font, ch);
+                let font_ptr = use_font as *const FontVec;
+                let scaled = if std::ptr::eq(use_font, font) {
+                    primary_scaled
+                } else {
+                    use_font.as_scaled(scale)
+                };
+                if let Some((prev_ptr, p)) = prev {
+                    if prev_ptr == font_ptr {
+                        caret_x += scaled.kern(p, gid);
+                    }
+                }
+                let glyph = gid.with_scale_and_position(scale, point(caret_x, baseline_y));
+                if let Some(outlined) = use_font.outline_glyph(glyph) {
+                    let bounds = outlined.px_bounds();
+                    let min_x = bounds.min.x.floor() as i32;
+                    let min_y = bounds.min.y.floor() as i32;
+                    outlined.draw(|gx, gy, cov| {
+                        let a = (cov.clamp(0.0, 1.0) * 255.0).round() as u8;
+                        if a == 0 {
+                            return;
+                        }
+                        let py = min_y + gy as i32;
+                        let shear_dx = if italic_shear > 0.0 {
+                            ((baseline_y - py as f32) * italic_shear).round() as i32
+                        } else {
+                            0
+                        };
+                        let px = min_x + gx as i32 + shear_dx;
+                        stamp(px, py, a);
+                    });
+                }
+                caret_x += scaled.h_advance(gid);
+                prev = Some((font_ptr, gid));
             }
         }
-        let glyph = gid.with_scale_and_position(scale, point(caret_x, baseline_y));
-        if let Some(outlined) = use_font.outline_glyph(glyph) {
-            let bounds = outlined.px_bounds();
-            let min_x = bounds.min.x.floor() as i32;
-            let min_y = bounds.min.y.floor() as i32;
-            outlined.draw(|gx, gy, cov| {
-                let a = (cov.clamp(0.0, 1.0) * 255.0).round() as u8;
-                if a == 0 {
-                    return;
-                }
-                let py = min_y + gy as i32;
-                let shear_dx = if italic_shear > 0.0 {
-                    ((baseline_y - py as f32) * italic_shear).round() as i32
-                } else {
-                    0
-                };
-                let px = min_x + gx as i32 + shear_dx;
-                stamp(px, py, a);
-            });
-        }
-        caret_x += scaled.h_advance(gid);
-        prev = Some((font_ptr, gid));
     }
 
     // Crisp horizontal rules for Underline and Strikethrough (automatically wrapped by outline!)
@@ -1576,6 +2010,27 @@ fn rasterize_line_into_mask(
         if style.strikethrough {
             draw_bar(baseline_y - ascent * 0.36);
         }
+    }
+}
+
+fn build_outline_alpha(
+    fill_alpha: &[u8],
+    color_layer: Option<&[u8]>,
+    width: usize,
+    height: usize,
+    stroke_px: i32,
+) -> Option<Vec<u8>> {
+    if stroke_px <= 0 {
+        return None;
+    }
+    if let Some(cl) = color_layer {
+        let mut combined = Vec::with_capacity(fill_alpha.len());
+        for (i, &fa) in fill_alpha.iter().enumerate() {
+            combined.push(fa.max(cl[i * 4 + 3]));
+        }
+        Some(dilate_alpha_disk(&combined, width, height, stroke_px))
+    } else {
+        Some(dilate_alpha_disk(fill_alpha, width, height, stroke_px))
     }
 }
 
@@ -1631,6 +2086,7 @@ fn composite_text_onto_image(
     img: &mut RgbaImage,
     fill_alpha: &[u8],
     outline_alpha: Option<&[u8]>,
+    color_layer: Option<&[u8]>,
     text_rgb: [u8; 3],
     outline_rgb: [u8; 3],
     opaque_background: bool,
@@ -1642,10 +2098,20 @@ fn composite_text_onto_image(
     for i in 0..(w * h) {
         let fa = fill_alpha[i] as f32 / 255.0;
         let oa = outline_alpha.map(|o| o[i] as f32 / 255.0).unwrap_or(0.0);
-        if fa <= 0.0 && oa <= 0.0 {
+        let off = i * 4;
+        let (cr, cg, cb, ca) = if let Some(cl) = color_layer {
+            (
+                cl[off] as f32,
+                cl[off + 1] as f32,
+                cl[off + 2] as f32,
+                cl[off + 3] as f32 / 255.0,
+            )
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
+        if fa <= 0.0 && oa <= 0.0 && ca <= 0.0 {
             continue;
         }
-        let off = i * 4;
         if opaque_background {
             let mut r = raw[off] as f32;
             let mut g = raw[off + 1] as f32;
@@ -1660,17 +2126,36 @@ fn composite_text_onto_image(
                 g = text_rgb[1] as f32 * fa + g * (1.0 - fa);
                 b = text_rgb[2] as f32 * fa + b * (1.0 - fa);
             }
+            if ca > 0.0 {
+                r = cr * ca + r * (1.0 - ca);
+                g = cg * ca + g * (1.0 - ca);
+                b = cb * ca + b * (1.0 - ca);
+            }
             raw[off] = r.round().clamp(0.0, 255.0) as u8;
             raw[off + 1] = g.round().clamp(0.0, 255.0) as u8;
             raw[off + 2] = b.round().clamp(0.0, 255.0) as u8;
             raw[off + 3] = 255;
         } else {
-            // Porter-Duff "text over outline" onto transparent canvas (straight alpha output)
-            let out_a = fa + oa * (1.0 - fa);
+            // Porter-Duff source-over: color emoji over text over outline onto transparent canvas
+            let mut pr = outline_rgb[0] as f32 * oa;
+            let mut pg = outline_rgb[1] as f32 * oa;
+            let mut pb = outline_rgb[2] as f32 * oa;
+            let mut out_a = oa;
+
+            if fa > 0.0 {
+                pr = text_rgb[0] as f32 * fa + pr * (1.0 - fa);
+                pg = text_rgb[1] as f32 * fa + pg * (1.0 - fa);
+                pb = text_rgb[2] as f32 * fa + pb * (1.0 - fa);
+                out_a = fa + out_a * (1.0 - fa);
+            }
+            if ca > 0.0 {
+                pr = cr * ca + pr * (1.0 - ca);
+                pg = cg * ca + pg * (1.0 - ca);
+                pb = cb * ca + pb * (1.0 - ca);
+                out_a = ca + out_a * (1.0 - ca);
+            }
+
             if out_a > 0.001 {
-                let pr = text_rgb[0] as f32 * fa + outline_rgb[0] as f32 * oa * (1.0 - fa);
-                let pg = text_rgb[1] as f32 * fa + outline_rgb[1] as f32 * oa * (1.0 - fa);
-                let pb = text_rgb[2] as f32 * fa + outline_rgb[2] as f32 * oa * (1.0 - fa);
                 raw[off] = (pr / out_a).round().clamp(0.0, 255.0) as u8;
                 raw[off + 1] = (pg / out_a).round().clamp(0.0, 255.0) as u8;
                 raw[off + 2] = (pb / out_a).round().clamp(0.0, 255.0) as u8;
@@ -1849,5 +2334,93 @@ mod tests {
         let prev_mid =
             render_caption_preview_at(&combo, &font, 480, 270, Some(3.0), 5.0).expect("mid");
         assert_eq!(prev_mid.floating_boxes.len(), 1, "timed popup visible at 3.0s");
+    }
+
+    #[test]
+    fn renders_noto_3d_color_vs_monochrome_emojis_and_individual_per_type_colors() {
+        let mut catalog = FontCatalog::discover();
+        let font = catalog.resolve_font(&FontChoice::Builtin(BuiltinFont::ModernBold));
+
+        // 1) Color 3D emoji renders saturated multi-color pixels across ZWJ, flags, skin tones, keycaps
+        let mut color_cfg = CaptionConfig::default();
+        color_cfg.switch_mode(CaptionMode::OnContent);
+        color_cfg.outline_enabled = false;
+        color_cfg.top_bottom_text_color = [255, 255, 255];
+        color_cfg.emoji_style = EmojiStyle::Color3D;
+        color_cfg.top_text = "🔥 ❤️‍🔥 🇺🇸 👍🏽 1️⃣".to_string();
+
+        let color_img = render_caption_image(&color_cfg, &font, 640, 240).expect("3d color emoji");
+        let colorful_px = color_img
+            .image
+            .pixels()
+            .filter(|p| {
+                if p[3] < 180 {
+                    return false;
+                }
+                let max_c = p[0].max(p[1]).max(p[2]);
+                let min_c = p[0].min(p[1]).min(p[2]);
+                max_c.saturating_sub(min_c) > 45
+            })
+            .count();
+        assert!(
+            colorful_px > 500,
+            "3D Color Noto emojis should produce rich colorful pixels (got {colorful_px})"
+        );
+
+        // 2) Monochrome emoji mode tints emojis strictly to text color (no high-saturation color)
+        let mut mono_cfg = color_cfg.clone();
+        mono_cfg.emoji_style = EmojiStyle::Monochrome;
+        mono_cfg.top_text = "🔥😂❤️".to_string();
+        let mono_img = render_caption_image(&mono_cfg, &font, 640, 240).expect("mono emoji");
+        let mono_opaque = mono_img.image.pixels().filter(|p| p[3] > 180).count();
+        let mono_colorful = mono_img
+            .image
+            .pixels()
+            .filter(|p| {
+                p[3] > 180 && p[0].max(p[1]).max(p[2]).saturating_sub(p[0].min(p[1]).min(p[2])) > 20
+            })
+            .count();
+        assert!(mono_opaque > 200, "monochrome emojis should still render visibly");
+        assert_eq!(
+            mono_colorful, 0,
+            "monochrome emojis with white text color must remain grayscale"
+        );
+
+        // 3) Individual per-type text colors: Above=Blue, Top/Bottom=Green, Free Floating=Red
+        let mut multi = CaptionConfig::default();
+        multi.mode = CaptionMode::OnContent;
+        multi.above_enabled = true;
+        multi.top_bottom_enabled = true;
+        multi.free_enabled = true;
+        multi.outline_enabled = false;
+        multi.caption_text = "BLUE BANNER".to_string();
+        multi.above_text_color = [20, 60, 240];
+        multi.banner_bg_color = [255, 255, 255];
+        multi.top_text = "GREEN TOP".to_string();
+        multi.top_bottom_text_color = [20, 220, 40];
+        multi.free_text = "RED FLOAT".to_string();
+        multi.free_text_color = [240, 30, 30];
+        multi.pos_x = 0.5;
+        multi.pos_y = 0.65;
+
+        let prev = render_caption_preview_at(&multi, &font, 480, 270, None, 0.0).expect("multi");
+        let banner = prev.banner.expect("banner");
+        let on_vid = prev.on_video.expect("on_video");
+
+        let blue_px = banner
+            .pixels()
+            .filter(|p| p[2] > 180 && p[0] < 90 && p[1] < 120)
+            .count();
+        let green_px = on_vid
+            .pixels()
+            .filter(|p| p[3] > 180 && p[1] > 180 && p[0] < 80 && p[2] < 90)
+            .count();
+        let red_px = on_vid
+            .pixels()
+            .filter(|p| p[3] > 180 && p[0] > 180 && p[1] < 80 && p[2] < 80)
+            .count();
+        assert!(blue_px > 100, "Above Video banner should use above_text_color (blue={blue_px})");
+        assert!(green_px > 100, "Top/Bottom should use top_bottom_text_color (green={green_px})");
+        assert!(red_px > 100, "Free Floating should use free_text_color (red={red_px})");
     }
 }

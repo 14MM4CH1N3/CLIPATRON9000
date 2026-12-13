@@ -24,7 +24,8 @@ use crate::batch::{
 };
 use crate::caption::{
     compute_dynamic_font_px, render_caption_image, render_caption_preview_at, BuiltinFont,
-    CaptionConfig, CaptionMode, FloatingTextBox, FloatingTextItem, FontCatalog, FontChoice,
+    CaptionConfig, CaptionMode, EmojiStyle, FloatingTextBox, FloatingTextItem, FontCatalog,
+    FontChoice,
 };
 use crate::combine::{
     apply_item_transforms, composite_combine_frame, compute_sync_plan, start_combine_export,
@@ -3581,7 +3582,7 @@ impl ClipatronApp {
                         pos_y: self.caption.pos_y,
                         size_scale: self.caption.size_scale,
                         rotation_deg: self.caption.free_rotation_deg,
-                        text_color: self.caption.text_color,
+                        text_color: self.caption.free_text_color,
                         enabled: true,
                         style: self.caption.style,
                         timed: self.caption.free_primary_timed,
@@ -8089,6 +8090,50 @@ impl ClipatronApp {
                             .hint_text("Type text to display above the video (emojis supported)..."),
                     );
                     ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        ui.add_sized([48.0, 18.0], egui::Label::new(RichText::new("Color").size(11.0)));
+                        egui::color_picker::color_edit_button_srgb(
+                            ui,
+                            &mut self.caption.above_text_color,
+                        );
+                        for (name, rgb) in [
+                            ("Black", [16u8, 16, 16]),
+                            ("White", [255u8, 255, 255]),
+                            ("Yellow", [255u8, 232, 48]),
+                            ("Red", [235u8, 52, 52]),
+                        ] {
+                            let swatch = ui.add(
+                                egui::Button::new("")
+                                    .fill(Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+                                    .min_size(Vec2::new(16.0, 16.0)),
+                            );
+                            if swatch.on_hover_text(name).clicked() {
+                                self.caption.above_text_color = rgb;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_sized([48.0, 18.0], egui::Label::new(RichText::new("BG").size(11.0)));
+                        egui::color_picker::color_edit_button_srgb(
+                            ui,
+                            &mut self.caption.banner_bg_color,
+                        );
+                        for (name, rgb) in [
+                            ("White", [255u8, 255, 255]),
+                            ("Black", [12u8, 12, 12]),
+                            ("Dark Slate", [28u8, 31, 38]),
+                        ] {
+                            let swatch = ui.add(
+                                egui::Button::new("")
+                                    .fill(Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+                                    .min_size(Vec2::new(16.0, 16.0)),
+                            );
+                            if swatch.on_hover_text(name).clicked() {
+                                self.caption.banner_bg_color = rgb;
+                            }
+                        }
+                    });
+                    ui.add_space(2.0);
                     ui.checkbox(
                         &mut self.caption.banner_grow_height,
                         "Grow banner height (keep full font size)",
@@ -8137,6 +8182,29 @@ impl ClipatronApp {
                             .desired_width(ui.available_width())
                             .hint_text("Bottom text (optional)"),
                     );
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        ui.add_sized([48.0, 18.0], egui::Label::new(RichText::new("Color").size(11.0)));
+                        egui::color_picker::color_edit_button_srgb(
+                            ui,
+                            &mut self.caption.top_bottom_text_color,
+                        );
+                        for (name, rgb) in [
+                            ("White", [255u8, 255, 255]),
+                            ("Black", [16u8, 16, 16]),
+                            ("Yellow", [255u8, 232, 48]),
+                            ("Red", [235u8, 52, 52]),
+                        ] {
+                            let swatch = ui.add(
+                                egui::Button::new("")
+                                    .fill(Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+                                    .min_size(Vec2::new(16.0, 16.0)),
+                            );
+                            if swatch.on_hover_text(name).clicked() {
+                                self.caption.top_bottom_text_color = rgb;
+                            }
+                        }
+                    });
                     if self.caption.top_bottom_timed {
                         ui.add_space(3.0);
                         ui.horizontal(|ui| {
@@ -8205,7 +8273,7 @@ impl ClipatronApp {
                                     pos_y: (0.20 + y_off).clamp(0.15, 0.85),
                                     size_scale: self.caption.size_scale,
                                     rotation_deg: 0.0,
-                                    text_color: self.caption.text_color,
+                                    text_color: self.caption.free_text_color,
                                     enabled: true,
                                     style: self.caption.style,
                                     timed: false,
@@ -8344,6 +8412,28 @@ impl ClipatronApp {
                                     .fixed_decimals(0)
                                     .suffix("°"),
                             );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add_sized([44.0, 18.0], egui::Label::new(RichText::new("Color").size(11.0)));
+                            egui::color_picker::color_edit_button_srgb(
+                                ui,
+                                &mut self.caption.free_text_color,
+                            );
+                            for (name, rgb) in [
+                                ("White", [255u8, 255, 255]),
+                                ("Black", [16u8, 16, 16]),
+                                ("Yellow", [255u8, 232, 48]),
+                                ("Red", [235u8, 52, 52]),
+                            ] {
+                                let swatch = ui.add(
+                                    egui::Button::new("")
+                                        .fill(Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+                                        .min_size(Vec2::new(16.0, 16.0)),
+                                );
+                                if swatch.on_hover_text(name).clicked() {
+                                    self.caption.free_text_color = rgb;
+                                }
+                            }
                         });
                         ui.horizontal(|ui| {
                             if ui
@@ -8491,8 +8581,25 @@ impl ClipatronApp {
                             );
                         });
                         ui.horizontal(|ui| {
-                            ui.label("Color");
+                            ui.add_sized([44.0, 18.0], egui::Label::new(RichText::new("Color").size(11.0)));
                             ui.color_edit_button_srgb(&mut it.text_color);
+                            for (name, rgb) in [
+                                ("White", [255u8, 255, 255]),
+                                ("Black", [16u8, 16, 16]),
+                                ("Yellow", [255u8, 232, 48]),
+                                ("Red", [235u8, 52, 52]),
+                            ] {
+                                let swatch = ui.add(
+                                    egui::Button::new("")
+                                        .fill(Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+                                        .min_size(Vec2::new(16.0, 16.0)),
+                                );
+                                if swatch.on_hover_text(name).clicked() {
+                                    it.text_color = rgb;
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
                             if ui
                                 .checkbox(&mut it.timed, "On Timeline")
                                 .on_hover_text("Toggle ON to place this text on the bottom timeline and set when it appears (OFF by default)")
@@ -8656,6 +8763,27 @@ impl ClipatronApp {
                 ui.label(RichText::new(msg).size(10.0).color(theme::EMERALD_BRIGHT));
             }
 
+            ui.add_space(5.0);
+
+            // Emoji rendering style: Google Noto 3D Color vs Monochrome
+            ui.horizontal(|ui| {
+                ui.add_sized([42.0, 20.0], egui::Label::new("Emoji"));
+                ui.selectable_value(
+                    &mut self.caption.emoji_style,
+                    EmojiStyle::Color3D,
+                    EmojiStyle::Color3D.label(),
+                )
+                .on_hover_text(
+                    "Render emojis using Google's latest Noto 3D full-color emoji set (Unicode 18.0)",
+                );
+                ui.selectable_value(
+                    &mut self.caption.emoji_style,
+                    EmojiStyle::Monochrome,
+                    EmojiStyle::Monochrome.label(),
+                )
+                .on_hover_text("Render emojis as monochrome outlines tinted with your text color");
+            });
+
             ui.add_space(6.0);
 
             // Dynamic Size Scale (auto-scales to video resolution)
@@ -8699,55 +8827,6 @@ impl ClipatronApp {
                 .size(11.0)
                 .color(Color32::from_rgb(132, 142, 160)),
             );
-
-            ui.add_space(8.0);
-
-            // Text color + quick swatches
-            ui.horizontal(|ui| {
-                ui.add_sized([68.0, 20.0], egui::Label::new("Text Color"));
-                egui::color_picker::color_edit_button_srgb(ui, &mut self.caption.text_color);
-                for (name, rgb) in [
-                    ("White", [255u8, 255, 255]),
-                    ("Black", [16u8, 16, 16]),
-                    ("Yellow", [255u8, 232, 48]),
-                    ("Red", [235u8, 52, 52]),
-                ] {
-                    let swatch = ui.add(
-                        egui::Button::new("")
-                            .fill(Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
-                            .min_size(Vec2::new(18.0, 18.0)),
-                    );
-                    if swatch.on_hover_text(name).clicked() {
-                        self.caption.text_color = rgb;
-                    }
-                }
-            });
-
-            // Banner background color (only in AboveContent mode)
-            if self.caption.mode == CaptionMode::AboveContent {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.add_sized([68.0, 20.0], egui::Label::new("Banner BG"));
-                    egui::color_picker::color_edit_button_srgb(
-                        ui,
-                        &mut self.caption.banner_bg_color,
-                    );
-                    for (name, rgb) in [
-                        ("White", [255u8, 255, 255]),
-                        ("Black", [12u8, 12, 12]),
-                        ("Dark Slate", [28u8, 31, 38]),
-                    ] {
-                        let swatch = ui.add(
-                            egui::Button::new("")
-                                .fill(Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
-                                .min_size(Vec2::new(18.0, 18.0)),
-                        );
-                        if swatch.on_hover_text(name).clicked() {
-                            self.caption.banner_bg_color = rgb;
-                        }
-                    }
-                });
-            }
 
             ui.add_space(8.0);
 
