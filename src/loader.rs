@@ -1,0 +1,510 @@
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use eframe::egui;
+use url::Url;
+
+use crate::media::{probe_media, MediaInfo};
+
+#[derive(Debug)]
+pub enum LoadEvent {
+    Status(String),
+    Progress(Option<f32>), // None = indeterminate, Some(0.0..=1.0)
+    Loaded(MediaInfo),
+    Failed(String),
+    Cancelled,
+}
+
+pub struct LoadHandle {
+    cancel_flag: Arc<AtomicBool>,
+    receiver: mpsc::Receiver<LoadEvent>,
+}
+
+impl LoadHandle {
+    pub fn cancel(&self) {
+        self.cancel_flag.store(true, Ordering::Relaxed);
+    }
+
+    pub fn try_recv(&self) -> Result<LoadEvent, mpsc::TryRecvError> {
+        self.receiver.try_recv()
+    }
+}
+
+pub fn is_remote_url(source: &str) -> bool {
+    let trimmed = source.trim();
+    Url::parse(trimmed)
+        .map(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+        .unwrap_or(false)
+}
+
+pub fn normalize_local_path(source: &str) -> PathBuf {
+    let mut cleaned = source.trim();
+    if cleaned.len() >= 2 {
+        let bytes = cleaned.as_bytes();
+        if (bytes[0] == b'"' && bytes[cleaned.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[cleaned.len() - 1] == b'\'')
+        {
+            cleaned = cleaned[1..cleaned.len() - 1].trim();
+        }
+    }
+
+    if let Ok(parsed) = Url::parse(cleaned) {
+        if parsed.scheme() == "file" {
+            if let Ok(path) = parsed.to_file_path() {
+                return path;
+            }
+        }
+    }
+
+    if let Some(rest) = cleaned.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+
+    PathBuf::from(cleaned)
+}
+
+pub fn start_load(
+    source: String,
+    job_dir: PathBuf,
+    ctx: egui::Context,
+) -> LoadHandle {
+    let (tx, rx) = mpsc::channel();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let worker_cancel = Arc::clone(&cancel_flag);
+
+    thread::spawn(move || {
+        let send = |event: LoadEvent| {
+            let _ = tx.send(event);
+            ctx.request_repaint();
+        };
+
+        let trimmed = source.trim().to_string();
+        if trimmed.is_empty() {
+            send(LoadEvent::Failed(
+                "Enter a local file path or video URL first.".to_string(),
+            ));
+            return;
+        }
+
+        if is_remote_url(&trimmed) {
+            if let Err(err) = fs::create_dir_all(&job_dir) {
+                send(LoadEvent::Failed(format!(
+                    "Could not create temp download directory: {err}"
+                )));
+                return;
+            }
+
+            match download_remote(&trimmed, &job_dir, &worker_cancel, &send) {
+                Ok((downloaded_path, title)) => {
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        send(LoadEvent::Cancelled);
+                        return;
+                    }
+                    send(LoadEvent::Status("Inspecting video metadata...".to_string()));
+                    send(LoadEvent::Progress(None));
+                    match probe_media(&downloaded_path, Some(trimmed), title, true) {
+                        Ok(info) => send(LoadEvent::Loaded(info)),
+                        Err(err) => send(LoadEvent::Failed(err)),
+                    }
+                }
+                Err(DownloadError::Cancelled) => send(LoadEvent::Cancelled),
+                Err(DownloadError::Message(msg)) => send(LoadEvent::Failed(msg)),
+            }
+        } else {
+            let local_path = normalize_local_path(&trimmed);
+            send(LoadEvent::Status("Inspecting local video...".to_string()));
+            send(LoadEvent::Progress(None));
+            if worker_cancel.load(Ordering::Relaxed) {
+                send(LoadEvent::Cancelled);
+                return;
+            }
+            match probe_media(&local_path, Some(local_path.display().to_string()), None, false) {
+                Ok(info) => send(LoadEvent::Loaded(info)),
+                Err(err) => send(LoadEvent::Failed(err)),
+            }
+        }
+    });
+
+    LoadHandle {
+        cancel_flag,
+        receiver: rx,
+    }
+}
+
+enum DownloadError {
+    Cancelled,
+    Message(String),
+}
+
+fn has_yt_dlp() -> bool {
+    Command::new("yt-dlp")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn looks_like_direct_media_url(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    let path_lower = parsed.path().to_ascii_lowercase();
+    [
+        ".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".flv", ".wmv", ".ts", ".gif",
+    ]
+    .iter()
+    .any(|ext| path_lower.ends_with(ext))
+}
+
+fn download_remote(
+    url: &str,
+    job_dir: &Path,
+    cancel_flag: &Arc<AtomicBool>,
+    send: &(impl Fn(LoadEvent) + Sync),
+) -> Result<(PathBuf, Option<String>), DownloadError> {
+    if looks_like_direct_media_url(url) {
+        if let Ok(result) = download_direct_http(url, job_dir, cancel_flag, send) {
+            return Ok(result);
+        }
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(DownloadError::Cancelled);
+        }
+    }
+
+    if has_yt_dlp() {
+        download_with_yt_dlp(url, job_dir, cancel_flag, send)
+    } else {
+        download_direct_http(url, job_dir, cancel_flag, send).map_err(|err| match err {
+            DownloadError::Cancelled => DownloadError::Cancelled,
+            DownloadError::Message(msg) => DownloadError::Message(format!(
+                "{msg} (Tip: for YouTube or social media links, yt-dlp is required.)"
+            )),
+        })
+    }
+}
+
+fn download_direct_http(
+    url: &str,
+    job_dir: &Path,
+    cancel_flag: &Arc<AtomicBool>,
+    send: &impl Fn(LoadEvent),
+) -> Result<(PathBuf, Option<String>), DownloadError> {
+    send(LoadEvent::Status("Downloading direct video URL...".to_string()));
+    send(LoadEvent::Progress(None));
+
+    let client = reqwest::blocking::Client::builder()
+        .user_agent("Mozilla/5.0 (CLIPATRON9000)")
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|err| DownloadError::Message(format!("HTTP client error: {err}")))?;
+
+    let mut response = client
+        .get(url)
+        .send()
+        .map_err(|err| DownloadError::Message(format!("Failed to connect to URL: {err}")))?;
+
+    if !response.status().is_success() {
+        return Err(DownloadError::Message(format!(
+            "HTTP request returned status {}",
+            response.status()
+        )));
+    }
+
+    if let Some(content_type) = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        if content_type.to_ascii_lowercase().starts_with("text/html") {
+            return Err(DownloadError::Message(
+                "URL points to an HTML page, not a direct video file.".to_string(),
+            ));
+        }
+    }
+
+    let filename = Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            u.path_segments()
+                .and_then(|mut s| s.next_back())
+                .map(|s| s.to_string())
+        })
+        .filter(|name| !name.is_empty() && name.contains('.'))
+        .unwrap_or_else(|| "downloaded_video.mp4".to_string());
+
+    let dest = job_dir.join(&filename);
+    let mut file = File::create(&dest)
+        .map_err(|err| DownloadError::Message(format!("Could not create temp file: {err}")))?;
+
+    let total_bytes = response.content_length().unwrap_or(0);
+    let mut downloaded: u64 = 0;
+    let mut buf = [0u8; 64 * 1024];
+
+    loop {
+        if cancel_flag.load(Ordering::Relaxed) {
+            drop(file);
+            let _ = fs::remove_file(&dest);
+            return Err(DownloadError::Cancelled);
+        }
+
+        let n = response
+            .read(&mut buf)
+            .map_err(|err| DownloadError::Message(format!("Download interrupted: {err}")))?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])
+            .map_err(|err| DownloadError::Message(format!("Disk write error: {err}")))?;
+
+        downloaded += n as u64;
+        if total_bytes > 0 {
+            let ratio = (downloaded as f32 / total_bytes as f32).clamp(0.0, 1.0);
+            send(LoadEvent::Progress(Some(ratio)));
+            send(LoadEvent::Status(format!(
+                "Downloading... {:.0}%",
+                ratio * 100.0
+            )));
+        }
+    }
+
+    Ok((dest, Some(filename)))
+}
+
+fn download_with_yt_dlp(
+    url: &str,
+    job_dir: &Path,
+    cancel_flag: &Arc<AtomicBool>,
+    send: &(impl Fn(LoadEvent) + Sync),
+) -> Result<(PathBuf, Option<String>), DownloadError> {
+    send(LoadEvent::Status("Fetching video info via yt-dlp...".to_string()));
+    send(LoadEvent::Progress(None));
+
+    let out_template = job_dir.join("clip_%(id)s.%(ext)s");
+    let mut child = Command::new("yt-dlp")
+        .args([
+            "--no-playlist",
+            "--no-simulate",
+            "--newline",
+            "--restrict-filenames",
+            "--format",
+            "bv*+ba/b",
+            "--progress-template",
+            "download:CLIPATRON_PROG:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
+            "--print",
+            "before_dl:CLIPATRON_TITLE:%(title)s",
+            "--print",
+            "after_move:CLIPATRON_FILE:%(filepath)s",
+            "-o",
+        ])
+        .arg(&out_template)
+        .arg(url)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| DownloadError::Message(format!("Failed to launch yt-dlp: {err}")))?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let captured_title: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let captured_file: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    let captured_stderr: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+
+    let stderr_handle = {
+        let captured_stderr = Arc::clone(&captured_stderr);
+        thread::spawn(move || {
+            if let Some(err_stream) = stderr {
+                let mut reader = BufReader::new(err_stream);
+                let mut buf = String::new();
+                let _ = reader.read_to_string(&mut buf);
+                if let Ok(mut guard) = captured_stderr.lock() {
+                    *guard = buf;
+                }
+            }
+        })
+    };
+
+    let (line_tx, line_rx) = mpsc::channel::<String>();
+    let stdout_handle = thread::spawn(move || {
+        if let Some(out_stream) = stdout {
+            let reader = BufReader::new(out_stream);
+            for line in reader.lines().map_while(Result::ok) {
+                if line_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let exit_status = loop {
+        while let Ok(line) = line_rx.try_recv() {
+            handle_yt_dlp_line(&line, &captured_title, &captured_file, send);
+        }
+
+        if cancel_flag.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Err(DownloadError::Cancelled);
+        }
+
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => thread::sleep(Duration::from_millis(40)),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(DownloadError::Message(format!(
+                    "Error monitoring yt-dlp: {err}"
+                )));
+            }
+        }
+    };
+
+    let _ = stdout_handle.join();
+    let _ = stderr_handle.join();
+
+    while let Ok(line) = line_rx.try_recv() {
+        handle_yt_dlp_line(&line, &captured_title, &captured_file, send);
+    }
+
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(DownloadError::Cancelled);
+    }
+
+    if !exit_status.success() {
+        let stderr_text = captured_stderr
+            .lock()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let last_line = stderr_text
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("yt-dlp failed to download this URL.");
+        return Err(DownloadError::Message(last_line.to_string()));
+    }
+
+    let title = captured_title.lock().ok().and_then(|g| g.clone());
+    if let Some(path) = captured_file.lock().ok().and_then(|g| g.clone()) {
+        if path.is_file() {
+            return Ok((path, title));
+        }
+    }
+
+    // Fallback: pick largest completed file in job_dir
+    let mut candidates: Vec<PathBuf> = fs::read_dir(job_dir)
+        .map_err(|err| DownloadError::Message(format!("Failed reading temp dir: {err}")))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .map(|ext| ext != "part" && ext != "ytdl")
+                    .unwrap_or(true)
+        })
+        .collect();
+
+    candidates.sort_by_key(|p| {
+        fs::metadata(p)
+            .map(|m| std::cmp::Reverse(m.len()))
+            .unwrap_or(std::cmp::Reverse(0))
+    });
+
+    candidates
+        .into_iter()
+        .next()
+        .map(|p| (p, title))
+        .ok_or_else(|| {
+            DownloadError::Message("Download finished, but no media file was produced.".to_string())
+        })
+}
+
+fn handle_yt_dlp_line(
+    line: &str,
+    captured_title: &Arc<Mutex<Option<String>>>,
+    captured_file: &Arc<Mutex<Option<PathBuf>>>,
+    send: &impl Fn(LoadEvent),
+) {
+    let trimmed = line.trim();
+    if let Some(title) = trimmed.strip_prefix("CLIPATRON_TITLE:") {
+        let title = title.trim();
+        if !title.is_empty() && title != "NA" {
+            if let Ok(mut guard) = captured_title.lock() {
+                *guard = Some(title.to_string());
+            }
+        }
+    } else if let Some(filepath) = trimmed.strip_prefix("CLIPATRON_FILE:") {
+        let filepath = filepath.trim();
+        if !filepath.is_empty() && filepath != "NA" {
+            if let Ok(mut guard) = captured_file.lock() {
+                *guard = Some(PathBuf::from(filepath));
+            }
+        }
+    } else if let Some(prog) = trimmed.strip_prefix("CLIPATRON_PROG:") {
+        let mut parts = prog.split('|');
+        let pct_raw = parts.next().unwrap_or("").trim();
+        let speed_raw = parts.next().unwrap_or("").trim();
+        let eta_raw = parts.next().unwrap_or("").trim();
+
+        let pct_num = pct_raw.trim_end_matches('%').trim().parse::<f32>().ok();
+        if let Some(pct) = pct_num {
+            send(LoadEvent::Progress(Some((pct / 100.0).clamp(0.0, 0.99))));
+            let mut status = format!("Downloading... {pct:.0}%");
+            if !speed_raw.is_empty() && speed_raw != "Unknown B/s" && speed_raw != "NA" {
+                status.push_str(&format!("  •  {speed_raw}"));
+            }
+            if !eta_raw.is_empty() && eta_raw != "Unknown" && eta_raw != "NA" {
+                status.push_str(&format!("  •  ETA {eta_raw}"));
+            }
+            send(LoadEvent::Status(status));
+        } else {
+            send(LoadEvent::Progress(None));
+            send(LoadEvent::Status("Downloading...".to_string()));
+        }
+    } else if trimmed.starts_with("[Merger]") {
+        send(LoadEvent::Progress(None));
+        send(LoadEvent::Status("Merging audio and video streams...".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_remote_urls() {
+        assert!(is_remote_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+        assert!(is_remote_url("http://127.0.0.1:8080/clip.mp4"));
+        assert!(!is_remote_url("/home/smith/video.mp4"));
+        assert!(!is_remote_url("relative/video.mp4"));
+    }
+
+    #[test]
+    fn normalizes_local_paths() {
+        assert_eq!(
+            normalize_local_path("\"/tmp/my video.mp4\""),
+            PathBuf::from("/tmp/my video.mp4")
+        );
+        assert_eq!(
+            normalize_local_path("'/tmp/test.mkv'"),
+            PathBuf::from("/tmp/test.mkv")
+        );
+        assert_eq!(
+            normalize_local_path("file:///tmp/hello%20world.mp4"),
+            PathBuf::from("/tmp/hello world.mp4")
+        );
+    }
+}

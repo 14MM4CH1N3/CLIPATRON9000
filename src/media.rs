@@ -1,0 +1,311 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::Deserialize;
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct TrackInfo {
+    pub stream_index: usize,
+    pub track_index: usize,
+    pub codec: String,
+    pub language: String,
+    pub title: String,
+}
+
+impl TrackInfo {
+    #[allow(dead_code)]
+    pub fn label(&self) -> String {
+        let mut parts = vec![format!("#{}", self.track_index)];
+        if !self.language.is_empty() {
+            parts.push(self.language.clone());
+        }
+        if !self.title.is_empty() {
+            parts.push(self.title.clone());
+        }
+        if !self.codec.is_empty() {
+            parts.push(format!("({})", self.codec));
+        }
+        parts.join(" ")
+    }
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct MediaInfo {
+    pub path: PathBuf,
+    pub source: String,
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub duration_secs: f64,
+    pub video_codec: String,
+    pub audio_tracks: Vec<TrackInfo>,
+    pub subtitle_tracks: Vec<TrackInfo>,
+    pub is_remote: bool,
+}
+
+impl MediaInfo {
+    pub fn resolution_str(&self) -> String {
+        format!("{}x{}", self.width, self.height)
+    }
+
+    pub fn summary(&self) -> String {
+        let fps_part = if self.fps > 0.0 {
+            format!("{:.2} fps", self.fps)
+        } else {
+            "? fps".to_string()
+        };
+        let codec_part = if self.video_codec.is_empty() {
+            "UNKNOWN".to_string()
+        } else {
+            self.video_codec.to_uppercase()
+        };
+        format!(
+            "{}  •  {}  •  {}  •  {}  •  {} audio  •  {} subs",
+            self.resolution_str(),
+            fps_part,
+            codec_part,
+            format_timestamp(self.duration_secs, true),
+            self.audio_tracks.len(),
+            self.subtitle_tracks.len()
+        )
+    }
+}
+
+pub fn format_timestamp(seconds: f64, include_ms: bool) -> String {
+    let clamped = if seconds.is_finite() && seconds > 0.0 {
+        seconds
+    } else {
+        0.0
+    };
+    let total_ms = (clamped * 1000.0).round() as u64;
+    let hours = total_ms / 3_600_000;
+    let rem = total_ms % 3_600_000;
+    let minutes = rem / 60_000;
+    let rem = rem % 60_000;
+    let secs = rem / 1_000;
+    let ms = rem % 1_000;
+
+    let base = if hours > 0 {
+        format!("{hours:02}:{minutes:02}:{secs:02}")
+    } else {
+        format!("{minutes:02}:{secs:02}")
+    };
+
+    if include_ms {
+        format!("{base}.{ms:03}")
+    } else {
+        base
+    }
+}
+
+#[derive(Deserialize)]
+struct FfprobeOutput {
+    #[serde(default)]
+    streams: Vec<FfprobeStream>,
+    #[serde(default)]
+    format: Option<FfprobeFormat>,
+}
+
+#[derive(Deserialize)]
+struct FfprobeFormat {
+    duration: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FfprobeStream {
+    index: Option<usize>,
+    codec_type: Option<String>,
+    codec_name: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    avg_frame_rate: Option<String>,
+    r_frame_rate: Option<String>,
+    duration: Option<String>,
+    disposition: Option<FfprobeDisposition>,
+    tags: Option<FfprobeTags>,
+}
+
+#[derive(Deserialize)]
+struct FfprobeDisposition {
+    attached_pic: Option<u8>,
+}
+
+#[derive(Deserialize)]
+struct FfprobeTags {
+    language: Option<String>,
+    title: Option<String>,
+}
+
+fn parse_fps(raw: Option<&str>) -> f64 {
+    let Some(text) = raw else {
+        return 0.0;
+    };
+    let text = text.trim();
+    if text.is_empty() || text == "0/0" || text == "N/A" {
+        return 0.0;
+    }
+    if let Some((num, den)) = text.split_once('/') {
+        let n = num.trim().parse::<f64>().unwrap_or(0.0);
+        let d = den.trim().parse::<f64>().unwrap_or(0.0);
+        if d > 0.0 && n > 0.0 {
+            return n / d;
+        }
+        return 0.0;
+    }
+    text.parse::<f64>().ok().filter(|v| *v > 0.0).unwrap_or(0.0)
+}
+
+fn parse_positive_f64(raw: Option<&str>) -> f64 {
+    raw.and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0)
+}
+
+pub fn probe_media(
+    path: &Path,
+    source: Option<String>,
+    title: Option<String>,
+    is_remote: bool,
+) -> Result<MediaInfo, String> {
+    if !path.is_file() {
+        return Err(format!("File not found: {}", path.display()));
+    }
+
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+        ])
+        .arg(path)
+        .output()
+        .map_err(|err| format!("Could not run ffprobe (is FFmpeg installed?): {err}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            "Unrecognized or unreadable media file.".to_string()
+        } else {
+            stderr
+        };
+        return Err(format!("ffprobe failed: {detail}"));
+    }
+
+    let parsed: FfprobeOutput = serde_json::from_slice(&output.stdout)
+        .map_err(|err| format!("Failed to parse ffprobe output: {err}"))?;
+
+    let video_stream = parsed
+        .streams
+        .iter()
+        .find(|s| {
+            s.codec_type.as_deref() == Some("video")
+                && s.disposition.as_ref().and_then(|d| d.attached_pic).unwrap_or(0) == 0
+        })
+        .ok_or_else(|| "No video stream found in this file.".to_string())?;
+
+    let width = video_stream.width.unwrap_or(0);
+    let height = video_stream.height.unwrap_or(0);
+    if width == 0 || height == 0 {
+        return Err("Video stream has invalid dimensions.".to_string());
+    }
+
+    let fps_avg = parse_fps(video_stream.avg_frame_rate.as_deref());
+    let fps = if fps_avg > 0.0 {
+        fps_avg
+    } else {
+        parse_fps(video_stream.r_frame_rate.as_deref())
+    };
+
+    let format_duration = parsed
+        .format
+        .as_ref()
+        .map(|f| parse_positive_f64(f.duration.as_deref()))
+        .unwrap_or(0.0);
+    let duration_secs = if format_duration > 0.0 {
+        format_duration
+    } else {
+        parse_positive_f64(video_stream.duration.as_deref())
+    };
+
+    let video_codec = video_stream.codec_name.clone().unwrap_or_default();
+
+    let mut audio_tracks = Vec::new();
+    let mut subtitle_tracks = Vec::new();
+
+    for stream in &parsed.streams {
+        let tags = stream.tags.as_ref();
+        let language = tags.and_then(|t| t.language.clone()).unwrap_or_default();
+        let track_title = tags.and_then(|t| t.title.clone()).unwrap_or_default();
+        let codec = stream.codec_name.clone().unwrap_or_default();
+
+        match stream.codec_type.as_deref() {
+            Some("audio") => {
+                let idx = audio_tracks.len();
+                audio_tracks.push(TrackInfo {
+                    stream_index: stream.index.unwrap_or(idx),
+                    track_index: idx,
+                    codec,
+                    language,
+                    title: track_title,
+                });
+            }
+            Some("subtitle") => {
+                let idx = subtitle_tracks.len();
+                subtitle_tracks.push(TrackInfo {
+                    stream_index: stream.index.unwrap_or(idx),
+                    track_index: idx,
+                    codec,
+                    language,
+                    title: track_title,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let default_title = canonical
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Untitled Video".to_string());
+
+    Ok(MediaInfo {
+        path: canonical.clone(),
+        source: source.unwrap_or_else(|| canonical.display().to_string()),
+        title: title.filter(|t| !t.trim().is_empty()).unwrap_or(default_title),
+        width,
+        height,
+        fps,
+        duration_secs,
+        video_codec,
+        audio_tracks,
+        subtitle_tracks,
+        is_remote,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_timestamps_cleanly() {
+        assert_eq!(format_timestamp(0.0, true), "00:00.000");
+        assert_eq!(format_timestamp(65.25, true), "01:05.250");
+        assert_eq!(format_timestamp(3661.5, false), "01:01:01");
+        assert_eq!(format_timestamp(-5.0, true), "00:00.000");
+    }
+
+    #[test]
+    fn parses_fractional_fps() {
+        assert!((parse_fps(Some("30000/1001")) - 29.97002997).abs() < 1e-4);
+        assert_eq!(parse_fps(Some("60/1")), 60.0);
+        assert_eq!(parse_fps(Some("0/0")), 0.0);
+    }
+}
