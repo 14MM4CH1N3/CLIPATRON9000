@@ -1,0 +1,235 @@
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, Stroke, Vec2,
+};
+
+// Core Obsidian + Electric Cyan + Plasma Violet + Reactor Emerald palette
+pub const BG_VOID: Color32 = Color32::from_rgb(7, 10, 17);
+pub const BG_PANEL: Color32 = Color32::from_rgb(12, 17, 28);
+pub const BG_WELL: Color32 = Color32::from_rgb(8, 12, 21);
+pub const BG_MONITOR: Color32 = Color32::from_rgb(4, 6, 11);
+pub const BG_BTN_IDLE: Color32 = Color32::from_rgb(18, 26, 42);
+
+pub const BORDER_DECK: Color32 = Color32::from_rgb(28, 48, 78);
+pub const BORDER_WELL: Color32 = Color32::from_rgb(22, 38, 62);
+
+pub const CYAN: Color32 = Color32::from_rgb(0, 216, 255);
+pub const CYAN_BRIGHT: Color32 = Color32::from_rgb(142, 240, 255);
+pub const CYAN_FILL: Color32 = Color32::from_rgb(10, 112, 158);
+pub const CYAN_DIM_BG: Color32 = Color32::from_rgb(10, 30, 48);
+
+pub const VIOLET: Color32 = Color32::from_rgb(166, 110, 255);
+pub const VIOLET_DIM_BG: Color32 = Color32::from_rgb(26, 18, 48);
+
+pub const EMERALD: Color32 = Color32::from_rgb(0, 228, 154);
+pub const EMERALD_BRIGHT: Color32 = Color32::from_rgb(174, 252, 222);
+pub const EMERALD_FILL: Color32 = Color32::from_rgb(10, 62, 48);
+pub const EMERALD_BTN: Color32 = Color32::from_rgb(12, 128, 86);
+
+pub const AMBER: Color32 = Color32::from_rgb(255, 190, 74);
+
+pub const CRIMSON: Color32 = Color32::from_rgb(255, 68, 108);
+pub const CRIMSON_FILL: Color32 = Color32::from_rgb(172, 28, 64);
+pub const CRIMSON_BG: Color32 = Color32::from_rgb(38, 14, 24);
+pub const CRIMSON_TEXT: Color32 = Color32::from_rgb(255, 182, 198);
+
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(228, 240, 255);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(140, 168, 200);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(86, 112, 144);
+
+pub fn deck_frame() -> Frame {
+    Frame::new()
+        .fill(BG_PANEL)
+        .stroke(Stroke::new(1.0_f32, BORDER_DECK))
+        .corner_radius(CornerRadius::same(6))
+}
+
+pub fn well_frame() -> Frame {
+    Frame::new()
+        .fill(BG_WELL)
+        .stroke(Stroke::new(1.0_f32, BORDER_WELL))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::same(8))
+}
+
+pub fn telemetry_badge_frame() -> Frame {
+    Frame::new()
+        .fill(BG_WELL)
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(22, 54, 82)))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(8, 5))
+}
+
+pub fn section_heading(title: &str) -> egui::RichText {
+    egui::RichText::new(format!("// {title}"))
+        .monospace()
+        .strong()
+        .size(11.5)
+        .color(CYAN)
+}
+
+/// Apply the CLIPATRON9000 cyber-deck visuals to the egui context.
+pub fn apply_futuristic_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+
+    visuals.window_fill = BG_PANEL;
+    visuals.panel_fill = BG_VOID;
+    visuals.faint_bg_color = BG_WELL;
+    visuals.extreme_bg_color = BG_WELL;
+    visuals.code_bg_color = BG_WELL;
+
+    visuals.window_stroke = Stroke::new(1.0_f32, BORDER_DECK);
+    visuals.window_corner_radius = CornerRadius::same(6);
+    visuals.menu_corner_radius = CornerRadius::same(5);
+
+    visuals.override_text_color = Some(TEXT_PRIMARY);
+    visuals.hyperlink_color = CYAN;
+    visuals.warn_fg_color = AMBER;
+    visuals.error_fg_color = CRIMSON;
+
+    visuals.selection.bg_fill = Color32::from_rgb(10, 96, 138);
+    visuals.selection.stroke = Stroke::new(1.0_f32, CYAN);
+
+    // Non-interactive surfaces (separators, labels, disabled frames)
+    visuals.widgets.noninteractive.bg_fill = BG_PANEL;
+    visuals.widgets.noninteractive.weak_bg_fill = BG_WELL;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_WELL);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_SECONDARY);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(4);
+
+    // Inactive buttons / inputs / sliders
+    visuals.widgets.inactive.bg_fill = BG_BTN_IDLE;
+    visuals.widgets.inactive.weak_bg_fill = BG_BTN_IDLE;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(30, 52, 82));
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
+
+    // Hovered controls get an electric cyan rim
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(22, 38, 62);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(22, 38, 62);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, CYAN);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.2_f32, Color32::WHITE);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
+
+    // Active / pressed controls
+    visuals.widgets.active.bg_fill = Color32::from_rgb(12, 68, 98);
+    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(12, 68, 98);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.2_f32, CYAN_BRIGHT);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
+    visuals.widgets.active.corner_radius = CornerRadius::same(4);
+
+    // Open combo boxes / popups
+    visuals.widgets.open.bg_fill = Color32::from_rgb(16, 32, 54);
+    visuals.widgets.open.weak_bg_fill = Color32::from_rgb(16, 32, 54);
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, CYAN);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, CYAN_BRIGHT);
+    visuals.widgets.open.corner_radius = CornerRadius::same(4);
+
+    visuals.slider_trailing_fill = true;
+
+    ctx.set_visuals(visuals);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = Vec2::new(7.0, 5.0);
+    style.spacing.button_padding = Vec2::new(8.0, 4.0);
+    ctx.set_style(style);
+}
+
+/// Draw crisp sci-fi L-shaped corner targeting brackets inside `rect`.
+pub fn paint_hud_brackets(painter: &egui::Painter, rect: Rect, arm_len: f32, color: Color32) {
+    let inset = 4.0;
+    let r = rect.shrink(inset);
+    if r.width() < arm_len * 2.5 || r.height() < arm_len * 2.5 {
+        return;
+    }
+    let stroke = Stroke::new(1.6_f32, color);
+    // Top-left
+    painter.line_segment([r.left_top(), Pos2::new(r.left() + arm_len, r.top())], stroke);
+    painter.line_segment([r.left_top(), Pos2::new(r.left(), r.top() + arm_len)], stroke);
+    // Top-right
+    painter.line_segment([r.right_top(), Pos2::new(r.right() - arm_len, r.top())], stroke);
+    painter.line_segment([r.right_top(), Pos2::new(r.right(), r.top() + arm_len)], stroke);
+    // Bottom-left
+    painter.line_segment(
+        [r.left_bottom(), Pos2::new(r.left() + arm_len, r.bottom())],
+        stroke,
+    );
+    painter.line_segment(
+        [r.left_bottom(), Pos2::new(r.left(), r.bottom() - arm_len)],
+        stroke,
+    );
+    // Bottom-right
+    painter.line_segment(
+        [r.right_bottom(), Pos2::new(r.right() - arm_len, r.bottom())],
+        stroke,
+    );
+    painter.line_segment(
+        [r.right_bottom(), Pos2::new(r.right(), r.bottom() - arm_len)],
+        stroke,
+    );
+}
+
+/// Draw a sleek glowing top trim line across a deck card.
+pub fn paint_top_glow_line(painter: &egui::Painter, rect: Rect, left_color: Color32, right_color: Color32) {
+    let y = rect.top() + 0.5;
+    let mid_x = rect.left() + rect.width() * 0.65;
+    painter.line_segment(
+        [Pos2::new(rect.left() + 6.0, y), Pos2::new(mid_x, y)],
+        Stroke::new(1.5_f32, left_color),
+    );
+    painter.line_segment(
+        [Pos2::new(mid_x, y), Pos2::new(rect.right() - 6.0, y)],
+        Stroke::new(1.5_f32, right_color),
+    );
+}
+
+/// Paint a futuristic standby HUD grid & reticle when no video is loaded.
+pub fn paint_standby_hud(painter: &egui::Painter, rect: Rect) {
+    let grid_color = Color32::from_rgba_unmultiplied(0, 195, 255, 11);
+    let grid_stroke = Stroke::new(1.0_f32, grid_color);
+    let step = 44.0;
+
+    let mut x = rect.left() + step;
+    while x < rect.right() {
+        painter.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], grid_stroke);
+        x += step;
+    }
+    let mut y = rect.top() + step;
+    while y < rect.bottom() {
+        painter.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], grid_stroke);
+        y += step;
+    }
+
+    let c = rect.center();
+
+    // Subtle central targeting ring & cross ticks
+    let ring_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 216, 255, 34));
+    painter.circle_stroke(c - Vec2::new(0.0, 28.0), 46.0, ring_stroke);
+    painter.circle_stroke(
+        c - Vec2::new(0.0, 28.0),
+        62.0,
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(166, 110, 255, 22)),
+    );
+
+    // Core wordmark
+    painter.text(
+        c - Vec2::new(0.0, 32.0),
+        Align2::CENTER_CENTER,
+        "CLIPATRON // 9000",
+        FontId::monospace(23.0),
+        CYAN_BRIGHT,
+    );
+    painter.text(
+        c - Vec2::new(0.0, 6.0),
+        Align2::CENTER_CENTER,
+        "OPTICAL VIDEO DECK  •  STANDBY",
+        FontId::monospace(11.5),
+        VIOLET,
+    );
+    painter.text(
+        c + Vec2::new(0.0, 24.0),
+        Align2::CENTER_CENTER,
+        "Paste a video URL or local path above, click Browse, or drop media into the viewport.",
+        FontId::proportional(13.0),
+        TEXT_SECONDARY,
+    );
+}

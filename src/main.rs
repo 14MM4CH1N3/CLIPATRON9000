@@ -6,6 +6,7 @@ mod loader;
 mod media;
 mod overlay;
 mod player;
+mod theme;
 
 use eframe::egui;
 

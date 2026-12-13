@@ -28,6 +28,7 @@ use crate::loader::{start_load, LoadEvent, LoadHandle};
 use crate::media::{format_timestamp, parse_timestamp};
 use crate::overlay::ImageOverlay;
 use crate::player::VideoPlayer;
+use crate::theme;
 
 const VIDEO_EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "ts", "gif",
@@ -147,7 +148,7 @@ pub struct ClipatronApp {
 
 impl ClipatronApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        apply_dark_theme(&cc.egui_ctx);
+        theme::apply_futuristic_theme(&cc.egui_ctx);
 
         let temp_dir = tempfile::Builder::new()
             .prefix("clipatron9000_")
@@ -1191,26 +1192,83 @@ impl ClipatronApp {
         egui::TopBottomPanel::top("source_panel")
             .frame(
                 Frame::new()
-                    .fill(Color32::from_rgb(20, 22, 26))
-                    .inner_margin(Margin::symmetric(14, 12)),
+                    .fill(theme::BG_VOID)
+                    .inner_margin(Margin::symmetric(14, 10)),
             )
             .show(ctx, |ui| {
-                Frame::new()
-                    .fill(Color32::from_rgb(28, 31, 38))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 47, 58)))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(10, 8))
+                let card_resp = theme::deck_frame()
+                    .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
+                        // Branded CLIPATRON9000 tactical deck header strip
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("Source")
+                                RichText::new("CLIPATRON")
+                                    .monospace()
                                     .strong()
-                                    .color(Color32::from_rgb(154, 163, 178)),
+                                    .size(14.5)
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                            Frame::new()
+                                .fill(theme::VIOLET_DIM_BG)
+                                .stroke(Stroke::new(1.0_f32, theme::VIOLET))
+                                .corner_radius(CornerRadius::same(3))
+                                .inner_margin(Margin::symmetric(5, 1))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("9000")
+                                            .monospace()
+                                            .strong()
+                                            .size(12.0)
+                                            .color(theme::CYAN_BRIGHT),
+                                    );
+                                });
+
+                            ui.add_space(6.0);
+                            let (status_color, status_label) = if self.is_exporting() {
+                                (theme::AMBER, "● ENCODING")
+                            } else if self.is_loading() {
+                                (theme::CYAN, "● ACQUIRING SIGNAL")
+                            } else if self.player.has_media() {
+                                (theme::EMERALD, "● SIGNAL LOCKED")
+                            } else {
+                                (theme::TEXT_MUTED, "● STANDBY")
+                            };
+                            ui.label(
+                                RichText::new(status_label)
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(status_color),
+                            );
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let mode_tag = match self.export_kind {
+                                    ExportKind::Video => self.export_codec.label(),
+                                    ExportKind::AnimatedImage => self.anim_format.short_name(),
+                                };
+                                ui.label(
+                                    RichText::new(format!("DECK // {mode_tag}"))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(theme::TEXT_MUTED),
+                                );
+                            });
+                        });
+
+                        ui.add_space(6.0);
+
+                        // Source input row
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("SOURCE")
+                                    .monospace()
+                                    .strong()
+                                    .size(11.5)
+                                    .color(theme::CYAN),
                             );
 
                             let busy = self.is_loading() || self.is_exporting();
                             let browse_width = 96.0;
-                            let action_width = 84.0;
+                            let action_width = 88.0;
                             let input_width =
                                 (ui.available_width() - browse_width - action_width - 20.0)
                                     .max(180.0);
@@ -1248,9 +1306,13 @@ impl ClipatronApp {
                             if self.is_loading() {
                                 let cancel_btn = ui.add(
                                     egui::Button::new(
-                                        RichText::new("Cancel").strong().color(Color32::WHITE),
+                                        RichText::new("ABORT")
+                                            .monospace()
+                                            .strong()
+                                            .color(Color32::WHITE),
                                     )
-                                    .fill(Color32::from_rgb(185, 56, 56))
+                                    .fill(theme::CRIMSON_FILL)
+                                    .stroke(Stroke::new(1.0_f32, theme::CRIMSON))
                                     .min_size(Vec2::new(action_width, 28.0)),
                                 );
                                 if cancel_btn.clicked() {
@@ -1260,9 +1322,13 @@ impl ClipatronApp {
                                 let load_btn = ui.add_enabled(
                                     !self.is_exporting(),
                                     egui::Button::new(
-                                        RichText::new("Load").strong().color(Color32::WHITE),
+                                        RichText::new("LOAD")
+                                            .monospace()
+                                            .strong()
+                                            .color(Color32::WHITE),
                                     )
-                                    .fill(Color32::from_rgb(47, 111, 235))
+                                    .fill(theme::CYAN_FILL)
+                                    .stroke(Stroke::new(1.0_f32, theme::CYAN))
                                     .min_size(Vec2::new(action_width, 28.0)),
                                 );
                                 if load_btn.clicked() {
@@ -1273,24 +1339,35 @@ impl ClipatronApp {
                         });
                     });
 
+                theme::paint_top_glow_line(
+                    ui.painter(),
+                    card_resp.response.rect,
+                    theme::CYAN,
+                    theme::VIOLET,
+                );
+
                 // Inline banner (loading / success / error)
                 match &self.banner {
                     BannerState::Hidden => {}
                     BannerState::Loading { message, progress } => {
-                        ui.add_space(8.0);
+                        ui.add_space(7.0);
                         Frame::new()
-                            .fill(Color32::from_rgb(25, 34, 51))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(43, 69, 112)))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(12, 8))
+                            .fill(theme::CYAN_DIM_BG)
+                            .stroke(Stroke::new(1.0_f32, theme::CYAN))
+                            .corner_radius(CornerRadius::same(5))
+                            .inner_margin(Margin::symmetric(12, 7))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spinner();
-                                    ui.label(message);
+                                    ui.label(
+                                        RichText::new(message)
+                                            .color(theme::CYAN_BRIGHT),
+                                    );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if let Some(p) = progress {
                                             ui.add(
                                                 ProgressBar::new(*p)
+                                                    .fill(theme::CYAN)
                                                     .desired_width(200.0)
                                                     .desired_height(12.0),
                                             );
@@ -1302,17 +1379,17 @@ impl ClipatronApp {
                     BannerState::Success(msg) => {
                         let text = msg.clone();
                         let mut dismiss = false;
-                        ui.add_space(8.0);
+                        ui.add_space(7.0);
                         Frame::new()
-                            .fill(Color32::from_rgb(21, 44, 31))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(46, 112, 74)))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(12, 8))
+                            .fill(theme::EMERALD_FILL)
+                            .stroke(Stroke::new(1.0_f32, theme::EMERALD))
+                            .corner_radius(CornerRadius::same(5))
+                            .inner_margin(Margin::symmetric(12, 7))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new(text)
-                                            .color(Color32::from_rgb(174, 240, 198)),
+                                            .color(theme::EMERALD_BRIGHT),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if ui.small_button("Dismiss").clicked() {
@@ -1328,17 +1405,17 @@ impl ClipatronApp {
                     BannerState::Error(err) => {
                         let err_text = err.clone();
                         let mut dismiss = false;
-                        ui.add_space(8.0);
+                        ui.add_space(7.0);
                         Frame::new()
-                            .fill(Color32::from_rgb(46, 25, 28))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(110, 45, 53)))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(12, 8))
+                            .fill(theme::CRIMSON_BG)
+                            .stroke(Stroke::new(1.0_f32, theme::CRIMSON))
+                            .corner_radius(CornerRadius::same(5))
+                            .inner_margin(Margin::symmetric(12, 7))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new(err_text)
-                                            .color(Color32::from_rgb(248, 190, 195)),
+                                            .color(theme::CRIMSON_TEXT),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if ui.small_button("Dismiss").clicked() {
@@ -1358,12 +1435,12 @@ impl ClipatronApp {
     fn render_export_panel(&mut self, ctx: &egui::Context) {
         egui::SidePanel::right("export_panel")
             .resizable(true)
-            .default_width(310.0)
-            .min_width(275.0)
-            .max_width(420.0)
+            .default_width(316.0)
+            .min_width(280.0)
+            .max_width(430.0)
             .frame(
                 Frame::new()
-                    .fill(Color32::from_rgb(20, 22, 26))
+                    .fill(theme::BG_VOID)
                     .inner_margin(Margin {
                         left: 0,
                         right: 14,
@@ -1372,10 +1449,7 @@ impl ClipatronApp {
                     }),
             )
             .show(ctx, |ui| {
-                Frame::new()
-                    .fill(Color32::from_rgb(28, 31, 38))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 47, 58)))
-                    .corner_radius(CornerRadius::same(8))
+                let panel_resp = theme::deck_frame()
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
                         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -1383,12 +1457,7 @@ impl ClipatronApp {
                             let exporting = self.is_exporting();
 
                             // ---- TRIM RANGE ----
-                            ui.label(
-                                RichText::new("CLIP RANGE")
-                                    .strong()
-                                    .size(12.0)
-                                    .color(Color32::from_rgb(154, 163, 178)),
-                            );
+                            ui.label(theme::section_heading("CLIP RANGE"));
                             ui.add_space(6.0);
 
                             // Start row
@@ -1543,13 +1612,18 @@ impl ClipatronApp {
                                             RichText::new("Export").strong().color(if export_selected {
                                                 Color32::WHITE
                                             } else {
-                                                Color32::from_rgb(165, 174, 190)
+                                                theme::TEXT_SECONDARY
                                             }),
                                         )
                                         .fill(if export_selected {
-                                            Color32::from_rgb(47, 111, 235)
+                                            theme::CYAN_FILL
                                         } else {
-                                            Color32::from_rgb(34, 38, 48)
+                                            theme::BG_BTN_IDLE
+                                        })
+                                        .stroke(if export_selected {
+                                            Stroke::new(1.3_f32, theme::CYAN)
+                                        } else {
+                                            Stroke::new(1.0_f32, theme::BORDER_WELL)
                                         })
                                         .min_size(Vec2::new(tab_w, 28.0)),
                                     )
@@ -1558,28 +1632,27 @@ impl ClipatronApp {
                                     self.side_tab = SideTab::Export;
                                 }
 
-                                // Text tab (highlighted green when turned ON)
+                                // Text tab (highlighted emerald when turned ON)
                                 let (text_fill, text_stroke, text_fg) = if text_selected {
                                     (
-                                        Color32::from_rgb(47, 111, 235),
-                                        if text_on {
-                                            Stroke::new(1.8_f32, Color32::from_rgb(66, 204, 122))
-                                        } else {
-                                            Stroke::NONE
-                                        },
+                                        theme::CYAN_FILL,
+                                        Stroke::new(
+                                            1.6_f32,
+                                            if text_on { theme::EMERALD } else { theme::CYAN },
+                                        ),
                                         Color32::WHITE,
                                     )
                                 } else if text_on {
                                     (
-                                        Color32::from_rgb(28, 86, 54),
-                                        Stroke::new(1.2_f32, Color32::from_rgb(56, 178, 108)),
-                                        Color32::from_rgb(220, 250, 232),
+                                        theme::EMERALD_FILL,
+                                        Stroke::new(1.2_f32, theme::EMERALD),
+                                        theme::EMERALD_BRIGHT,
                                     )
                                 } else {
                                     (
-                                        Color32::from_rgb(34, 38, 48),
-                                        Stroke::NONE,
-                                        Color32::from_rgb(165, 174, 190),
+                                        theme::BG_BTN_IDLE,
+                                        Stroke::new(1.0_f32, theme::BORDER_WELL),
+                                        theme::TEXT_SECONDARY,
                                     )
                                 };
                                 if ui
@@ -1601,28 +1674,27 @@ impl ClipatronApp {
                                     self.side_tab = SideTab::Text;
                                 }
 
-                                // Images tab (highlighted green when turned ON with active image(s))
+                                // Images tab (highlighted emerald when turned ON with active image(s))
                                 let (img_fill, img_stroke, img_fg) = if images_selected {
                                     (
-                                        Color32::from_rgb(47, 111, 235),
-                                        if images_on {
-                                            Stroke::new(1.8_f32, Color32::from_rgb(66, 204, 122))
-                                        } else {
-                                            Stroke::NONE
-                                        },
+                                        theme::CYAN_FILL,
+                                        Stroke::new(
+                                            1.6_f32,
+                                            if images_on { theme::EMERALD } else { theme::CYAN },
+                                        ),
                                         Color32::WHITE,
                                     )
                                 } else if images_on {
                                     (
-                                        Color32::from_rgb(28, 86, 54),
-                                        Stroke::new(1.2_f32, Color32::from_rgb(56, 178, 108)),
-                                        Color32::from_rgb(220, 250, 232),
+                                        theme::EMERALD_FILL,
+                                        Stroke::new(1.2_f32, theme::EMERALD),
+                                        theme::EMERALD_BRIGHT,
                                     )
                                 } else {
                                     (
-                                        Color32::from_rgb(34, 38, 48),
-                                        Stroke::NONE,
-                                        Color32::from_rgb(165, 174, 190),
+                                        theme::BG_BTN_IDLE,
+                                        Stroke::new(1.0_f32, theme::BORDER_WELL),
+                                        theme::TEXT_SECONDARY,
                                     )
                                 };
                                 if ui
@@ -1661,12 +1733,7 @@ impl ClipatronApp {
 
                             if self.side_tab == SideTab::Export {
                             // ---- EXPORT SETTINGS ----
-                            ui.label(
-                                RichText::new("EXPORT SETTINGS")
-                                    .strong()
-                                    .size(12.0)
-                                    .color(Color32::from_rgb(154, 163, 178)),
-                            );
+                            ui.label(theme::section_heading("EXPORT ENGINE"));
                             ui.add_space(6.0);
 
                             // Output kind switcher: Video | Animated Image (GIF / WebP / AVIF / APNG)
@@ -1781,24 +1848,19 @@ impl ClipatronApp {
                                 );
 
                                 ui.add_space(4.0);
-                                Frame::new()
-                                    .fill(Color32::from_rgb(20, 23, 30))
-                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 44, 56)))
-                                    .corner_radius(CornerRadius::same(5))
-                                    .inner_margin(Margin::symmetric(8, 5))
-                                    .show(ui, |ui| {
-                                        let label = if is_modified {
-                                            format!("{summary_text}  (custom)")
-                                        } else {
-                                            summary_text
-                                        };
-                                        ui.label(
-                                            RichText::new(label)
-                                                .monospace()
-                                                .size(11.0)
-                                                .color(Color32::from_rgb(162, 186, 224)),
-                                        );
-                                    });
+                                theme::telemetry_badge_frame().show(ui, |ui| {
+                                    let label = if is_modified {
+                                        format!("{summary_text}  (custom)")
+                                    } else {
+                                        summary_text
+                                    };
+                                    ui.label(
+                                        RichText::new(label)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(theme::CYAN_BRIGHT),
+                                    );
+                                });
 
                                 if self.export_codec == CodecPreset::H264
                                     && self.export_quality == QualityPreset::Lossless
@@ -1829,12 +1891,7 @@ impl ClipatronApp {
                                         .resolve_video_encoder(&self.available_encoders)
                                         .unwrap_or("");
 
-                                    Frame::new()
-                                        .fill(Color32::from_rgb(22, 25, 32))
-                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 48, 60)))
-                                        .corner_radius(CornerRadius::same(6))
-                                        .inner_margin(Margin::same(8))
-                                        .show(ui, |ui| {
+                                    theme::well_frame().show(ui, |ui| {
                                             // Lossless toggle
                                             if encoder_supports_lossless(encoder) && encoder != "ffv1" {
                                                 ui.add_enabled_ui(!target_controls_quality, |ui| {
@@ -2194,12 +2251,7 @@ impl ClipatronApp {
 
                                 if self.export_web_optimize {
                                     ui.add_space(4.0);
-                                    Frame::new()
-                                        .fill(Color32::from_rgb(22, 26, 34))
-                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(44, 54, 72)))
-                                        .corner_radius(CornerRadius::same(6))
-                                        .inner_margin(Margin::same(8))
-                                        .show(ui, |ui| {
+                                    theme::well_frame().show(ui, |ui| {
                                             ui.horizontal(|ui| {
                                                 ui.label("Target size");
                                                 let mb_ok = self.parsed_target_mb().is_some();
@@ -2261,12 +2313,7 @@ impl ClipatronApp {
                             ui.add_space(8.0);
 
                             // ---- INCLUDED TRACKS SUMMARY ----
-                            ui.label(
-                                RichText::new("INCLUDED")
-                                    .strong()
-                                    .size(12.0)
-                                    .color(Color32::from_rgb(154, 163, 178)),
-                            );
+                            ui.label(theme::section_heading("INCLUDED"));
                             ui.add_space(4.0);
 
                             let audio_desc = if self.export_kind == ExportKind::AnimatedImage {
@@ -2373,17 +2420,20 @@ impl ClipatronApp {
                                 ui.add_space(4.0);
                                 ui.add(
                                     ProgressBar::new(st.progress)
+                                        .fill(theme::CYAN)
                                         .desired_width(ui.available_width())
                                         .desired_height(12.0),
                                 );
                                 ui.add_space(8.0);
                                 let cancel_btn = ui.add(
                                     egui::Button::new(
-                                        RichText::new("Cancel Export")
+                                        RichText::new("ABORT EXPORT")
+                                            .monospace()
                                             .strong()
                                             .color(Color32::WHITE),
                                     )
-                                    .fill(Color32::from_rgb(185, 56, 56))
+                                    .fill(theme::CRIMSON_FILL)
+                                    .stroke(Stroke::new(1.0_f32, theme::CRIMSON))
                                     .min_size(Vec2::new(ui.available_width(), 34.0)),
                                 );
                                 if cancel_btn.clicked() {
@@ -2409,9 +2459,9 @@ impl ClipatronApp {
                                     && format_available;
 
                                 let btn_label = match self.export_kind {
-                                    ExportKind::Video => "Export Video...".to_string(),
+                                    ExportKind::Video => "EXPORT VIDEO...".to_string(),
                                     ExportKind::AnimatedImage => {
-                                        format!("Export {}...", self.anim_format.short_name())
+                                        format!("EXPORT {}...", self.anim_format.short_name())
                                     }
                                 };
 
@@ -2419,11 +2469,13 @@ impl ClipatronApp {
                                     can_export,
                                     egui::Button::new(
                                         RichText::new(btn_label)
+                                            .monospace()
                                             .strong()
-                                            .size(14.0)
+                                            .size(13.5)
                                             .color(Color32::WHITE),
                                     )
-                                    .fill(Color32::from_rgb(47, 111, 235))
+                                    .fill(theme::CYAN_FILL)
+                                    .stroke(Stroke::new(1.2_f32, theme::CYAN))
                                     .min_size(Vec2::new(ui.available_width(), 36.0)),
                                 );
                                 if export_btn.clicked() {
@@ -2432,6 +2484,12 @@ impl ClipatronApp {
                             }
                         });
                     });
+                theme::paint_top_glow_line(
+                    ui.painter(),
+                    panel_resp.response.rect,
+                    theme::CYAN,
+                    theme::VIOLET,
+                );
             });
     }
 
@@ -2439,18 +2497,14 @@ impl ClipatronApp {
         let mut clear_audio = false;
         let mut audio_changed = false;
 
-        Frame::new()
-            .fill(Color32::from_rgb(22, 26, 34))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(44, 54, 72)))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::same(8))
-            .show(ui, |ui| {
+        theme::well_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("External Audio")
+                        RichText::new("EXTERNAL AUDIO")
+                            .monospace()
                             .strong()
-                            .size(12.0)
-                            .color(Color32::from_rgb(186, 198, 220)),
+                            .size(11.5)
+                            .color(theme::CYAN),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if self.external_audio.is_some() && ui.small_button("Clear").clicked() {
@@ -2581,31 +2635,32 @@ impl ClipatronApp {
     ) {
         ui.add_enabled_ui(!exporting, |ui| {
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("IMAGE OVERLAYS")
-                        .strong()
-                        .size(12.0)
-                        .color(Color32::from_rgb(154, 163, 178)),
-                );
+                ui.label(theme::section_heading("IMAGE OVERLAYS"));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let on = self.images_enabled;
                     let toggle_btn = ui.add(
                         egui::Button::new(
                             RichText::new(if on { "ON" } else { "OFF" })
+                                .monospace()
                                 .strong()
                                 .size(11.0)
                                 .color(if on {
                                     Color32::WHITE
                                 } else {
-                                    Color32::from_rgb(150, 158, 174)
+                                    theme::TEXT_MUTED
                                 }),
                         )
                         .fill(if on {
-                            Color32::from_rgb(38, 138, 82)
+                            theme::EMERALD_BTN
                         } else {
-                            Color32::from_rgb(38, 42, 52)
+                            theme::BG_BTN_IDLE
                         })
-                        .min_size(Vec2::new(46.0, 22.0)),
+                        .stroke(if on {
+                            Stroke::new(1.0_f32, theme::EMERALD)
+                        } else {
+                            Stroke::new(1.0_f32, theme::BORDER_WELL)
+                        })
+                        .min_size(Vec2::new(48.0, 22.0)),
                     );
                     if toggle_btn
                         .on_hover_text("Toggle image overlays ON / OFF")
@@ -2624,7 +2679,7 @@ impl ClipatronApp {
                 ui.label(
                     RichText::new("Image overlays are OFF (hidden in preview and export). Click ON above to enable.")
                         .size(11.0)
-                        .color(Color32::from_rgb(186, 156, 118)),
+                        .color(theme::AMBER),
                 );
                 ui.add_space(4.0);
             }
@@ -2633,10 +2688,15 @@ impl ClipatronApp {
                 let add_btn = ui.add_enabled(
                     self.image_dialog_rx.is_none(),
                     egui::Button::new(
-                        RichText::new("+ Load Image(s)...").strong().color(Color32::WHITE),
+                        RichText::new("+ LOAD IMAGE(S)...")
+                            .monospace()
+                            .strong()
+                            .size(11.5)
+                            .color(Color32::WHITE),
                     )
-                    .fill(Color32::from_rgb(47, 111, 235))
-                    .min_size(Vec2::new(146.0, 28.0)),
+                    .fill(theme::CYAN_FILL)
+                    .stroke(Stroke::new(1.0_f32, theme::CYAN))
+                    .min_size(Vec2::new(152.0, 28.0)),
                 );
                 if add_btn
                     .on_hover_text("Pick one or more images (PNG, JPG, WebP, BMP, GIF) to overlay on the video")
@@ -2685,14 +2745,14 @@ impl ClipatronApp {
                 let ov_id = self.overlays[rev_i].id;
                 let is_selected = self.selected_overlay_id == Some(ov_id);
                 let fill = if is_selected {
-                    Color32::from_rgb(33, 46, 70)
+                    theme::CYAN_DIM_BG
                 } else {
-                    Color32::from_rgb(22, 25, 32)
+                    theme::BG_WELL
                 };
                 let stroke_col = if is_selected {
-                    Color32::from_rgb(79, 140, 255)
+                    theme::CYAN
                 } else {
-                    Color32::from_rgb(42, 48, 60)
+                    theme::BORDER_WELL
                 };
 
                 Frame::new()
@@ -2774,12 +2834,7 @@ impl ClipatronApp {
                 let mut duplicate_source: Option<ImageOverlay> = None;
                 if let Some(ov) = self.overlays.iter_mut().find(|o| o.id == sel_id) {
                     ui.add_space(6.0);
-                    Frame::new()
-                        .fill(Color32::from_rgb(22, 25, 32))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 48, 60)))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::same(8))
-                        .show(ui, |ui| {
+                    theme::well_frame().show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new(&ov.name)
@@ -2987,25 +3042,20 @@ impl ClipatronApp {
 
         // Live summary badge
         ui.add_space(4.0);
-        Frame::new()
-            .fill(Color32::from_rgb(20, 23, 30))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 44, 56)))
-            .corner_radius(CornerRadius::same(5))
-            .inner_margin(Margin::symmetric(8, 5))
-            .show(ui, |ui| {
-                let mut text = self
-                    .anim_advanced
-                    .summary(self.anim_format, &self.available_encoders);
-                if is_modified {
-                    text.push_str("  (custom)");
-                }
-                ui.label(
-                    RichText::new(text)
-                        .monospace()
-                        .size(11.0)
-                        .color(Color32::from_rgb(162, 186, 224)),
-                );
-            });
+        theme::telemetry_badge_frame().show(ui, |ui| {
+            let mut text = self
+                .anim_advanced
+                .summary(self.anim_format, &self.available_encoders);
+            if is_modified {
+                text.push_str("  (custom)");
+            }
+            ui.label(
+                RichText::new(text)
+                    .monospace()
+                    .size(11.0)
+                    .color(theme::CYAN_BRIGHT),
+            );
+        });
 
         ui.add_space(6.0);
 
@@ -3082,12 +3132,7 @@ impl ClipatronApp {
         )
         .default_open(false)
         .show(ui, |ui| {
-            Frame::new()
-                .fill(Color32::from_rgb(22, 25, 32))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 48, 60)))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::same(8))
-                .show(ui, |ui| {
+            theme::well_frame().show(ui, |ui| {
                     match self.anim_format {
                         AnimFormat::Gif => {
                             ui.horizontal(|ui| {
@@ -3310,31 +3355,32 @@ impl ClipatronApp {
     ) {
         ui.add_enabled_ui(!exporting, |ui| {
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("TEXT OVERLAY")
-                        .strong()
-                        .size(12.0)
-                        .color(Color32::from_rgb(154, 163, 178)),
-                );
+                ui.label(theme::section_heading("TEXT OVERLAY"));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let on = self.caption.is_enabled();
                     let toggle_btn = ui.add(
                         egui::Button::new(
                             RichText::new(if on { "ON" } else { "OFF" })
+                                .monospace()
                                 .strong()
                                 .size(11.0)
                                 .color(if on {
                                     Color32::WHITE
                                 } else {
-                                    Color32::from_rgb(150, 158, 174)
+                                    theme::TEXT_MUTED
                                 }),
                         )
                         .fill(if on {
-                            Color32::from_rgb(38, 138, 82)
+                            theme::EMERALD_BTN
                         } else {
-                            Color32::from_rgb(38, 42, 52)
+                            theme::BG_BTN_IDLE
                         })
-                        .min_size(Vec2::new(46.0, 22.0)),
+                        .stroke(if on {
+                            Stroke::new(1.0_f32, theme::EMERALD)
+                        } else {
+                            Stroke::new(1.0_f32, theme::BORDER_WELL)
+                        })
+                        .min_size(Vec2::new(48.0, 22.0)),
                     );
                     if toggle_btn
                         .on_hover_text("Toggle text overlay ON / OFF")
@@ -3674,14 +3720,11 @@ impl ClipatronApp {
         egui::TopBottomPanel::bottom("controls_and_meta_panel")
             .frame(
                 Frame::new()
-                    .fill(Color32::from_rgb(20, 22, 26))
+                    .fill(theme::BG_VOID)
                     .inner_margin(Margin::symmetric(14, 10)),
             )
             .show(ctx, |ui| {
-                Frame::new()
-                    .fill(Color32::from_rgb(28, 31, 38))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 47, 58)))
-                    .corner_radius(CornerRadius::same(8))
+                let deck_resp = theme::deck_frame()
                     .inner_margin(Margin::symmetric(12, 10))
                     .show(ui, |ui| {
                         let has_media = self.player.has_media();
@@ -3702,11 +3745,15 @@ impl ClipatronApp {
                                 self.player.current_frame()
                             };
 
-                            ui.monospace(format!(
-                                "{}  f{}",
-                                format_timestamp(displayed_pos, true),
-                                displayed_frame
-                            ));
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}  f{}",
+                                    format_timestamp(displayed_pos, true),
+                                    displayed_frame
+                                ))
+                                .monospace()
+                                .color(theme::CYAN_BRIGHT),
+                            );
 
                             let mut slider_val = displayed_pos;
                             let hover_pill_width = 148.0;
@@ -3771,7 +3818,7 @@ impl ClipatronApp {
                                             egui::pos2(hover_x, rect.top() + 2.0),
                                             egui::pos2(hover_x, rect.bottom() - 2.0),
                                         ],
-                                        Stroke::new(1.5_f32, Color32::from_rgb(180, 210, 255)),
+                                        Stroke::new(1.8_f32, theme::CYAN_BRIGHT),
                                     );
 
                                     let (tw, th) = self.player.thumb_size();
@@ -3797,15 +3844,15 @@ impl ClipatronApp {
                                         .fixed_pos(egui::pos2(popup_x, popup_y))
                                         .show(ctx, |ui| {
                                             Frame::new()
-                                                .fill(Color32::from_rgb(18, 21, 28))
-                                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(64, 78, 104)))
-                                                .corner_radius(CornerRadius::same(7))
+                                                .fill(theme::BG_MONITOR)
+                                                .stroke(Stroke::new(1.2_f32, theme::CYAN))
+                                                .corner_radius(CornerRadius::same(5))
                                                 .inner_margin(Margin::same(5))
                                                 .shadow(egui::Shadow {
                                                     offset: [0, 4],
-                                                    blur: 14,
+                                                    blur: 16,
                                                     spread: 0,
-                                                    color: Color32::from_black_alpha(150),
+                                                    color: Color32::from_black_alpha(180),
                                                 })
                                                 .show(ui, |ui| {
                                                     let (thumb_rect, _) = ui.allocate_exact_size(
@@ -3815,8 +3862,8 @@ impl ClipatronApp {
                                                     let p = ui.painter();
                                                     p.rect_filled(
                                                         thumb_rect,
-                                                        CornerRadius::same(4),
-                                                        Color32::from_rgb(10, 11, 14),
+                                                        CornerRadius::same(3),
+                                                        theme::BG_MONITOR,
                                                     );
                                                     if let Some(tex) = self.player.hover_texture() {
                                                         p.image(
@@ -3832,9 +3879,9 @@ impl ClipatronApp {
                                                         p.text(
                                                             thumb_rect.center(),
                                                             Align2::CENTER_CENTER,
-                                                            "Preview...",
-                                                            egui::FontId::proportional(11.0),
-                                                            Color32::from_rgb(130, 138, 154),
+                                                            "SCANNING...",
+                                                            egui::FontId::monospace(10.5),
+                                                            theme::CYAN,
                                                         );
                                                     }
                                                 });
@@ -3849,16 +3896,16 @@ impl ClipatronApp {
                                 let (badge_bg, badge_stroke, text_color, hover_text) =
                                     if let Some(secs) = self.hovered_seek_secs {
                                         (
-                                            Color32::from_rgb(24, 38, 62),
-                                            Color32::from_rgb(79, 140, 255),
-                                            Color32::from_rgb(218, 234, 255),
+                                            theme::CYAN_DIM_BG,
+                                            theme::CYAN,
+                                            theme::CYAN_BRIGHT,
                                             format!("Hover {}", format_timestamp(secs, true)),
                                         )
                                     } else {
                                         (
-                                            Color32::from_rgb(20, 23, 30),
-                                            Color32::from_rgb(42, 47, 58),
-                                            Color32::from_rgb(104, 112, 128),
+                                            theme::BG_WELL,
+                                            theme::BORDER_WELL,
+                                            theme::TEXT_MUTED,
                                             "Hover --:--.---".to_string(),
                                         )
                                     };
@@ -3866,7 +3913,7 @@ impl ClipatronApp {
                                 Frame::new()
                                     .fill(badge_bg)
                                     .stroke(Stroke::new(1.0_f32, badge_stroke))
-                                    .corner_radius(CornerRadius::same(5))
+                                    .corner_radius(CornerRadius::same(4))
                                     .inner_margin(Margin::symmetric(8, 3))
                                     .show(ui, |ui| {
                                         ui.add_sized(
@@ -3881,7 +3928,11 @@ impl ClipatronApp {
                                     });
 
                                 ui.add_space(6.0);
-                                ui.monospace(format_timestamp(duration, true));
+                                ui.label(
+                                    RichText::new(format_timestamp(duration, true))
+                                        .monospace()
+                                        .color(theme::TEXT_SECONDARY),
+                                );
                             });
                         });
 
@@ -3897,7 +3948,13 @@ impl ClipatronApp {
                             painter.rect_filled(
                                 track,
                                 CornerRadius::same(2),
-                                Color32::from_rgb(38, 43, 54),
+                                theme::BG_WELL,
+                            );
+                            painter.rect_stroke(
+                                track,
+                                CornerRadius::same(2),
+                                Stroke::new(0.8_f32, theme::BORDER_WELL),
+                                egui::StrokeKind::Inside,
                             );
                             if has_media && duration > 0.0 && self.trim_end_secs > self.trim_start_secs {
                                 let start_frac = (self.trim_start_secs / duration).clamp(0.0, 1.0) as f32;
@@ -3911,7 +3968,17 @@ impl ClipatronApp {
                                 painter.rect_filled(
                                     sel,
                                     CornerRadius::same(2),
-                                    Color32::from_rgb(79, 140, 255),
+                                    theme::CYAN,
+                                );
+                                // Crisp vertical range gate ticks
+                                let cap_stroke = Stroke::new(1.5_f32, theme::CYAN_BRIGHT);
+                                painter.line_segment(
+                                    [egui::pos2(x0, track.top() - 1.5), egui::pos2(x0, track.bottom() + 1.5)],
+                                    cap_stroke,
+                                );
+                                painter.line_segment(
+                                    [egui::pos2(sel.right(), track.top() - 1.5), egui::pos2(sel.right(), track.bottom() + 1.5)],
+                                    cap_stroke,
                                 );
                             }
                         }
@@ -4039,13 +4106,18 @@ impl ClipatronApp {
                                     .color(if ext_audio_active {
                                         Color32::WHITE
                                     } else {
-                                        Color32::from_rgb(196, 206, 224)
+                                        theme::TEXT_PRIMARY
                                     }),
                                 )
                                 .fill(if ext_audio_active {
-                                    Color32::from_rgb(47, 111, 235)
+                                    theme::CYAN_FILL
                                 } else {
-                                    Color32::from_rgb(38, 43, 54)
+                                    theme::BG_BTN_IDLE
+                                })
+                                .stroke(if ext_audio_active {
+                                    Stroke::new(1.0_f32, theme::CYAN)
+                                } else {
+                                    Stroke::new(1.0_f32, theme::BORDER_WELL)
                                 })
                                 .min_size(Vec2::new(66.0, 26.0)),
                             );
@@ -4133,36 +4205,51 @@ impl ClipatronApp {
                         }
                     });
 
-                ui.add_space(8.0);
+                theme::paint_top_glow_line(
+                    ui.painter(),
+                    deck_resp.response.rect,
+                    theme::CYAN,
+                    theme::VIOLET,
+                );
 
-                // Metadata strip
-                Frame::new()
-                    .fill(Color32::from_rgb(28, 31, 38))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 47, 58)))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(12, 7))
+                ui.add_space(7.0);
+
+                // Metadata telemetry strip
+                theme::deck_frame()
+                    .inner_margin(Margin::symmetric(12, 6))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             if let Some(info) = self.player.media_info() {
-                                ui.label(RichText::new(&info.title).strong())
-                                    .on_hover_text(info.path.display().to_string());
+                                ui.label(
+                                    RichText::new(&info.title)
+                                        .strong()
+                                        .color(theme::TEXT_PRIMARY),
+                                )
+                                .on_hover_text(info.path.display().to_string());
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(
                                         RichText::new(info.summary())
                                             .monospace()
-                                            .size(12.0)
-                                            .color(Color32::from_rgb(154, 163, 178)),
+                                            .size(11.5)
+                                            .color(theme::CYAN_BRIGHT),
                                     );
                                 });
                             } else {
-                                ui.label(RichText::new("Ready").strong());
+                                ui.label(
+                                    RichText::new("// READY")
+                                        .monospace()
+                                        .strong()
+                                        .size(11.5)
+                                        .color(theme::CYAN),
+                                );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(
                                         RichText::new(
                                             "Space: Play/Pause  •  , / .: ±1f  •  I / O: Set Start/Finish  •  Ctrl+O: Open",
                                         )
-                                        .size(12.0)
-                                        .color(Color32::from_rgb(130, 138, 154)),
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(theme::TEXT_MUTED),
                                     );
                                 });
                             }
@@ -4175,7 +4262,7 @@ impl ClipatronApp {
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(Color32::from_rgb(20, 22, 26))
+                    .fill(theme::BG_VOID)
                     .inner_margin(Margin {
                         left: 14,
                         right: 10,
@@ -4188,13 +4275,21 @@ impl ClipatronApp {
                 let painter = ui.painter();
                 painter.rect(
                     outer_rect,
-                    CornerRadius::same(8),
-                    Color32::from_rgb(11, 12, 15),
-                    Stroke::new(1.0_f32, Color32::from_rgb(42, 47, 58)),
+                    CornerRadius::same(6),
+                    theme::BG_MONITOR,
+                    Stroke::new(1.0_f32, theme::BORDER_DECK),
                     egui::StrokeKind::Inside,
                 );
 
-                let inner_rect = outer_rect.shrink(6.0);
+                // Tactical HUD corner brackets around the optical viewport
+                let bracket_color = if self.player.has_media() {
+                    Color32::from_rgba_unmultiplied(0, 216, 255, 165)
+                } else {
+                    Color32::from_rgba_unmultiplied(0, 216, 255, 90)
+                };
+                theme::paint_hud_brackets(&painter, outer_rect, 16.0, bracket_color);
+
+                let inner_rect = outer_rect.shrink(8.0);
 
                 if let Some(texture) = self.player.texture() {
                     let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
@@ -4302,9 +4397,9 @@ impl ClipatronApp {
                                     let stroke_col = if self.dragging_overlay_id == Some(ov.id)
                                         || self.selected_overlay_id == Some(ov.id)
                                     {
-                                        Color32::from_rgba_unmultiplied(79, 140, 255, 220)
+                                        theme::CYAN
                                     } else {
-                                        Color32::from_rgba_unmultiplied(180, 210, 255, 160)
+                                        Color32::from_rgba_unmultiplied(142, 240, 255, 175)
                                     };
                                     clipped_painter.rect_stroke(
                                         r,
@@ -4402,8 +4497,8 @@ impl ClipatronApp {
                                         let cy = vid_rect.top()
                                             + self.caption.pos_y * vid_rect.height();
                                         let cross = Stroke::new(
-                                            1.2_f32,
-                                            Color32::from_rgba_unmultiplied(79, 140, 255, 190),
+                                            1.4_f32,
+                                            theme::CYAN,
                                         );
                                         painter.line_segment(
                                             [egui::pos2(cx - 10.0, cy), egui::pos2(cx + 10.0, cy)],
@@ -4450,47 +4545,34 @@ impl ClipatronApp {
                     painter.text(
                         inner_rect.center(),
                         Align2::CENTER_CENTER,
-                        "Decoding first frame...",
-                        egui::FontId::proportional(15.0),
-                        Color32::from_rgb(154, 163, 178),
+                        "DECODING FIRST FRAME...",
+                        egui::FontId::monospace(14.0),
+                        theme::CYAN,
                     );
                 } else {
-                    painter.text(
-                        inner_rect.center() - Vec2::new(0.0, 16.0),
-                        Align2::CENTER_CENTER,
-                        "No Video Loaded",
-                        egui::FontId::proportional(20.0),
-                        Color32::from_rgb(207, 213, 224),
-                    );
-                    painter.text(
-                        inner_rect.center() + Vec2::new(0.0, 14.0),
-                        Align2::CENTER_CENTER,
-                        "Paste a video URL or local path above, click Browse, or drop a video file here.",
-                        egui::FontId::proportional(13.0),
-                        Color32::from_rgb(125, 133, 151),
-                    );
+                    theme::paint_standby_hud(&painter, inner_rect);
                 }
 
                 let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
                 if hovering_files {
                     painter.rect(
                         outer_rect,
-                        CornerRadius::same(8),
-                        Color32::from_rgba_unmultiplied(47, 111, 235, 45),
-                        Stroke::new(2.0_f32, Color32::from_rgb(79, 140, 255)),
+                        CornerRadius::same(6),
+                        Color32::from_rgba_unmultiplied(0, 216, 255, 36),
+                        Stroke::new(2.0_f32, theme::CYAN),
                         egui::StrokeKind::Inside,
                     );
                     let drop_msg = if self.player.has_media() {
-                        "Drop video, audio, or image overlay(s)"
+                        "DROP VIDEO, AUDIO, OR IMAGE OVERLAY(S)"
                     } else {
-                        "Drop video file to load"
+                        "DROP VIDEO SIGNAL TO LOAD"
                     };
                     painter.text(
                         inner_rect.center(),
                         Align2::CENTER_CENTER,
                         drop_msg,
-                        egui::FontId::proportional(22.0),
-                        Color32::WHITE,
+                        egui::FontId::monospace(19.0),
+                        theme::CYAN_BRIGHT,
                     );
                 }
             });
@@ -4520,16 +4602,4 @@ impl eframe::App for ClipatronApp {
         self.player.unload();
         self.temp_dir.take();
     }
-}
-
-fn apply_dark_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = Color32::from_rgb(20, 22, 26);
-    visuals.panel_fill = Color32::from_rgb(20, 22, 26);
-    visuals.extreme_bg_color = Color32::from_rgb(18, 20, 26);
-    visuals.selection.bg_fill = Color32::from_rgb(47, 111, 235);
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(38, 43, 54);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(48, 54, 69);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(33, 38, 48);
-    ctx.set_visuals(visuals);
 }
