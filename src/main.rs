@@ -14,6 +14,8 @@ mod theme;
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
+    platform::init_bundled_tools();
+
     #[allow(unused_mut)]
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

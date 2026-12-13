@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.1)"
+        description: "Release tag (e.g. v0.2.0)"
         required: true
-        default: "v0.1.1"
+        default: "v0.2.0"
 
 permissions:
   contents: write
@@ -19,7 +19,7 @@ env:
 
 jobs:
   build-linux:
-    name: Build Linux (x86_64)
+    name: Build Linux (x86_64, self-contained)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository (SHA-256 compatible)
@@ -28,7 +28,7 @@ jobs:
           git clone --depth 1 --branch "${{ github.ref_name }}" \
             "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" .
 
-      - name: Install Linux GUI, audio, and FFmpeg dependencies
+      - name: Install Linux GUI, audio, and zstd dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -37,7 +37,18 @@ jobs:
             libxkbcommon-dev \
             libwayland-dev \
             pkg-config \
-            ffmpeg
+            zstd \
+            xz-utils
+
+      - name: Download & pack static full-codec FFmpeg (Linux x86_64)
+        run: |
+          mkdir -p bundled_ffmpeg
+          curl -fSL -o bundled_ffmpeg/ffmpeg.tar.xz \
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz"
+          tar -xf bundled_ffmpeg/ffmpeg.tar.xz -C bundled_ffmpeg
+          FFMPEG_BIN=$(find bundled_ffmpeg -type f -path '*/bin/ffmpeg' | head -n 1)
+          FFPROBE_BIN=$(find bundled_ffmpeg -type f -path '*/bin/ffprobe' | head -n 1)
+          python3 scripts/pack_ffmpeg.py "$FFMPEG_BIN" "$FFPROBE_BIN" bundled_ffmpeg/tools-linux-x86_64.zst
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -45,16 +56,21 @@ jobs:
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
 
-      - name: Run tests
-        run: cargo test
+      - name: Run full test suite against bundled FFmpeg
+        env:
+          CLIPATRON_BUNDLED_TOOLS_ZST: ${{ github.workspace }}/bundled_ffmpeg/tools-linux-x86_64.zst
+        run: cargo test --features bundled-ffmpeg
 
-      - name: Build release binary
-        run: cargo build --release
+      - name: Build self-contained Linux release binary
+        env:
+          CLIPATRON_BUNDLED_TOOLS_ZST: ${{ github.workspace }}/bundled_ffmpeg/tools-linux-x86_64.zst
+        run: cargo build --release --features bundled-ffmpeg
 
       - name: Prepare direct Linux binary
         run: |
           cp target/release/clipatron9000 CLIPATRON9000-linux-x86_64
           chmod +x CLIPATRON9000-linux-x86_64
+          ls -lh CLIPATRON9000-linux-x86_64
 
       - name: Upload Linux binary
         uses: actions/upload-artifact@v7
@@ -63,7 +79,7 @@ jobs:
           path: CLIPATRON9000-linux-x86_64
 
   build-macos:
-    name: Build macOS (Universal arm64 + x86_64)
+    name: Build macOS (Apple Silicon & Intel, self-contained)
     runs-on: macos-15
     steps:
       - name: Checkout repository (SHA-256 compatible)
@@ -71,6 +87,35 @@ jobs:
         run: |
           git clone --depth 1 --branch "${{ github.ref_name }}" \
             "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" .
+
+      - name: Install zstd
+        run: brew install zstd
+
+      - name: Download & pack static full-codec FFmpeg (macOS arm64 & x86_64)
+        run: |
+          mkdir -p bundled_ffmpeg/arm64 bundled_ffmpeg/x86_64
+
+          curl -fSL -o bundled_ffmpeg/arm64/ffmpeg.zip \
+            "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip"
+          curl -fSL -o bundled_ffmpeg/arm64/ffprobe.zip \
+            "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffprobe.zip"
+          unzip -o -q bundled_ffmpeg/arm64/ffmpeg.zip -d bundled_ffmpeg/arm64
+          unzip -o -q bundled_ffmpeg/arm64/ffprobe.zip -d bundled_ffmpeg/arm64
+          python3 scripts/pack_ffmpeg.py \
+            bundled_ffmpeg/arm64/ffmpeg \
+            bundled_ffmpeg/arm64/ffprobe \
+            bundled_ffmpeg/tools-macos-arm64.zst
+
+          curl -fSL -o bundled_ffmpeg/x86_64/ffmpeg.zip \
+            "https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffmpeg.zip"
+          curl -fSL -o bundled_ffmpeg/x86_64/ffprobe.zip \
+            "https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffprobe.zip"
+          unzip -o -q bundled_ffmpeg/x86_64/ffmpeg.zip -d bundled_ffmpeg/x86_64
+          unzip -o -q bundled_ffmpeg/x86_64/ffprobe.zip -d bundled_ffmpeg/x86_64
+          python3 scripts/pack_ffmpeg.py \
+            bundled_ffmpeg/x86_64/ffmpeg \
+            bundled_ffmpeg/x86_64/ffprobe \
+            bundled_ffmpeg/tools-macos-x86_64.zst
 
       - name: Install Rust stable with Apple Silicon & Intel targets
         uses: dtolnay/rust-toolchain@stable
@@ -80,32 +125,33 @@ jobs:
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
 
-      - name: Build macOS Apple Silicon (arm64)
-        run: cargo build --release --target aarch64-apple-darwin
+      - name: Build self-contained macOS Apple Silicon (arm64)
+        env:
+          CLIPATRON_BUNDLED_TOOLS_ZST: ${{ github.workspace }}/bundled_ffmpeg/tools-macos-arm64.zst
+        run: cargo build --release --features bundled-ffmpeg --target aarch64-apple-darwin
 
-      - name: Build macOS Intel (x86_64)
-        run: cargo build --release --target x86_64-apple-darwin
+      - name: Build self-contained macOS Intel (x86_64)
+        env:
+          CLIPATRON_BUNDLED_TOOLS_ZST: ${{ github.workspace }}/bundled_ffmpeg/tools-macos-x86_64.zst
+        run: cargo build --release --features bundled-ffmpeg --target x86_64-apple-darwin
 
-      - name: Create Universal binary & macOS DMG
+      - name: Package macOS Apple Silicon & Intel DMGs
         run: |
           TAG_NAME="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
           APP_VER="${TAG_NAME#v}"
 
-          # 1) Direct standalone Universal binary
-          lipo -create \
-            target/aarch64-apple-darwin/release/clipatron9000 \
-            target/x86_64-apple-darwin/release/clipatron9000 \
-            -output CLIPATRON9000-macos-universal
-          chmod +x CLIPATRON9000-macos-universal
-          codesign --force --sign - CLIPATRON9000-macos-universal
+          make_dmg() {
+            local BIN_PATH="$1"
+            local DMG_NAME="$2"
+            local STAGE="$3"
 
-          # 2) Direct drag-and-drop macOS .dmg containing CLIPATRON9000.app
-          mkdir -p "dmg_root/CLIPATRON9000.app/Contents/MacOS"
-          mkdir -p "dmg_root/CLIPATRON9000.app/Contents/Resources"
-          cp CLIPATRON9000-macos-universal "dmg_root/CLIPATRON9000.app/Contents/MacOS/clipatron9000"
-          chmod +x "dmg_root/CLIPATRON9000.app/Contents/MacOS/clipatron9000"
+            rm -rf "$STAGE"
+            mkdir -p "$STAGE/CLIPATRON9000.app/Contents/MacOS"
+            mkdir -p "$STAGE/CLIPATRON9000.app/Contents/Resources"
+            cp "$BIN_PATH" "$STAGE/CLIPATRON9000.app/Contents/MacOS/clipatron9000"
+            chmod +x "$STAGE/CLIPATRON9000.app/Contents/MacOS/clipatron9000"
 
-          cat > "dmg_root/CLIPATRON9000.app/Contents/Info.plist" << EOF
+            cat > "$STAGE/CLIPATRON9000.app/Contents/Info.plist" << EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -134,20 +180,25 @@ jobs:
           </plist>
           EOF
 
-          codesign --force --deep --sign - "dmg_root/CLIPATRON9000.app"
-          ln -s /Applications dmg_root/Applications
-          hdiutil create -volname "CLIPATRON9000" -srcfolder dmg_root -ov -format UDZO CLIPATRON9000-macos-universal.dmg
+            codesign --force --deep --sign - "$STAGE/CLIPATRON9000.app"
+            ln -s /Applications "$STAGE/Applications"
+            hdiutil create -volname "CLIPATRON9000" -srcfolder "$STAGE" -ov -format UDZO "$DMG_NAME"
+          }
 
-      - name: Upload macOS DMG & binary
+          make_dmg target/aarch64-apple-darwin/release/clipatron9000 CLIPATRON9000-macos-apple-silicon.dmg dmg_arm64
+          make_dmg target/x86_64-apple-darwin/release/clipatron9000 CLIPATRON9000-macos-intel.dmg dmg_x86_64
+          ls -lh CLIPATRON9000-macos-apple-silicon.dmg CLIPATRON9000-macos-intel.dmg
+
+      - name: Upload macOS DMGs
         uses: actions/upload-artifact@v7
         with:
-          name: CLIPATRON9000-macos-universal
+          name: CLIPATRON9000-macos
           path: |
-            CLIPATRON9000-macos-universal.dmg
-            CLIPATRON9000-macos-universal
+            CLIPATRON9000-macos-apple-silicon.dmg
+            CLIPATRON9000-macos-intel.dmg
 
   build-windows:
-    name: Build Windows (x86_64)
+    name: Build Windows (x86_64, self-contained)
     runs-on: windows-latest
     steps:
       - name: Checkout repository (SHA-256 compatible)
@@ -155,6 +206,20 @@ jobs:
         run: |
           git clone --depth 1 --branch "${{ github.ref_name }}" \
             "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" .
+
+      - name: Download & pack static full-codec FFmpeg (Windows x86_64)
+        shell: bash
+        run: |
+          if ! command -v zstd >/dev/null 2>&1; then
+            choco install zstandard -y
+          fi
+          mkdir -p bundled_ffmpeg
+          curl -fSL -o bundled_ffmpeg/ffmpeg.zip \
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+          unzip -o -q bundled_ffmpeg/ffmpeg.zip -d bundled_ffmpeg
+          FFMPEG_BIN=$(find bundled_ffmpeg -type f -path '*/bin/ffmpeg.exe' | head -n 1)
+          FFPROBE_BIN=$(find bundled_ffmpeg -type f -path '*/bin/ffprobe.exe' | head -n 1)
+          python3 scripts/pack_ffmpeg.py "$FFMPEG_BIN" "$FFPROBE_BIN" bundled_ffmpeg/tools-win-x86_64.zst
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -164,13 +229,16 @@ jobs:
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
 
-      - name: Build Windows release binary
-        run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Build self-contained Windows release executable
+        env:
+          CLIPATRON_BUNDLED_TOOLS_ZST: ${{ github.workspace }}\bundled_ffmpeg\tools-win-x86_64.zst
+        run: cargo build --release --features bundled-ffmpeg --target x86_64-pc-windows-msvc
 
       - name: Prepare direct Windows executable
         shell: pwsh
         run: |
           Copy-Item target/x86_64-pc-windows-msvc/release/clipatron9000.exe CLIPATRON9000-windows-x86_64.exe
+          Get-Item CLIPATRON9000-windows-x86_64.exe | Select-Object Name, Length
 
       - name: Upload Windows executable
         uses: actions/upload-artifact@v7
@@ -200,19 +268,18 @@ jobs:
           name: "CLIPATRON9000 ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
           generate_release_notes: true
           body: |
-            ## Direct Downloads (No Zip Required)
+            ## Direct Self-Contained Downloads (Zero Setup — Full FFmpeg Built In!)
+            Every download includes full-codec **FFmpeg + FFprobe** (`H.264/x264`, `H.265/x265`, `AV1/SVT-AV1`, `VP9`, `FFV1`, `GIF/gifski`, `WebP`, `AVIF`, `APNG`, `libass` subtitles) packed directly inside the binary — **no FFmpeg install or PATH setup required**.
+
             - **Windows (`x86_64`)**: `CLIPATRON9000-windows-x86_64.exe` — download and double-click to run
-            - **macOS (Universal — Apple Silicon & Intel)**: `CLIPATRON9000-macos-universal.dmg` (drag `CLIPATRON9000.app` to Applications) or direct binary `CLIPATRON9000-macos-universal`
+            - **macOS (Apple Silicon — M1/M2/M3/M4)**: `CLIPATRON9000-macos-apple-silicon.dmg` — open and drag `CLIPATRON9000.app` to Applications *(right-click → Open on first launch if Gatekeeper prompts)*
+            - **macOS (Intel)**: `CLIPATRON9000-macos-intel.dmg` — open and drag `CLIPATRON9000.app` to Applications
             - **Linux (`x86_64`)**: `CLIPATRON9000-linux-x86_64` — download, `chmod +x CLIPATRON9000-linux-x86_64`, and run
 
-            ### Runtime Requirements
-            - **FFmpeg** (`ffmpeg` & `ffprobe`) on your `PATH` (or placed next to the executable):
-              - macOS: `brew install ffmpeg` (and optionally `brew install yt-dlp` for URL downloads)
-              - Windows: `winget install Gyan.FFmpeg` (and optionally `winget install yt-dlp.yt-dlp`)
-              - Linux: install `ffmpeg` via your package manager
+            *(Optional: install `yt-dlp` if you also want to paste YouTube/social media links; direct video/GIF URLs and local files work completely out of the box.)*
           files: |
             release-artifacts/CLIPATRON9000-windows-x86_64.exe
-            release-artifacts/CLIPATRON9000-macos-universal.dmg
-            release-artifacts/CLIPATRON9000-macos-universal
+            release-artifacts/CLIPATRON9000-macos-apple-silicon.dmg
+            release-artifacts/CLIPATRON9000-macos-intel.dmg
             release-artifacts/CLIPATRON9000-linux-x86_64
             release-artifacts/SHA256SUMS.txt

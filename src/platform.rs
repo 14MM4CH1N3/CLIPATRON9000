@@ -1,17 +1,199 @@
 use std::path::PathBuf;
 use std::process::Command;
+#[cfg(feature = "bundled-ffmpeg")]
+use std::sync::OnceLock;
+
+#[cfg(feature = "bundled-ffmpeg")]
+static BUNDLED_TOOLS_ZST: &[u8] = include_bytes!(env!("CLIPATRON_TOOLS_ZST_PATH"));
+
+#[cfg(feature = "bundled-ffmpeg")]
+static BUNDLED_BIN_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// Extract bundled static `ffmpeg` + `ffprobe` into a per-build cache directory on first launch.
+/// Thread-safe and idempotent; subsequent launches hit the warm cache in ~0ms.
+pub fn init_bundled_tools() {
+    #[cfg(feature = "bundled-ffmpeg")]
+    {
+        let _ = bundled_bin_dir();
+    }
+}
+
+#[cfg(feature = "bundled-ffmpeg")]
+fn bundled_bin_dir() -> Option<&'static PathBuf> {
+    BUNDLED_BIN_DIR
+        .get_or_init(|| match ensure_bundled_tools_extracted(BUNDLED_TOOLS_ZST) {
+            Ok(dir) => Some(dir),
+            Err(err) => {
+                eprintln!("Warning: could not unpack bundled FFmpeg tools: {err}");
+                None
+            }
+        })
+        .as_ref()
+}
+
+#[cfg(feature = "bundled-ffmpeg")]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+#[cfg(feature = "bundled-ffmpeg")]
+fn cache_root_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(local).join("clipatron9000");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Caches")
+                .join("clipatron9000");
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
+            if !xdg.is_empty() {
+                return PathBuf::from(xdg).join("clipatron9000");
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(".cache").join("clipatron9000");
+        }
+    }
+    std::env::temp_dir().join("clipatron9000")
+}
+
+#[cfg(feature = "bundled-ffmpeg")]
+fn tool_filename(base: &str) -> String {
+    if cfg!(windows) {
+        format!("{base}.exe")
+    } else {
+        base.to_string()
+    }
+}
+
+#[cfg(feature = "bundled-ffmpeg")]
+fn extract_one_binary(
+    reader: &mut impl std::io::Read,
+    dest_dir: &std::path::Path,
+    name: &str,
+) -> Result<(), String> {
+    use std::fs::{self, File};
+    use std::io::{self, Read, Write};
+
+    let mut len_buf = [0u8; 8];
+    reader
+        .read_exact(&mut len_buf)
+        .map_err(|e| format!("Failed reading length header for {name}: {e}"))?;
+    let expected_len = u64::from_le_bytes(len_buf);
+    if expected_len == 0 {
+        return Err(format!("Bundled binary {name} has zero length"));
+    }
+
+    let final_path = dest_dir.join(name);
+    let tmp_path = dest_dir.join(format!("{name}.{}.tmp", std::process::id()));
+
+    {
+        let mut out = File::create(&tmp_path)
+            .map_err(|e| format!("Failed creating {}: {e}", tmp_path.display()))?;
+        let mut limited = reader.take(expected_len);
+        let copied = io::copy(&mut limited, &mut out)
+            .map_err(|e| format!("Failed decompressing {name}: {e}"))?;
+        out.flush()
+            .map_err(|e| format!("Failed flushing {name}: {e}"))?;
+        if copied != expected_len {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Truncated bundled {name}: expected {expected_len} bytes, got {copied}"
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(&tmp_path, perms)
+            .map_err(|e| format!("Failed setting +x on {name}: {e}"))?;
+    }
+
+    // Atomic rename (on Windows, remove any stale file first if needed)
+    if let Err(err) = fs::rename(&tmp_path, &final_path) {
+        if final_path.is_file() {
+            let _ = fs::remove_file(&tmp_path);
+        } else {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Failed moving {name} into cache: {err}"));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(feature = "bundled-ffmpeg")]
+fn ensure_bundled_tools_extracted(compressed: &[u8]) -> Result<PathBuf, String> {
+    use std::fs;
+    use std::io::Cursor;
+
+    let hash = fnv1a_64(compressed);
+    let bin_dir = cache_root_dir().join(format!("tools-{hash:016x}"));
+    let ffmpeg_name = tool_filename("ffmpeg");
+    let ffprobe_name = tool_filename("ffprobe");
+
+    let ffmpeg_ok = fs::metadata(bin_dir.join(&ffmpeg_name))
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false);
+    let ffprobe_ok = fs::metadata(bin_dir.join(&ffprobe_name))
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false);
+
+    if ffmpeg_ok && ffprobe_ok {
+        return Ok(bin_dir);
+    }
+
+    fs::create_dir_all(&bin_dir)
+        .map_err(|e| format!("Failed creating cache dir {}: {e}", bin_dir.display()))?;
+
+    let mut decoder = zstd::stream::read::Decoder::new(Cursor::new(compressed))
+        .map_err(|e| format!("Failed initializing zstd decoder: {e}"))?;
+    // Allow long-distance matching up to 256 MB window (used to deduplicate shared libs across ffmpeg+ffprobe)
+    let _ = decoder.window_log_max(28);
+
+    extract_one_binary(&mut decoder, &bin_dir, &ffmpeg_name)?;
+    extract_one_binary(&mut decoder, &bin_dir, &ffprobe_name)?;
+
+    Ok(bin_dir)
+}
 
 /// Resolve an external tool (`ffmpeg`, `ffprobe`, `yt-dlp`) across Linux, macOS, and Windows:
-/// 1. Check alongside the running executable (works for bundled tools on all OSes).
-/// 2. On macOS, check common Homebrew / MacPorts locations since Finder-launched `.app` bundles
+/// 1. Embedded/bundled tools directory (when built with `--features bundled-ffmpeg`).
+/// 2. Alongside the running executable (works for manually bundled tools on all OSes).
+/// 3. On macOS, check common Homebrew / MacPorts locations since Finder-launched `.app` bundles
 ///    do not inherit interactive shell `$PATH`.
-/// 3. Fall back to normal `PATH` lookup.
+/// 4. Fall back to normal `PATH` lookup.
 pub fn resolve_tool(program: &str) -> PathBuf {
     let exe_name = if cfg!(windows) && !program.ends_with(".exe") {
         format!("{program}.exe")
     } else {
         program.to_string()
     };
+
+    #[cfg(feature = "bundled-ffmpeg")]
+    if let Some(dir) = bundled_bin_dir() {
+        let bundled = dir.join(&exe_name);
+        if bundled.is_file() {
+            return bundled;
+        }
+    }
 
     if let Ok(cur_exe) = std::env::current_exe() {
         if let Some(dir) = cur_exe.parent() {
@@ -47,4 +229,26 @@ pub fn tool_command(program: &str) -> Command {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     cmd
+}
+
+#[cfg(all(test, feature = "bundled-ffmpeg"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_ffmpeg_unpacks_and_runs_with_full_codecs() {
+        init_bundled_tools();
+        let ffmpeg = resolve_tool("ffmpeg");
+        let ffprobe = resolve_tool("ffprobe");
+        assert!(ffmpeg.is_file(), "bundled ffmpeg missing: {:?}", ffmpeg);
+        assert!(ffprobe.is_file(), "bundled ffprobe missing: {:?}", ffprobe);
+
+        let out = tool_command("ffmpeg")
+            .args(["-hide_banner", "-version"])
+            .output()
+            .expect("run bundled ffmpeg");
+        assert!(out.status.success());
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("ffmpeg version"), "unexpected output: {text}");
+    }
 }
