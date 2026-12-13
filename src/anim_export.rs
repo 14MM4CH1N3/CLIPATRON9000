@@ -436,6 +436,13 @@ fn build_anim_video_graph(
         }
         None => {
             let mut f = Vec::new();
+            if crate::media::is_animated_image_codec(&req.media.video_codec) {
+                let clip_duration = (req.end_secs - req.start_secs).max(0.05);
+                f.push(format!(
+                    "trim=start={:.6}:duration={clip_duration:.6},setpts=PTS-STARTPTS",
+                    req.start_secs
+                ));
+            }
             if speed_changed {
                 f.push(format!("setpts=(PTS-STARTPTS)/{speed:.6}"));
             }
@@ -568,11 +575,12 @@ fn run_gifski_export(
 
     // Spawn FFmpeg frame decoder piping raw RGBA directly into memory (zero temp PNGs!)
     let mut cmd = crate::platform::tool_command("ffmpeg");
-    cmd.args(["-v", "error", "-nostdin"])
-        .args(["-ss", &format!("{:.6}", req.start_secs)])
-        .args(["-t", &format!("{clip_duration:.6}")])
-        .arg("-i")
-        .arg(&req.media.path);
+    cmd.args(["-v", "error", "-nostdin"]);
+    if !crate::media::is_animated_image_codec(&req.media.video_codec) {
+        cmd.args(["-ss", &format!("{:.6}", req.start_secs)])
+            .args(["-t", &format!("{clip_duration:.6}")]);
+    }
+    cmd.arg("-i").arg(&req.media.path);
 
     let (banner_idx, overlay_idx) = attach_visual_layer_inputs(&mut cmd, layers);
     let graph = build_anim_video_graph(req, speed, fps, layers, banner_idx, overlay_idx);
@@ -747,11 +755,12 @@ fn build_ffmpeg_anim_command(
     layers: &PreparedVisualLayers,
 ) -> Result<Command, ExportError> {
     let mut cmd = crate::platform::tool_command("ffmpeg");
-    cmd.args(["-y", "-v", "error", "-nostdin", "-nostats", "-progress", "pipe:1"])
-        .args(["-ss", &format!("{:.6}", req.start_secs)])
-        .args(["-t", &format!("{clip_duration:.6}")])
-        .arg("-i")
-        .arg(&req.media.path);
+    cmd.args(["-y", "-v", "error", "-nostdin", "-nostats", "-progress", "pipe:1"]);
+    if !crate::media::is_animated_image_codec(&req.media.video_codec) {
+        cmd.args(["-ss", &format!("{:.6}", req.start_secs)])
+            .args(["-t", &format!("{clip_duration:.6}")]);
+    }
+    cmd.arg("-i").arg(&req.media.path);
 
     let (banner_idx, overlay_idx) = attach_visual_layer_inputs(&mut cmd, layers);
     let base_graph = build_anim_video_graph(req, speed, fps, layers, banner_idx, overlay_idx);

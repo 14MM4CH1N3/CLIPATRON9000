@@ -160,10 +160,31 @@ fn looks_like_direct_media_url(url: &str) -> bool {
     };
     let path_lower = parsed.path().to_ascii_lowercase();
     [
-        ".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".flv", ".wmv", ".ts", ".gif",
+        ".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".flv", ".wmv", ".ts", ".gif", ".webp",
+        ".apng", ".avif",
     ]
     .iter()
     .any(|ext| path_lower.ends_with(ext))
+}
+
+fn extension_for_content_type(content_type: &str) -> Option<&'static str> {
+    let ct = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match ct.as_str() {
+        "image/gif" => Some("gif"),
+        "image/webp" => Some("webp"),
+        "image/apng" => Some("apng"),
+        "image/avif" => Some("avif"),
+        "video/mp4" => Some("mp4"),
+        "video/webm" => Some("webm"),
+        "video/x-matroska" => Some("mkv"),
+        "video/quicktime" => Some("mov"),
+        _ => None,
+    }
 }
 
 fn download_remote(
@@ -182,7 +203,20 @@ fn download_remote(
     }
 
     if has_yt_dlp() {
-        download_with_yt_dlp(url, job_dir, cancel_flag, send)
+        match download_with_yt_dlp(url, job_dir, cancel_flag, send) {
+            Ok(res) => Ok(res),
+            Err(DownloadError::Cancelled) => Err(DownloadError::Cancelled),
+            Err(yt_err) => {
+                // Fallback to direct HTTP download for extensionless CDN/GIF links
+                if let Ok(res) = download_direct_http(url, job_dir, cancel_flag, send) {
+                    Ok(res)
+                } else if cancel_flag.load(Ordering::Relaxed) {
+                    Err(DownloadError::Cancelled)
+                } else {
+                    Err(yt_err)
+                }
+            }
+        }
     } else {
         download_direct_http(url, job_dir, cancel_flag, send).map_err(|err| match err {
             DownloadError::Cancelled => DownloadError::Cancelled,
@@ -220,17 +254,21 @@ fn download_direct_http(
         )));
     }
 
-    if let Some(content_type) = response
+    let content_type_ext = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-    {
-        if content_type.to_ascii_lowercase().starts_with("text/html") {
-            return Err(DownloadError::Message(
-                "URL points to an HTML page, not a direct video file.".to_string(),
-            ));
-        }
-    }
+        .map(|ct| {
+            if ct.to_ascii_lowercase().starts_with("text/html") {
+                Err(DownloadError::Message(
+                    "URL points to an HTML page, not a direct video or GIF file.".to_string(),
+                ))
+            } else {
+                Ok(extension_for_content_type(ct))
+            }
+        })
+        .transpose()?
+        .flatten();
 
     let filename = Url::parse(url)
         .ok()
@@ -240,7 +278,10 @@ fn download_direct_http(
                 .map(|s| s.to_string())
         })
         .filter(|name| !name.is_empty() && name.contains('.'))
-        .unwrap_or_else(|| "downloaded_video.mp4".to_string());
+        .unwrap_or_else(|| {
+            let ext = content_type_ext.unwrap_or("mp4");
+            format!("downloaded_media.{ext}")
+        });
 
     let dest = job_dir.join(&filename);
     let mut file = File::create(&dest)

@@ -121,11 +121,18 @@ impl PlaybackSession {
         let (video_tx, video_rx) = mpsc::sync_channel::<DecodedFrame>(4);
 
         let mut v_cmd = crate::platform::tool_command("ffmpeg");
-        v_cmd
-            .args(["-v", "error", "-nostdin"])
-            .args(["-ss", &format!("{start_secs:.6}")])
-            .arg("-i")
-            .arg(&info.path);
+        v_cmd.args(["-v", "error", "-nostdin"]);
+        if crate::media::is_animated_image_codec(&info.video_codec) {
+            v_cmd.arg("-i").arg(&info.path);
+            if start_secs > 0.001 {
+                v_cmd.args(["-ss", &format!("{start_secs:.6}")]);
+            }
+        } else {
+            v_cmd
+                .args(["-ss", &format!("{start_secs:.6}")])
+                .arg("-i")
+                .arg(&info.path);
+        }
         append_video_filter_args(
             &mut v_cmd,
             info,
@@ -1543,11 +1550,19 @@ fn extract_fast_thumb(
     thumb_h: u32,
 ) -> Result<DecodedFrame, String> {
     let scale = format!("scale={thumb_w}:{thumb_h}:flags=fast_bilinear");
-    let output = crate::platform::tool_command("ffmpeg")
-        .args(["-v", "error", "-nostdin"])
-        .args(["-ss", &format!("{ts_secs:.4}")])
-        .arg("-i")
-        .arg(&info.path)
+    let mut cmd = crate::platform::tool_command("ffmpeg");
+    cmd.args(["-v", "error", "-nostdin"]);
+    if crate::media::is_animated_image_codec(&info.video_codec) {
+        cmd.arg("-i").arg(&info.path);
+        if ts_secs > 0.001 {
+            cmd.args(["-ss", &format!("{ts_secs:.4}")]);
+        }
+    } else {
+        cmd.args(["-ss", &format!("{ts_secs:.4}")])
+            .arg("-i")
+            .arg(&info.path);
+    }
+    let output = cmd
         .args([
             "-an",
             "-sn",
@@ -1598,10 +1613,17 @@ fn extract_single_frame(
     subtitle_track: Option<usize>,
 ) -> Result<DecodedFrame, String> {
     let mut cmd = crate::platform::tool_command("ffmpeg");
-    cmd.args(["-v", "error", "-nostdin"])
-        .args(["-ss", &format!("{ts_secs:.6}")])
-        .arg("-i")
-        .arg(&info.path);
+    cmd.args(["-v", "error", "-nostdin"]);
+    if crate::media::is_animated_image_codec(&info.video_codec) {
+        cmd.arg("-i").arg(&info.path);
+        if ts_secs > 0.001 {
+            cmd.args(["-ss", &format!("{ts_secs:.6}")]);
+        }
+    } else {
+        cmd.args(["-ss", &format!("{ts_secs:.6}")])
+            .arg("-i")
+            .arg(&info.path);
+    }
     append_video_filter_args(
         &mut cmd,
         info,

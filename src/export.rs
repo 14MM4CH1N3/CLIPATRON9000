@@ -1127,9 +1127,13 @@ fn build_ffmpeg_command(
     let mut cmd = crate::platform::tool_command("ffmpeg");
     cmd.args(["-y", "-v", "error", "-nostdin", "-nostats", "-progress", "pipe:1"]);
 
-    // Input 0: source video trimmed to [start, start + clip_duration]
-    cmd.args(["-ss", &format!("{:.6}", req.start_secs)]);
-    cmd.args(["-t", &format!("{clip_duration:.6}")]);
+    // Input 0: source video/GIF trimmed to [start, start + clip_duration].
+    // Animated images (GIF/WebP/APNG) use filter-level trim so delta frames decode cleanly from frame 0.
+    let anim_filter_trim = crate::media::is_animated_image_codec(&req.media.video_codec);
+    if !anim_filter_trim {
+        cmd.args(["-ss", &format!("{:.6}", req.start_secs)]);
+        cmd.args(["-t", &format!("{clip_duration:.6}")]);
+    }
     cmd.arg("-i").arg(&req.media.path);
 
     let mut next_input: usize = 1;
@@ -1258,6 +1262,12 @@ fn build_ffmpeg_command(
             }
             None => {
                 let mut f = Vec::new();
+                if anim_filter_trim {
+                    f.push(format!(
+                        "trim=start={:.6}:duration={clip_duration:.6},setpts=PTS-STARTPTS",
+                        req.start_secs
+                    ));
+                }
                 if speed_changed {
                     f.push(format!("setpts=(PTS-STARTPTS)/{speed:.6}"));
                 }
@@ -1392,12 +1402,18 @@ fn build_ffmpeg_command(
             }
             None => {
                 let mut filters = Vec::new();
+                if anim_filter_trim {
+                    filters.push(format!(
+                        "trim=start={:.6}:duration={clip_duration:.6},setpts=PTS-STARTPTS",
+                        req.start_secs
+                    ));
+                }
                 if speed_changed {
                     filters.push(format!("setpts=(PTS-STARTPTS)/{speed:.6}"));
                 }
                 if let Some(scale) = &scale_opt {
                     filters.push(scale.clone());
-                } else if req.web_optimize || matches!(video_encoder, "libopenh264" | "libx264") {
+                } else if video_encoder != "ffv1" {
                     filters.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string());
                 }
                 cmd.args(["-map", "0:v:0"]);
@@ -2117,5 +2133,112 @@ mod tests {
             let probed4 = probe_media(&path4, None, None, false).expect("probe av1 ll");
             assert_eq!(probed4.video_codec, "av1");
         }
+    }
+
+    #[test]
+    fn loads_and_exports_odd_dimension_animated_gif_and_webp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gif_path = dir.path().join("input_odd.gif");
+        let webp_path = dir.path().join("input_anim.webp");
+
+        let st1 = crate::platform::tool_command("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=2:size=161x121:rate=12",
+                "-loop",
+                "0",
+            ])
+            .arg(&gif_path)
+            .status()
+            .expect("generate odd gif");
+        assert!(st1.success());
+
+        let gif_info = probe_media(&gif_path, None, None, false).expect("probe gif");
+        assert_eq!(gif_info.video_codec, "gif");
+        assert_eq!(gif_info.width, 161);
+        assert_eq!(gif_info.height, 121);
+        assert!(
+            gif_info.duration_secs > 1.5,
+            "got dur {}",
+            gif_info.duration_secs
+        );
+        assert!(gif_info.fps > 5.0, "got fps {}", gif_info.fps);
+
+        // Also test animated WebP duration fallback (ffprobe omits format.duration for WebP)
+        let avail = AvailableEncoders::detect();
+        if avail.has("libwebp_anim") {
+            let st2 = crate::platform::tool_command("ffmpeg")
+                .args([
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=duration=2:size=160x120:rate=10",
+                    "-c:v",
+                    "libwebp_anim",
+                    "-loop",
+                    "0",
+                ])
+                .arg(&webp_path)
+                .status()
+                .expect("generate webp");
+            assert!(st2.success());
+            let webp_info = probe_media(&webp_path, None, None, false).expect("probe webp");
+            assert!(
+                webp_info.duration_secs > 1.0,
+                "animated webp duration fallback should detect ~2s, got {}",
+                webp_info.duration_secs
+            );
+        }
+
+        // Export trimmed mid-GIF (0.5s..1.5s) to H.264 MP4 with text overlay -> even dimensions
+        let out_mp4 = dir.path().join("gif_to_mp4.mp4");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let noop = |_ev: ExportEvent| {};
+        let req = ExportRequest {
+            media: gif_info,
+            output_path: out_mp4,
+            start_secs: 0.5,
+            end_secs: 1.5,
+            speed: 1.0,
+            codec: CodecPreset::H264,
+            advanced: AdvancedExportSettings::from_preset(
+                CodecPreset::H264,
+                QualityPreset::Medium,
+                &avail,
+            ),
+            resolution: ResolutionPreset::Original,
+            aspect_ratio: AspectRatioMode::Original,
+            custom_aspect: None,
+            aspect_fit: AspectFitMode::Crop,
+            custom_width: None,
+            custom_height: None,
+            audio_track: None,
+            external_audio: None,
+            subtitle_track: None,
+            caption: {
+                let mut c = CaptionConfig::default();
+                c.switch_mode(CaptionMode::AboveContent);
+                c.caption_text = "GIF INPUT WORKS".to_string();
+                c
+            },
+            overlays: Vec::new(),
+            web_optimize: false,
+            target_size_mb: None,
+        };
+        let (path, bytes) =
+            run_export_sync(&req, &avail, dir.path(), &cancel, &noop).expect("gif->mp4 export");
+        assert!(bytes > 0);
+        let probed = probe_media(&path, None, None, false).expect("probe mp4");
+        assert_eq!(probed.width % 2, 0);
+        assert_eq!(probed.height % 2, 0);
+        assert!(probed.duration_secs > 0.7 && probed.duration_secs < 1.35);
     }
 }

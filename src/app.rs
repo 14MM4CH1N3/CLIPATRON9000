@@ -32,7 +32,7 @@ use crate::player::VideoPlayer;
 use crate::theme;
 
 const VIDEO_EXTENSIONS: &[&str] = &[
-    "mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "ts", "gif",
+    "mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "ts", "gif", "webp", "apng", "avif",
 ];
 const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "wav", "flac", "ogg", "opus", "m4a", "aac", "wma", "webm", "mkv", "mp4",
@@ -598,8 +598,8 @@ impl ClipatronApp {
         let initial_dir = self.last_browse_dir.clone();
         self.file_dialog_rx = Some(run_file_dialog(ctx, move || {
             let mut dialog = rfd::FileDialog::new()
-                .set_title("Select Video File")
-                .add_filter("Video Files", VIDEO_EXTENSIONS)
+                .set_title("Select Video or GIF File")
+                .add_filter("Video & GIF Files", VIDEO_EXTENSIONS)
                 .add_filter("All Files", &["*"]);
             if let Some(dir) = initial_dir {
                 if dir.is_dir() {
@@ -1351,7 +1351,7 @@ impl ClipatronApp {
                                 egui::TextEdit::singleline(&mut self.source_input)
                                     .id(input_id)
                                     .desired_width(input_width)
-                                    .hint_text("Paste a video URL (YouTube, direct link, etc.) or enter a local file path..."),
+                                    .hint_text("Paste a video or GIF URL (YouTube, direct link, etc.) or enter a local file path..."),
                             );
 
                             if self.focus_source_next_frame {

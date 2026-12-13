@@ -1,5 +1,8 @@
+use std::fs::File;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
+use image::AnimationDecoder;
 use serde::Deserialize;
 
 #[derive(Debug, Clone)]
@@ -275,24 +278,41 @@ pub fn probe_media(
     }
 
     let fps_avg = parse_fps(video_stream.avg_frame_rate.as_deref());
-    let fps = if fps_avg > 0.0 {
-        fps_avg
-    } else {
-        parse_fps(video_stream.r_frame_rate.as_deref())
-    };
+    let fps_r = parse_fps(video_stream.r_frame_rate.as_deref());
+    let mut fps = if fps_avg > 0.0 { fps_avg } else { fps_r };
 
     let format_duration = parsed
         .format
         .as_ref()
         .map(|f| parse_positive_f64(f.duration.as_deref()))
         .unwrap_or(0.0);
-    let duration_secs = if format_duration > 0.0 {
+    let mut duration_secs = if format_duration > 0.0 {
         format_duration
     } else {
         parse_positive_f64(video_stream.duration.as_deref())
     };
 
     let video_codec = video_stream.codec_name.clone().unwrap_or_default();
+
+    // Animated GIFs often report missing duration or 100fps timebase in ffprobe;
+    // inspect exact frame delays directly in pure Rust when needed.
+    if video_codec == "gif" && (duration_secs <= 0.0 || fps <= 0.0 || fps > 60.0) {
+        if let Some((gif_dur, gif_fps)) = probe_gif_timing(path) {
+            if duration_secs <= 0.0 && gif_dur > 0.0 {
+                duration_secs = gif_dur;
+            }
+            if (fps <= 0.0 || fps > 60.0) && gif_fps > 0.0 {
+                fps = gif_fps;
+            }
+        }
+    }
+
+    // Fallback for animated WebP / APNG / streams missing container duration metadata
+    if duration_secs <= 0.0 {
+        if let Some(pkt_dur) = probe_packet_duration_fallback(path, fps) {
+            duration_secs = pkt_dur;
+        }
+    }
 
     let mut audio_tracks = Vec::new();
     let mut subtitle_tracks = Vec::new();
@@ -347,6 +367,96 @@ pub fn probe_media(
         subtitle_tracks,
         is_remote,
     })
+}
+
+pub fn is_animated_image_codec(codec: &str) -> bool {
+    matches!(codec, "gif" | "webp" | "apng")
+}
+
+/// Pure-Rust GIF timing inspector: reads frame delays to get exact total duration and average FPS.
+fn probe_gif_timing(path: &Path) -> Option<(f64, f64)> {
+    let file = File::open(path).ok()?;
+    let decoder = image::codecs::gif::GifDecoder::new(BufReader::new(file)).ok()?;
+    let mut total_ms: f64 = 0.0;
+    let mut frames: u64 = 0;
+    for frame in decoder.into_frames() {
+        let frame = frame.ok()?;
+        let (num, den) = frame.delay().numer_denom_ms();
+        let ms = if den > 0 && num > 0 {
+            num as f64 / den as f64
+        } else {
+            // Standard browser/FFmpeg fallback for 0-delay GIF frames (100ms = 10fps)
+            100.0
+        };
+        total_ms += ms.max(10.0);
+        frames += 1;
+    }
+    if frames == 0 || total_ms <= 0.0 {
+        return None;
+    }
+    let dur_secs = total_ms / 1000.0;
+    let avg_fps = (frames as f64 / dur_secs).clamp(1.0, 60.0);
+    Some((dur_secs, avg_fps))
+}
+
+/// Fallback duration probe via ffprobe packet inspection for animated WebP / APNG / headerless streams.
+fn probe_packet_duration_fallback(path: &Path, fallback_fps: f64) -> Option<f64> {
+    let output = crate::platform::tool_command("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "packet=pts_time,duration_time",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut max_end: f64 = 0.0;
+    let mut sum_dur: f64 = 0.0;
+    let mut count: u64 = 0;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        count += 1;
+        let mut parts = line.split(',');
+        let pts = parts
+            .next()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let dur = parts
+            .next()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0);
+        if let Some(d) = dur {
+            sum_dur += d;
+        }
+        if let Some(p) = pts {
+            let end = p + dur.unwrap_or(0.0);
+            if end > max_end {
+                max_end = end;
+            }
+        }
+    }
+    if max_end > 0.0 {
+        Some(max_end)
+    } else if sum_dur > 0.0 {
+        Some(sum_dur)
+    } else if count > 1 {
+        let fps = if fallback_fps > 0.0 { fallback_fps } else { 15.0 };
+        Some(count as f64 / fps)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

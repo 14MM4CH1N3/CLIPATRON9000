@@ -227,7 +227,7 @@ pub fn paint_standby_hud(painter: &egui::Painter, rect: Rect) {
     painter.text(
         c + Vec2::new(0.0, 24.0),
         Align2::CENTER_CENTER,
-        "Paste a video URL or local path above, click Browse, or drop a video file here.",
+        "Paste a video or GIF URL/path above, click Browse, or drop a file here.",
         FontId::proportional(13.0),
         TEXT_SECONDARY,
     );
