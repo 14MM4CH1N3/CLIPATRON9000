@@ -257,6 +257,7 @@ pub fn evaluate_keyframes_pose(
     pose
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn apply_timed_transform_to_keyframes(
     base: EvaluatedOverlayPose,

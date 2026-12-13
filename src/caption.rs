@@ -8,10 +8,11 @@ use ab_glyph::{point, Font, FontVec, GlyphId, PxScale, ScaleFont};
 use image::{ImageFormat, Rgba, RgbaImage};
 
 use crate::overlay::{
-    evaluate_keyframes_pose, EvaluatedOverlayPose, OverlayKeyframe,
+    apply_transform_effects_to_pose, evaluate_keyframes_pose, EvaluatedOverlayPose,
+    OverlayKeyframe, OverlayTransformEffect, OverlayTransformKind,
 };
 #[cfg(test)]
-use crate::overlay::{apply_timed_transform_to_keyframes, OverlayTransformKind};
+use crate::overlay::apply_timed_transform_to_keyframes;
 
 const FONT_CONDENSED_BOLD: &[u8] = include_bytes!("../assets/fonts/NotoSans-CondensedBold.ttf");
 const FONT_IMPACT_BLACK: &[u8] = include_bytes!("../assets/fonts/NotoSans-CondensedBlack.ttf");
@@ -349,6 +350,106 @@ pub struct TextStyleFlags {
     pub strikethrough: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextOutlineSettings {
+    pub enabled: bool,
+    pub thickness: f32,
+    pub color: [u8; 3],
+}
+
+impl TextOutlineSettings {
+    pub const fn off() -> Self {
+        Self {
+            enabled: false,
+            thickness: 1.0,
+            color: [0, 0, 0],
+        }
+    }
+
+    pub const fn on_default() -> Self {
+        Self {
+            enabled: true,
+            thickness: 1.0,
+            color: [0, 0, 0],
+        }
+    }
+
+    pub fn hash_into(&self, h: &mut impl Hasher) {
+        self.enabled.hash(h);
+        self.thickness.to_bits().hash(h);
+        self.color.hash(h);
+    }
+}
+
+impl Default for TextOutlineSettings {
+    fn default() -> Self {
+        Self::on_default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextVisualFx {
+    pub blur: f32,      // 0.0..=2.0 (0 = off)
+    pub rgb_split: f32, // 0.0..=2.0 (0 = off)
+    pub invert: bool,
+    pub grayscale: bool,
+    pub shake: f32, // 0.0..=2.0 (0 = off)
+}
+
+impl Default for TextVisualFx {
+    fn default() -> Self {
+        Self {
+            blur: 0.0,
+            rgb_split: 0.0,
+            invert: false,
+            grayscale: false,
+            shake: 0.0,
+        }
+    }
+}
+
+impl TextVisualFx {
+    pub fn is_active(&self) -> bool {
+        self.has_pixel_fx() || self.has_motion_fx()
+    }
+
+    pub fn has_pixel_fx(&self) -> bool {
+        self.blur > 0.01 || self.rgb_split > 0.01 || self.invert || self.grayscale
+    }
+
+    pub fn has_motion_fx(&self) -> bool {
+        self.shake > 0.01
+    }
+
+    pub fn active_tags(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.blur > 0.01 {
+            out.push("Blur");
+        }
+        if self.rgb_split > 0.01 {
+            out.push("RGB");
+        }
+        if self.invert {
+            out.push("Inv");
+        }
+        if self.grayscale {
+            out.push("Gray");
+        }
+        if self.shake > 0.01 {
+            out.push("Shake");
+        }
+        out
+    }
+
+    pub fn hash_into(&self, h: &mut impl Hasher) {
+        self.blur.to_bits().hash(h);
+        self.rgb_split.to_bits().hash(h);
+        self.invert.hash(h);
+        self.grayscale.hash(h);
+        self.shake.to_bits().hash(h);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FloatingTextItem {
     pub id: u64,
@@ -359,24 +460,28 @@ pub struct FloatingTextItem {
     pub rotation_deg: f32, // clockwise degrees (-180..=180)
     pub opacity: f32,      // 0.0..=1.0
     pub text_color: [u8; 3],
+    pub outline: TextOutlineSettings,
     pub enabled: bool,
     pub style: TextStyleFlags,
     /// Optional per-text timeline visibility (OFF by default -> visible for entire clip).
     pub timed: bool,
     pub start_secs: Option<f64>,
     pub end_secs: Option<f64>,
-    /// Timed motion/transform keyframes & fades (active when `timed == true`).
+    /// Timed motion/transform keyframes, tracked applied transforms, fades, and per-text visual FX.
     pub keyframes: Vec<OverlayKeyframe>,
+    pub applied_transforms: Vec<OverlayTransformEffect>,
     pub fade_in_secs: f64,
     pub fade_out_secs: f64,
+    pub visual_fx: TextVisualFx,
 }
 
 impl FloatingTextItem {
     pub fn has_motion_animation(&self) -> bool {
-        self.timed
-            && (self.keyframes.len() >= 2
-                || self.fade_in_secs > 0.005
-                || self.fade_out_secs > 0.005)
+        self.keyframes.len() >= 2
+            || self.applied_transforms.iter().any(|t| t.enabled)
+            || self.fade_in_secs > 0.005
+            || self.fade_out_secs > 0.005
+            || self.visual_fx.has_motion_fx()
     }
 
     pub fn base_pose(&self) -> EvaluatedOverlayPose {
@@ -395,20 +500,47 @@ impl FloatingTextItem {
         clip_start_secs: f64,
         clip_end_secs: f64,
     ) -> EvaluatedOverlayPose {
-        if !self.timed {
-            return self.base_pose();
-        }
-        evaluate_keyframes_pose(
+        let mut pose = evaluate_keyframes_pose(
             self.base_pose(),
             &self.keyframes,
-            self.fade_in_secs,
-            self.fade_out_secs,
+            0.0,
+            0.0,
             self.start_secs,
             self.end_secs,
             t_secs,
             clip_start_secs,
             clip_end_secs,
-        )
+        );
+        apply_transform_effects_to_pose(&mut pose, &self.applied_transforms, t_secs, 0.1, 20.0);
+        if self.visual_fx.shake > 0.01 {
+            let amp = 0.018 * self.visual_fx.shake.clamp(0.0, 2.5);
+            pose.pos_x += (t_secs as f32 * 53.0).sin() * amp;
+            pose.pos_y += (t_secs as f32 * 67.0).cos() * amp;
+        }
+        let ov_start = if self.timed {
+            self.start_secs.unwrap_or(clip_start_secs)
+        } else {
+            clip_start_secs
+        };
+        let ov_end = if self.timed {
+            self.end_secs
+                .or_else(|| (clip_end_secs > 0.0).then_some(clip_end_secs))
+        } else {
+            (clip_end_secs > 0.0).then_some(clip_end_secs)
+        };
+        let mut fade = 1.0_f32;
+        if self.fade_in_secs > 0.005 {
+            let dt = (t_secs - ov_start).max(0.0);
+            fade = fade.min((dt / self.fade_in_secs).clamp(0.0, 1.0) as f32);
+        }
+        if self.fade_out_secs > 0.005 {
+            if let Some(e) = ov_end {
+                let dt = (e - t_secs).max(0.0);
+                fade = fade.min((dt / self.fade_out_secs).clamp(0.0, 1.0) as f32);
+            }
+        }
+        pose.opacity = (pose.opacity * fade).clamp(0.0, 1.0);
+        pose
     }
 }
 
@@ -448,25 +580,28 @@ pub struct CaptionConfig {
     pub top_bottom_start_secs: Option<f64>,
     pub top_bottom_end_secs: Option<f64>,
     pub top_bottom_keyframes: Vec<OverlayKeyframe>,
+    pub top_bottom_applied_transforms: Vec<OverlayTransformEffect>,
     pub top_bottom_fade_in_secs: f64,
     pub top_bottom_fade_out_secs: f64,
     pub free_primary_timed: bool,
     pub free_primary_start_secs: Option<f64>,
     pub free_primary_end_secs: Option<f64>,
     pub free_primary_keyframes: Vec<OverlayKeyframe>,
+    pub free_primary_applied_transforms: Vec<OverlayTransformEffect>,
     pub free_primary_fade_in_secs: f64,
     pub free_primary_fade_out_secs: f64,
+    pub free_primary_fx: TextVisualFx,
     pub font: FontChoice,
     pub emoji_style: EmojiStyle,
     pub size_scale: f32,
-    /// Independent font colors per text type: Above Video Banner, Top/Bottom, and primary Free Floating (#1).
+    /// Independent font colors & outline settings per text type.
     pub above_text_color: [u8; 3],
     pub top_bottom_text_color: [u8; 3],
     pub free_text_color: [u8; 3],
     pub banner_bg_color: [u8; 3],
-    pub outline_enabled: bool,
-    pub outline_thickness: f32,
-    pub outline_color: [u8; 3],
+    pub above_outline: TextOutlineSettings,
+    pub top_bottom_outline: TextOutlineSettings,
+    pub free_primary_outline: TextOutlineSettings,
 }
 
 impl Default for CaptionConfig {
@@ -494,14 +629,17 @@ impl Default for CaptionConfig {
             top_bottom_start_secs: None,
             top_bottom_end_secs: None,
             top_bottom_keyframes: Vec::new(),
+            top_bottom_applied_transforms: Vec::new(),
             top_bottom_fade_in_secs: 0.0,
             top_bottom_fade_out_secs: 0.0,
             free_primary_timed: false,
             free_primary_start_secs: None,
             free_primary_end_secs: None,
             free_primary_keyframes: Vec::new(),
+            free_primary_applied_transforms: Vec::new(),
             free_primary_fade_in_secs: 0.0,
             free_primary_fade_out_secs: 0.0,
+            free_primary_fx: TextVisualFx::default(),
             font: FontChoice::Builtin(BuiltinFont::CondensedBold),
             emoji_style: EmojiStyle::Color3D,
             size_scale: 1.0,
@@ -509,9 +647,9 @@ impl Default for CaptionConfig {
             top_bottom_text_color: [255, 255, 255],
             free_text_color: [255, 255, 255],
             banner_bg_color: [255, 255, 255],
-            outline_enabled: false,
-            outline_thickness: 1.0,
-            outline_color: [0, 0, 0],
+            above_outline: TextOutlineSettings::off(),
+            top_bottom_outline: TextOutlineSettings::on_default(),
+            free_primary_outline: TextOutlineSettings::on_default(),
         }
     }
 }
@@ -543,7 +681,6 @@ impl CaptionConfig {
                     }
                 }
                 self.font = FontChoice::Builtin(BuiltinFont::CondensedBold);
-                self.outline_enabled = false;
                 self.uppercase = false;
             }
             CaptionMode::OnContent => {
@@ -559,9 +696,6 @@ impl CaptionConfig {
                     }
                 }
                 self.font = FontChoice::Builtin(BuiltinFont::ImpactBlack);
-                self.outline_color = [0, 0, 0];
-                self.outline_enabled = true;
-                self.outline_thickness = 1.0;
                 self.uppercase = true;
             }
             CaptionMode::Off => {}
@@ -645,15 +779,31 @@ impl CaptionConfig {
     pub fn has_top_bottom_motion(&self) -> bool {
         self.top_bottom_timed
             && (self.top_bottom_keyframes.len() >= 2
+                || self.top_bottom_applied_transforms.iter().any(|t| t.enabled)
                 || self.top_bottom_fade_in_secs > 0.005
                 || self.top_bottom_fade_out_secs > 0.005)
     }
 
     pub fn has_free_primary_motion(&self) -> bool {
-        self.free_primary_timed
-            && (self.free_primary_keyframes.len() >= 2
-                || self.free_primary_fade_in_secs > 0.005
-                || self.free_primary_fade_out_secs > 0.005)
+        self.free_primary_keyframes.len() >= 2
+            || self
+                .free_primary_applied_transforms
+                .iter()
+                .any(|t| t.enabled)
+            || self.free_primary_fade_in_secs > 0.005
+            || self.free_primary_fade_out_secs > 0.005
+            || self.free_primary_fx.has_motion_fx()
+    }
+
+    pub fn has_any_outline(&self) -> bool {
+        (self.is_above_enabled() && self.above_outline.enabled)
+            || (self.is_top_bottom_enabled() && self.top_bottom_outline.enabled)
+            || (self.is_free_enabled()
+                && (self.free_primary_outline.enabled
+                    || self
+                        .extra_free_texts
+                        .iter()
+                        .any(|it| it.enabled && it.outline.enabled)))
     }
 
     pub fn evaluate_top_bottom_pose_at(
@@ -672,17 +822,41 @@ impl CaptionConfig {
         if !self.top_bottom_timed {
             return base;
         }
-        evaluate_keyframes_pose(
+        let mut pose = evaluate_keyframes_pose(
             base,
             &self.top_bottom_keyframes,
-            self.top_bottom_fade_in_secs,
-            self.top_bottom_fade_out_secs,
+            0.0,
+            0.0,
             self.top_bottom_start_secs,
             self.top_bottom_end_secs,
             t_secs,
             clip_start_secs,
             clip_end_secs,
-        )
+        );
+        apply_transform_effects_to_pose(
+            &mut pose,
+            &self.top_bottom_applied_transforms,
+            t_secs,
+            0.1,
+            4.0,
+        );
+        let ov_start = self.top_bottom_start_secs.unwrap_or(clip_start_secs);
+        let ov_end = self
+            .top_bottom_end_secs
+            .or_else(|| (clip_end_secs > 0.0).then_some(clip_end_secs));
+        let mut fade = 1.0_f32;
+        if self.top_bottom_fade_in_secs > 0.005 {
+            let dt = (t_secs - ov_start).max(0.0);
+            fade = fade.min((dt / self.top_bottom_fade_in_secs).clamp(0.0, 1.0) as f32);
+        }
+        if self.top_bottom_fade_out_secs > 0.005 {
+            if let Some(e) = ov_end {
+                let dt = (e - t_secs).max(0.0);
+                fade = fade.min((dt / self.top_bottom_fade_out_secs).clamp(0.0, 1.0) as f32);
+            }
+        }
+        pose.opacity = (pose.opacity * fade).clamp(0.0, 1.0);
+        pose
     }
 
     pub fn evaluate_free_primary_pose_at(
@@ -698,20 +872,53 @@ impl CaptionConfig {
             rotation_deg: self.free_rotation_deg,
             opacity: self.free_primary_opacity,
         };
-        if !self.free_primary_timed {
-            return base;
-        }
-        evaluate_keyframes_pose(
+        let mut pose = evaluate_keyframes_pose(
             base,
             &self.free_primary_keyframes,
-            self.free_primary_fade_in_secs,
-            self.free_primary_fade_out_secs,
+            0.0,
+            0.0,
             self.free_primary_start_secs,
             self.free_primary_end_secs,
             t_secs,
             clip_start_secs,
             clip_end_secs,
-        )
+        );
+        apply_transform_effects_to_pose(
+            &mut pose,
+            &self.free_primary_applied_transforms,
+            t_secs,
+            0.1,
+            20.0,
+        );
+        if self.free_primary_fx.shake > 0.01 {
+            let amp = 0.018 * self.free_primary_fx.shake.clamp(0.0, 2.5);
+            pose.pos_x += (t_secs as f32 * 53.0).sin() * amp;
+            pose.pos_y += (t_secs as f32 * 67.0).cos() * amp;
+        }
+        let ov_start = if self.free_primary_timed {
+            self.free_primary_start_secs.unwrap_or(clip_start_secs)
+        } else {
+            clip_start_secs
+        };
+        let ov_end = if self.free_primary_timed {
+            self.free_primary_end_secs
+                .or_else(|| (clip_end_secs > 0.0).then_some(clip_end_secs))
+        } else {
+            (clip_end_secs > 0.0).then_some(clip_end_secs)
+        };
+        let mut fade = 1.0_f32;
+        if self.free_primary_fade_in_secs > 0.005 {
+            let dt = (t_secs - ov_start).max(0.0);
+            fade = fade.min((dt / self.free_primary_fade_in_secs).clamp(0.0, 1.0) as f32);
+        }
+        if self.free_primary_fade_out_secs > 0.005 {
+            if let Some(e) = ov_end {
+                let dt = (e - t_secs).max(0.0);
+                fade = fade.min((dt / self.free_primary_fade_out_secs).clamp(0.0, 1.0) as f32);
+            }
+        }
+        pose.opacity = (pose.opacity * fade).clamp(0.0, 1.0);
+        pose
     }
 
     #[cfg(test)]
@@ -807,6 +1014,21 @@ impl CaptionConfig {
                 k.opacity.to_bits().hash(h);
             }
         };
+        let hash_trs =
+            |trs: &[OverlayTransformEffect], h: &mut std::collections::hash_map::DefaultHasher| {
+                trs.len().hash(h);
+                for tr in trs {
+                    tr.id.hash(h);
+                    tr.kind.hash(h);
+                    tr.enabled.hash(h);
+                    tr.from_secs.to_bits().hash(h);
+                    tr.to_secs.to_bits().hash(h);
+                    tr.start_a.to_bits().hash(h);
+                    tr.start_b.to_bits().hash(h);
+                    tr.end_a.to_bits().hash(h);
+                    tr.end_b.to_bits().hash(h);
+                }
+            };
         let hash_pose =
             |p: EvaluatedOverlayPose, h: &mut std::collections::hash_map::DefaultHasher| {
                 ((p.pos_x * 1000.0).round() as i32).hash(h);
@@ -818,6 +1040,7 @@ impl CaptionConfig {
         self.top_bottom_fade_in_secs.to_bits().hash(&mut h);
         self.top_bottom_fade_out_secs.to_bits().hash(&mut h);
         hash_kfs(&self.top_bottom_keyframes, &mut h);
+        hash_trs(&self.top_bottom_applied_transforms, &mut h);
         let tb_vis = is_text_block_visible_at(
             self.top_bottom_timed,
             self.top_bottom_start_secs,
@@ -834,6 +1057,8 @@ impl CaptionConfig {
         self.free_primary_fade_in_secs.to_bits().hash(&mut h);
         self.free_primary_fade_out_secs.to_bits().hash(&mut h);
         hash_kfs(&self.free_primary_keyframes, &mut h);
+        hash_trs(&self.free_primary_applied_transforms, &mut h);
+        self.free_primary_fx.hash_into(&mut h);
         let fp_vis = is_text_block_visible_at(
             self.free_primary_timed,
             self.free_primary_start_secs,
@@ -858,10 +1083,13 @@ impl CaptionConfig {
             it.rotation_deg.to_bits().hash(&mut h);
             it.opacity.to_bits().hash(&mut h);
             it.text_color.hash(&mut h);
+            it.outline.hash_into(&mut h);
             it.style.hash(&mut h);
             it.fade_in_secs.to_bits().hash(&mut h);
             it.fade_out_secs.to_bits().hash(&mut h);
             hash_kfs(&it.keyframes, &mut h);
+            hash_trs(&it.applied_transforms, &mut h);
+            it.visual_fx.hash_into(&mut h);
             let it_vis = is_text_block_visible_at(
                 it.timed,
                 it.start_secs,
@@ -884,9 +1112,9 @@ impl CaptionConfig {
         self.top_bottom_text_color.hash(&mut h);
         self.free_text_color.hash(&mut h);
         self.banner_bg_color.hash(&mut h);
-        self.outline_enabled.hash(&mut h);
-        self.outline_thickness.to_bits().hash(&mut h);
-        self.outline_color.hash(&mut h);
+        self.above_outline.hash_into(&mut h);
+        self.top_bottom_outline.hash_into(&mut h);
+        self.free_primary_outline.hash_into(&mut h);
         video_w.hash(&mut h);
         video_h.hash(&mut h);
         h.finish()
@@ -1064,7 +1292,7 @@ pub struct TimedCaptionLayer {
     pub end_secs: Option<f64>,
 }
 
-/// An `"On Timeline"` text block with animated transforms (Rotate / Move / Scale / Fade)
+/// A text block with animated transforms (Rotate / Move / Scale / Fade / Shake)
 /// to be rasterized into a lossless APNG for export.
 pub struct AnimatedCaptionLayer {
     /// Pre-rasterized crisp base RGBA image of the text block (either full-frame for Top/Bottom
@@ -1073,6 +1301,9 @@ pub struct AnimatedCaptionLayer {
     pub ref_scale: f32,
     pub base_pose: EvaluatedOverlayPose,
     pub keyframes: Vec<OverlayKeyframe>,
+    pub applied_transforms: Vec<OverlayTransformEffect>,
+    pub shake: f32,
+    pub max_scale: f32,
     pub fade_in_secs: f64,
     pub fade_out_secs: f64,
     pub start_secs: Option<f64>,
@@ -1132,8 +1363,9 @@ fn render_above_banner_only(
         return None;
     }
 
-    let stroke_px = if config.outline_enabled {
-        ((font_px * 0.065 * config.outline_thickness.clamp(0.3, 2.5)).round() as i32).clamp(1, 36)
+    let stroke_px = if config.above_outline.enabled {
+        ((font_px * 0.065 * config.above_outline.thickness.clamp(0.3, 2.5)).round() as i32)
+            .clamp(1, 36)
     } else {
         0
     };
@@ -1183,7 +1415,7 @@ fn render_above_banner_only(
         outline_alpha.as_deref(),
         color_layer.as_deref(),
         config.above_text_color,
-        config.outline_color,
+        config.above_outline.color,
         true,
     );
     Some((img, font_px))
@@ -1251,8 +1483,9 @@ fn render_top_bottom_only(
         (false, false) => desired_px,
     };
 
-    let stroke_px = if config.outline_enabled {
-        ((effective_px * 0.075 * config.outline_thickness.clamp(0.3, 2.5)).round() as i32)
+    let stroke_px = if config.top_bottom_outline.enabled {
+        ((effective_px * 0.075 * config.top_bottom_outline.thickness.clamp(0.3, 2.5)).round()
+            as i32)
             .clamp(1, 36)
     } else {
         0
@@ -1319,7 +1552,7 @@ fn render_top_bottom_only(
         outline_alpha.as_deref(),
         color_layer.as_deref(),
         config.top_bottom_text_color,
-        config.outline_color,
+        config.top_bottom_outline.color,
         false,
     );
     Some((img, effective_px))
@@ -1360,6 +1593,9 @@ pub fn render_caption_layers(
                     opacity: 1.0,
                 },
                 keyframes: config.top_bottom_keyframes.clone(),
+                applied_transforms: config.top_bottom_applied_transforms.clone(),
+                shake: 0.0,
+                max_scale: 4.0,
                 fade_in_secs: config.top_bottom_fade_in_secs,
                 fade_out_secs: config.top_bottom_fade_out_secs,
                 start_secs: config.top_bottom_start_secs,
@@ -1382,12 +1618,17 @@ pub fn render_caption_layers(
         // Primary free-floating text (id = 0)
         if !config.free_text.trim().is_empty() {
             if config.has_free_primary_motion() {
-                let ref_scale = config
+                let mut ref_scale = config
                     .free_primary_keyframes
                     .iter()
                     .map(|k| k.scale)
-                    .fold(config.size_scale, f32::max)
-                    .clamp(0.1, 8.0);
+                    .fold(config.size_scale, f32::max);
+                for tr in &config.free_primary_applied_transforms {
+                    if tr.enabled && tr.kind == OverlayTransformKind::Scale {
+                        ref_scale = ref_scale.max(tr.start_a).max(tr.end_a);
+                    }
+                }
+                ref_scale = ref_scale.clamp(0.1, 8.0);
                 if let Some((block_img, px)) = rasterize_floating_text_image(
                     video_w,
                     video_h,
@@ -1395,11 +1636,10 @@ pub fn render_caption_layers(
                     &apply_case(&config.free_text, config.uppercase),
                     ref_scale,
                     config.free_text_color,
-                    config.outline_enabled,
-                    config.outline_thickness,
-                    config.outline_color,
+                    config.free_primary_outline,
                     config.style,
                     config.emoji_style,
+                    config.free_primary_fx,
                 ) {
                     font_px = px;
                     animated_text_layers.push(AnimatedCaptionLayer {
@@ -1413,10 +1653,21 @@ pub fn render_caption_layers(
                             opacity: config.free_primary_opacity,
                         },
                         keyframes: config.free_primary_keyframes.clone(),
+                        applied_transforms: config.free_primary_applied_transforms.clone(),
+                        shake: config.free_primary_fx.shake,
+                        max_scale: 20.0,
                         fade_in_secs: config.free_primary_fade_in_secs,
                         fade_out_secs: config.free_primary_fade_out_secs,
-                        start_secs: config.free_primary_start_secs,
-                        end_secs: config.free_primary_end_secs,
+                        start_secs: if config.free_primary_timed {
+                            config.free_primary_start_secs
+                        } else {
+                            None
+                        },
+                        end_secs: if config.free_primary_timed {
+                            config.free_primary_end_secs
+                        } else {
+                            None
+                        },
                     });
                 }
             } else if config.free_primary_timed {
@@ -1432,11 +1683,10 @@ pub fn render_caption_layers(
                     config.free_rotation_deg,
                     config.free_primary_opacity,
                     config.free_text_color,
-                    config.outline_enabled,
-                    config.outline_thickness,
-                    config.outline_color,
+                    config.free_primary_outline,
                     config.style,
                     config.emoji_style,
+                    config.free_primary_fx,
                 ) {
                     font_px = px;
                     timed_layers.push(TimedCaptionLayer {
@@ -1460,11 +1710,10 @@ pub fn render_caption_layers(
                     config.free_rotation_deg,
                     config.free_primary_opacity,
                     config.free_text_color,
-                    config.outline_enabled,
-                    config.outline_thickness,
-                    config.outline_color,
+                    config.free_primary_outline,
                     config.style,
                     config.emoji_style,
+                    config.free_primary_fx,
                 ) {
                     font_px = px;
                 }
@@ -1477,12 +1726,17 @@ pub fn render_caption_layers(
                 continue;
             }
             if item.has_motion_animation() {
-                let ref_scale = item
+                let mut ref_scale = item
                     .keyframes
                     .iter()
                     .map(|k| k.scale)
-                    .fold(item.size_scale, f32::max)
-                    .clamp(0.1, 8.0);
+                    .fold(item.size_scale, f32::max);
+                for tr in &item.applied_transforms {
+                    if tr.enabled && tr.kind == OverlayTransformKind::Scale {
+                        ref_scale = ref_scale.max(tr.start_a).max(tr.end_a);
+                    }
+                }
+                ref_scale = ref_scale.clamp(0.1, 8.0);
                 if let Some((block_img, _)) = rasterize_floating_text_image(
                     video_w,
                     video_h,
@@ -1490,21 +1744,23 @@ pub fn render_caption_layers(
                     &apply_case(&item.text, config.uppercase),
                     ref_scale,
                     item.text_color,
-                    config.outline_enabled,
-                    config.outline_thickness,
-                    config.outline_color,
+                    item.outline,
                     item.style,
                     config.emoji_style,
+                    item.visual_fx,
                 ) {
                     animated_text_layers.push(AnimatedCaptionLayer {
                         base_image: block_img,
                         ref_scale,
                         base_pose: item.base_pose(),
                         keyframes: item.keyframes.clone(),
+                        applied_transforms: item.applied_transforms.clone(),
+                        shake: item.visual_fx.shake,
+                        max_scale: 20.0,
                         fade_in_secs: item.fade_in_secs,
                         fade_out_secs: item.fade_out_secs,
-                        start_secs: item.start_secs,
-                        end_secs: item.end_secs,
+                        start_secs: if item.timed { item.start_secs } else { None },
+                        end_secs: if item.timed { item.end_secs } else { None },
                     });
                 }
             } else if item.timed {
@@ -1520,11 +1776,10 @@ pub fn render_caption_layers(
                     item.rotation_deg,
                     item.opacity,
                     item.text_color,
-                    config.outline_enabled,
-                    config.outline_thickness,
-                    config.outline_color,
+                    item.outline,
                     item.style,
                     config.emoji_style,
+                    item.visual_fx,
                 )
                 .is_some()
                 {
@@ -1549,11 +1804,10 @@ pub fn render_caption_layers(
                     item.rotation_deg,
                     item.opacity,
                     item.text_color,
-                    config.outline_enabled,
-                    config.outline_thickness,
-                    config.outline_color,
+                    item.outline,
                     item.style,
                     config.emoji_style,
+                    item.visual_fx,
                 );
             }
         }
@@ -1624,17 +1878,39 @@ pub fn render_animated_caption_layer_apng(
             i as f64 / (n_frames - 1) as f64
         };
         let t_src = ov_s + u * active_src_dur;
-        let pose = evaluate_keyframes_pose(
+        let mut pose = evaluate_keyframes_pose(
             layer.base_pose,
             &layer.keyframes,
-            layer.fade_in_secs,
-            layer.fade_out_secs,
+            0.0,
+            0.0,
             layer.start_secs,
             layer.end_secs,
             t_src,
             clip_start,
             clip_end,
         );
+        apply_transform_effects_to_pose(
+            &mut pose,
+            &layer.applied_transforms,
+            t_src,
+            0.1,
+            layer.max_scale.max(4.0),
+        );
+        if layer.shake > 0.01 {
+            let amp = 0.018 * layer.shake.clamp(0.0, 2.5);
+            pose.pos_x += (t_src as f32 * 53.0).sin() * amp;
+            pose.pos_y += (t_src as f32 * 67.0).cos() * amp;
+        }
+        let mut fade = 1.0_f32;
+        if layer.fade_in_secs > 0.005 {
+            let dt = (t_src - ov_s).max(0.0);
+            fade = fade.min((dt / layer.fade_in_secs).clamp(0.0, 1.0) as f32);
+        }
+        if layer.fade_out_secs > 0.005 {
+            let dt = (ov_e - t_src).max(0.0);
+            fade = fade.min((dt / layer.fade_out_secs).clamp(0.0, 1.0) as f32);
+        }
+        pose.opacity = (pose.opacity * fade).clamp(0.0, 1.0);
         let rel = (pose.scale / ref_s).clamp(0.05, 8.0);
         let dw = (base_w * rel).max(2.0);
         let dh = (base_h * rel).max(2.0);
@@ -1801,7 +2077,7 @@ pub fn render_caption_preview_at(
                 clip_end_secs,
             )
         {
-            let pose = if config.free_primary_timed && time_secs.is_some() {
+            let pose = if time_secs.is_some() {
                 config.evaluate_free_primary_pose_at(eval_t, 0.0, clip_end_secs)
             } else {
                 EvaluatedOverlayPose {
@@ -1827,11 +2103,10 @@ pub fn render_caption_preview_at(
                     pose.rotation_deg,
                     pose.opacity,
                     config.free_text_color,
-                    config.outline_enabled,
-                    config.outline_thickness,
-                    config.outline_color,
+                    config.free_primary_outline,
                     config.style,
                     config.emoji_style,
+                    config.free_primary_fx,
                 ) {
                     font_px = px;
                     floating_boxes.push(fbox);
@@ -1852,7 +2127,7 @@ pub fn render_caption_preview_at(
             ) {
                 continue;
             }
-            let pose = if item.timed && time_secs.is_some() {
+            let pose = if time_secs.is_some() {
                 item.evaluate_pose_at(eval_t, 0.0, clip_end_secs)
             } else {
                 item.base_pose()
@@ -1873,11 +2148,10 @@ pub fn render_caption_preview_at(
                 pose.rotation_deg,
                 pose.opacity,
                 item.text_color,
-                config.outline_enabled,
-                config.outline_thickness,
-                config.outline_color,
+                item.outline,
                 item.style,
                 config.emoji_style,
+                item.visual_fx,
             ) {
                 floating_boxes.push(fbox);
             }
@@ -1933,11 +2207,10 @@ fn rasterize_floating_text_image(
     text: &str,
     size_scale: f32,
     text_color: [u8; 3],
-    outline_enabled: bool,
-    outline_thickness: f32,
-    outline_color: [u8; 3],
+    outline: TextOutlineSettings,
     style: TextStyleFlags,
     emoji_style: EmojiStyle,
+    visual_fx: TextVisualFx,
 ) -> Option<(RgbaImage, f32)> {
     if text.trim().is_empty() {
         return None;
@@ -1956,8 +2229,8 @@ fn rasterize_floating_text_image(
         return None;
     }
 
-    let stroke_px = if outline_enabled {
-        ((font_px * 0.075 * outline_thickness.clamp(0.3, 2.5)).round() as i32).clamp(1, 36)
+    let stroke_px = if outline.enabled {
+        ((font_px * 0.075 * outline.thickness.clamp(0.3, 2.5)).round() as i32).clamp(1, 36)
     } else {
         0
     };
@@ -1973,7 +2246,14 @@ fn rasterize_floating_text_image(
         .max(8.0);
 
     let italic_pad = if style.italic { (font_px * 0.25).ceil() } else { 0.0 };
-    let pad = stroke_px as f32 + 6.0 + italic_pad;
+    let fx_pad = if visual_fx.blur > 0.01 || visual_fx.rgb_split > 0.01 {
+        let blur_r = (visual_fx.blur.clamp(0.0, 12.0) * 1.5).ceil();
+        let split_r = visual_fx.rgb_split.clamp(0.0, 20.0).ceil();
+        blur_r * 2.0 + split_r + 2.0
+    } else {
+        0.0
+    };
+    let pad = stroke_px as f32 + 6.0 + italic_pad + fx_pad;
     let box_w = (max_line_w + pad * 2.0).ceil().max(8.0) as u32;
     let box_h = (block_h + pad * 2.0).ceil().max(8.0) as u32;
     let bw = box_w as usize;
@@ -2009,10 +2289,170 @@ fn rasterize_floating_text_image(
         outline_alpha.as_deref(),
         color_layer.as_deref(),
         text_color,
-        outline_color,
+        outline.color,
         false,
     );
+    if visual_fx.has_pixel_fx() {
+        apply_text_visual_fx_to_image(&mut block_img, visual_fx);
+    }
     Some((block_img, font_px))
+}
+
+/// Apply per-block pixel visual FX (Grayscale, Invert, RGB Split, Premultiplied 2-pass Blur)
+/// directly onto a transparent-background rasterized text image.
+fn apply_text_visual_fx_to_image(img: &mut RgbaImage, fx: TextVisualFx) {
+    let w = img.width() as usize;
+    let h = img.height() as usize;
+    if w == 0 || h == 0 {
+        return;
+    }
+
+    if fx.grayscale {
+        for px in img.pixels_mut() {
+            if px[3] > 0 {
+                let y = (0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                px[0] = y;
+                px[1] = y;
+                px[2] = y;
+            }
+        }
+    }
+
+    if fx.invert {
+        for px in img.pixels_mut() {
+            if px[3] > 0 {
+                px[0] = 255 - px[0];
+                px[1] = 255 - px[1];
+                px[2] = 255 - px[2];
+            }
+        }
+    }
+
+    if fx.rgb_split > 0.01 {
+        let shift = fx.rgb_split.clamp(0.0, 20.0).round().max(1.0) as isize;
+        let src = img.as_raw().clone();
+        let dst = img.as_mut();
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let rx = (x as isize - shift).clamp(0, w as isize - 1) as usize;
+                let bx = (x as isize + shift).clamp(0, w as isize - 1) as usize;
+                let ro = (row + rx) * 4;
+                let go = (row + x) * 4;
+                let bo = (row + bx) * 4;
+                let ra = src[ro + 3] as f32 / 255.0;
+                let ga = src[go + 3] as f32 / 255.0;
+                let ba = src[bo + 3] as f32 / 255.0;
+                let out_a = ra.max(ga).max(ba);
+                if out_a <= 0.001 {
+                    dst[go] = 0;
+                    dst[go + 1] = 0;
+                    dst[go + 2] = 0;
+                    dst[go + 3] = 0;
+                } else {
+                    dst[go] = ((src[ro] as f32 * ra) / out_a).round().clamp(0.0, 255.0) as u8;
+                    dst[go + 1] =
+                        ((src[go + 1] as f32 * ga) / out_a).round().clamp(0.0, 255.0) as u8;
+                    dst[go + 2] =
+                        ((src[bo + 2] as f32 * ba) / out_a).round().clamp(0.0, 255.0) as u8;
+                    dst[go + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+
+    if fx.blur > 0.01 {
+        let r = (fx.blur.clamp(0.0, 12.0) * 1.5).round().max(1.0) as isize;
+        let raw = img.as_raw();
+        let mut premul = vec![0.0_f32; w * h * 4];
+        for i in 0..(w * h) {
+            let o = i * 4;
+            let a = raw[o + 3] as f32 / 255.0;
+            premul[o] = raw[o] as f32 * a;
+            premul[o + 1] = raw[o + 1] as f32 * a;
+            premul[o + 2] = raw[o + 2] as f32 * a;
+            premul[o + 3] = a;
+        }
+
+        let mut tmp = vec![0.0_f32; w * h * 4];
+        let win = (2 * r + 1) as f32;
+        for _pass in 0..2 {
+            // Horizontal pass
+            for y in 0..h {
+                let row = y * w;
+                let mut acc = [0.0_f32; 4];
+                for dx in -r..=r {
+                    let sx = dx.clamp(0, w as isize - 1) as usize;
+                    let o = (row + sx) * 4;
+                    acc[0] += premul[o];
+                    acc[1] += premul[o + 1];
+                    acc[2] += premul[o + 2];
+                    acc[3] += premul[o + 3];
+                }
+                for x in 0..w {
+                    let dst_o = (row + x) * 4;
+                    tmp[dst_o] = acc[0] / win;
+                    tmp[dst_o + 1] = acc[1] / win;
+                    tmp[dst_o + 2] = acc[2] / win;
+                    tmp[dst_o + 3] = acc[3] / win;
+                    let rem_x = (x as isize - r).clamp(0, w as isize - 1) as usize;
+                    let add_x = (x as isize + r + 1).clamp(0, w as isize - 1) as usize;
+                    let ro = (row + rem_x) * 4;
+                    let ao = (row + add_x) * 4;
+                    acc[0] += premul[ao] - premul[ro];
+                    acc[1] += premul[ao + 1] - premul[ro + 1];
+                    acc[2] += premul[ao + 2] - premul[ro + 2];
+                    acc[3] += premul[ao + 3] - premul[ro + 3];
+                }
+            }
+            // Vertical pass
+            for x in 0..w {
+                let mut acc = [0.0_f32; 4];
+                for dy in -r..=r {
+                    let sy = dy.clamp(0, h as isize - 1) as usize;
+                    let o = (sy * w + x) * 4;
+                    acc[0] += tmp[o];
+                    acc[1] += tmp[o + 1];
+                    acc[2] += tmp[o + 2];
+                    acc[3] += tmp[o + 3];
+                }
+                for y in 0..h {
+                    let dst_o = (y * w + x) * 4;
+                    premul[dst_o] = acc[0] / win;
+                    premul[dst_o + 1] = acc[1] / win;
+                    premul[dst_o + 2] = acc[2] / win;
+                    premul[dst_o + 3] = acc[3] / win;
+                    let rem_y = (y as isize - r).clamp(0, h as isize - 1) as usize;
+                    let add_y = (y as isize + r + 1).clamp(0, h as isize - 1) as usize;
+                    let ro = (rem_y * w + x) * 4;
+                    let ao = (add_y * w + x) * 4;
+                    acc[0] += tmp[ao] - tmp[ro];
+                    acc[1] += tmp[ao + 1] - tmp[ro + 1];
+                    acc[2] += tmp[ao + 2] - tmp[ro + 2];
+                    acc[3] += tmp[ao + 3] - tmp[ro + 3];
+                }
+            }
+        }
+
+        let dst = img.as_mut();
+        for i in 0..(w * h) {
+            let o = i * 4;
+            let a = premul[o + 3];
+            if a <= 0.002 {
+                dst[o] = 0;
+                dst[o + 1] = 0;
+                dst[o + 2] = 0;
+                dst[o + 3] = 0;
+            } else {
+                dst[o] = (premul[o] / a).round().clamp(0.0, 255.0) as u8;
+                dst[o + 1] = (premul[o + 1] / a).round().clamp(0.0, 255.0) as u8;
+                dst[o + 2] = (premul[o + 2] / a).round().clamp(0.0, 255.0) as u8;
+                dst[o + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2027,11 +2467,10 @@ fn render_floating_text_block(
     rotation_deg: f32,
     opacity: f32,
     text_color: [u8; 3],
-    outline_enabled: bool,
-    outline_thickness: f32,
-    outline_color: [u8; 3],
+    outline: TextOutlineSettings,
     style: TextStyleFlags,
     emoji_style: EmojiStyle,
+    visual_fx: TextVisualFx,
 ) -> Option<(FloatingTextBox, f32)> {
     let video_w = canvas.width().max(1);
     let video_h = canvas.height().max(1);
@@ -2042,11 +2481,10 @@ fn render_floating_text_block(
         text,
         size_scale,
         text_color,
-        outline_enabled,
-        outline_thickness,
-        outline_color,
+        outline,
         style,
         emoji_style,
+        visual_fx,
     )?;
     let box_w = block_img.width();
     let box_h = block_img.height();
@@ -2756,9 +3194,9 @@ mod tests {
         cfg.bottom_text = "BOTTOM TEXT".to_string();
 
         let font = catalog.resolve_font(&cfg.font);
-        cfg.outline_enabled = false;
+        cfg.top_bottom_outline.enabled = false;
         let no_outline = render_caption_image(&cfg, &font, 640, 360).expect("no outline");
-        cfg.outline_enabled = true;
+        cfg.top_bottom_outline.enabled = true;
         let with_outline = render_caption_image(&cfg, &font, 640, 360).expect("with outline");
 
         assert_eq!(with_outline.image.dimensions(), (640, 360));
@@ -2826,12 +3264,15 @@ mod tests {
             rotation_deg: 20.0,
             opacity: 1.0,
             text_color: [255, 220, 40],
+            outline: TextOutlineSettings::on_default(),
             enabled: true,
             style: TextStyleFlags::default(),
             timed: false,
             start_secs: None,
             end_secs: None,
             keyframes: Vec::new(),
+            applied_transforms: Vec::new(),
+            visual_fx: TextVisualFx::default(),
             fade_in_secs: 0.0,
             fade_out_secs: 0.0,
         });
@@ -2862,7 +3303,7 @@ mod tests {
         let mut plain_cfg = CaptionConfig::default();
         plain_cfg.switch_mode(CaptionMode::OnContent);
         plain_cfg.top_text = "HELLO".to_string();
-        plain_cfg.outline_enabled = false;
+        plain_cfg.top_bottom_outline.enabled = false;
         let plain_img = render_caption_image(&plain_cfg, &font, 480, 240).expect("plain");
         let mut styled_cfg = plain_cfg.clone();
         styled_cfg.style = TextStyleFlags {
@@ -2908,7 +3349,7 @@ mod tests {
         // 1) Color 3D emoji renders saturated multi-color pixels across ZWJ, flags, skin tones, keycaps
         let mut color_cfg = CaptionConfig::default();
         color_cfg.switch_mode(CaptionMode::OnContent);
-        color_cfg.outline_enabled = false;
+        color_cfg.top_bottom_outline.enabled = false;
         color_cfg.top_bottom_text_color = [255, 255, 255];
         color_cfg.emoji_style = EmojiStyle::Color3D;
         color_cfg.top_text = "🔥 ❤️‍🔥 🇺🇸 👍🏽 1️⃣".to_string();
@@ -2956,7 +3397,9 @@ mod tests {
         multi.above_enabled = true;
         multi.top_bottom_enabled = true;
         multi.free_enabled = true;
-        multi.outline_enabled = false;
+        multi.above_outline.enabled = false;
+        multi.top_bottom_outline.enabled = false;
+        multi.free_primary_outline.enabled = false;
         multi.caption_text = "BLUE BANNER".to_string();
         multi.above_text_color = [20, 60, 240];
         multi.banner_bg_color = [255, 255, 255];
@@ -3052,6 +3495,187 @@ mod tests {
         )
         .expect("render anim text apng");
         assert!(fps >= 4.0);
+        assert!(fs::metadata(&apng_path).expect("meta").len() > 200);
+    }
+
+    #[test]
+    fn per_text_block_outlines_and_freeform_text_visual_fx_and_transforms() {
+        let mut catalog = FontCatalog::discover();
+        let font = catalog.resolve_font(&FontChoice::Builtin(BuiltinFont::ModernBold));
+
+        // 1) Independent per-text outlines:
+        //    Above = OFF, Top/Bottom = Red outline, Free #1 = Green outline, Free #2 = OFF
+        let mut cfg = CaptionConfig::default();
+        cfg.mode = CaptionMode::OnContent;
+        cfg.above_enabled = true;
+        cfg.top_bottom_enabled = true;
+        cfg.free_enabled = true;
+
+        cfg.caption_text = "BANNER".to_string();
+        cfg.above_text_color = [20, 20, 20];
+        cfg.banner_bg_color = [255, 255, 255];
+        cfg.above_outline = TextOutlineSettings::off();
+
+        cfg.top_text = "TOP".to_string();
+        cfg.top_bottom_text_color = [255, 255, 255];
+        cfg.top_bottom_outline = TextOutlineSettings {
+            enabled: true,
+            thickness: 1.5,
+            color: [240, 20, 20],
+        };
+
+        cfg.free_text = "FREE ONE".to_string();
+        cfg.free_text_color = [255, 255, 255];
+        cfg.pos_x = 0.5;
+        cfg.pos_y = 0.52;
+        cfg.free_primary_outline = TextOutlineSettings {
+            enabled: true,
+            thickness: 1.5,
+            color: [20, 230, 30],
+        };
+
+        cfg.extra_free_texts.push(FloatingTextItem {
+            id: 1,
+            text: "FREE TWO".to_string(),
+            pos_x: 0.5,
+            pos_y: 0.80,
+            size_scale: 1.0,
+            rotation_deg: 0.0,
+            opacity: 1.0,
+            text_color: [255, 255, 255],
+            outline: TextOutlineSettings::off(),
+            enabled: true,
+            style: TextStyleFlags::default(),
+            timed: false,
+            start_secs: None,
+            end_secs: None,
+            keyframes: Vec::new(),
+            applied_transforms: Vec::new(),
+            visual_fx: TextVisualFx::default(),
+            fade_in_secs: 0.0,
+            fade_out_secs: 0.0,
+        });
+
+        let prev = render_caption_preview_at(&cfg, &font, 480, 270, Some(0.0), 3.0).expect("prev");
+        let banner = prev.banner.expect("banner");
+        let on_vid = prev.on_video.expect("on_vid");
+
+        // Banner has NO red or green outline pixels
+        let banner_red = banner.pixels().filter(|p| p[0] > 180 && p[1] < 80 && p[2] < 80).count();
+        assert_eq!(banner_red, 0, "Above banner outline is OFF");
+
+        // Top/Bottom has red outline pixels, Free #1 has green outline pixels, Free #2 has neither
+        let red_outline = on_vid
+            .pixels()
+            .filter(|p| p[3] > 180 && p[0] > 180 && p[1] < 80 && p[2] < 80)
+            .count();
+        let green_outline = on_vid
+            .pixels()
+            .filter(|p| p[3] > 180 && p[1] > 180 && p[0] < 80 && p[2] < 80)
+            .count();
+        assert!(red_outline > 80, "Top/Bottom should render red outline ({red_outline})");
+        assert!(green_outline > 80, "Free #1 should render green outline ({green_outline})");
+
+        // Turning Free #2 outline ON with blue should introduce blue pixels only after enabling it
+        let blue_before = on_vid
+            .pixels()
+            .filter(|p| p[3] > 180 && p[2] > 180 && p[0] < 80 && p[1] < 80)
+            .count();
+        assert_eq!(blue_before, 0, "Free #2 outline starts OFF");
+        cfg.extra_free_texts[0].outline = TextOutlineSettings {
+            enabled: true,
+            thickness: 1.5,
+            color: [20, 30, 240],
+        };
+        let prev2 = render_caption_preview_at(&cfg, &font, 480, 270, Some(0.0), 3.0).expect("prev2");
+        let blue_after = prev2
+            .on_video
+            .expect("on_vid2")
+            .pixels()
+            .filter(|p| p[3] > 180 && p[2] > 180 && p[0] < 80 && p[1] < 80)
+            .count();
+        assert!(blue_after > 80, "Free #2 independent blue outline should render ({blue_after})");
+
+        // 2) Freeform text Visual FX (Invert, RGB Split, Blur, Shake) + Tracked Timed Transforms
+        //    work even when free_primary_timed == false!
+        let mut fx_cfg = CaptionConfig::default();
+        fx_cfg.mode = CaptionMode::OnContent;
+        fx_cfg.free_enabled = true;
+        fx_cfg.free_text = "NEON".to_string();
+        fx_cfg.free_text_color = [255, 255, 255];
+        fx_cfg.free_primary_outline = TextOutlineSettings::off();
+        fx_cfg.free_primary_timed = false;
+
+        let plain =
+            render_caption_preview_at(&fx_cfg, &font, 320, 180, Some(0.5), 2.0).expect("plain");
+
+        // Invert flips white text into dark pixels
+        fx_cfg.free_primary_fx.invert = true;
+        let inverted =
+            render_caption_preview_at(&fx_cfg, &font, 320, 180, Some(0.5), 2.0).expect("inverted");
+        assert_ne!(
+            plain.on_video.as_ref().unwrap().as_raw(),
+            inverted.on_video.as_ref().unwrap().as_raw()
+        );
+        let dark_px = inverted
+            .on_video
+            .as_ref()
+            .unwrap()
+            .pixels()
+            .filter(|p| p[3] > 200 && p[0] < 40 && p[1] < 40 && p[2] < 40)
+            .count();
+        assert!(dark_px > 50, "Invert FX on white text should produce dark pixels ({dark_px})");
+
+        // RGB Split + Blur on white text produces chromatic fringes & expanded soft alpha
+        fx_cfg.free_primary_fx.invert = false;
+        fx_cfg.free_primary_fx.rgb_split = 6.0;
+        fx_cfg.free_primary_fx.blur = 2.5;
+        let split_blur = render_caption_preview_at(&fx_cfg, &font, 320, 180, Some(0.5), 2.0)
+            .expect("split_blur");
+        let chroma_px = split_blur
+            .on_video
+            .as_ref()
+            .unwrap()
+            .pixels()
+            .filter(|p| {
+                p[3] > 20 && p[0].max(p[1]).max(p[2]).saturating_sub(p[0].min(p[1]).min(p[2])) > 40
+            })
+            .count();
+        assert!(chroma_px > 40, "RGB Split + Blur should produce colorful fringes ({chroma_px})");
+
+        // Tracked Transform + Shake on untimed freeform text animates in preview AND emits APNG layer
+        fx_cfg.free_primary_fx.shake = 1.0;
+        fx_cfg.free_primary_applied_transforms.push(OverlayTransformEffect {
+            id: 1,
+            kind: OverlayTransformKind::Rotate,
+            enabled: true,
+            from_secs: 0.0,
+            to_secs: 2.0,
+            start_a: 0.0,
+            start_b: 0.0,
+            end_a: 90.0,
+            end_b: 0.0,
+        });
+        assert!(fx_cfg.has_free_primary_motion());
+        let p_mid =
+            render_caption_preview_at(&fx_cfg, &font, 320, 180, Some(1.0), 2.0).expect("p_mid");
+        assert!((p_mid.floating_boxes[0].rotation_deg - 45.0).abs() < 1.0);
+
+        let layers = render_caption_layers(&fx_cfg, &font, 320, 180).expect("fx layers");
+        assert_eq!(layers.animated_text_layers.len(), 1);
+        assert!(layers.animated_text_layers[0].start_secs.is_none());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let apng_path = dir.path().join("freeform_fx.apng");
+        render_animated_caption_layer_apng(
+            &layers.animated_text_layers[0],
+            320,
+            180,
+            0.0,
+            2.0,
+            1.0,
+            &apng_path,
+        )
+        .expect("render freeform fx apng");
         assert!(fs::metadata(&apng_path).expect("meta").len() > 200);
     }
 }
