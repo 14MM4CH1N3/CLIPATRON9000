@@ -1675,17 +1675,104 @@ impl ClipatronApp {
                                 self.player.seek_to(slider_val, ctx);
                             }
 
-                            if has_media && duration > 0.0 && slider_resp.hovered() {
-                                if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
-                                    let rect = slider_resp.rect;
-                                    if rect.width() > 0.0 {
-                                        let ratio = ((pos.x - rect.left()) / rect.width())
-                                            .clamp(0.0, 1.0) as f64;
-                                        let hover_secs = ratio * duration;
-                                        slider_resp.on_hover_ui_at_pointer(|ui| {
-                                            ui.monospace(format_timestamp(hover_secs, true));
+                            // Instant (0ms delay) YouTube-style hover thumbnail + timestamp popup
+                            if has_media && duration > 0.0 && (slider_resp.hovered() || self.scrubbing) {
+                                let rect = slider_resp.rect;
+                                if rect.width() > 0.0 {
+                                    let (hover_x, hover_secs) = if self.scrubbing {
+                                        let ratio = (self.scrub_value / duration).clamp(0.0, 1.0) as f32;
+                                        (rect.left() + ratio * rect.width(), self.scrub_value)
+                                    } else if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
+                                        let x = pos.x.clamp(rect.left(), rect.right());
+                                        let ratio = ((x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64;
+                                        (x, ratio * duration)
+                                    } else {
+                                        (rect.left(), 0.0)
+                                    };
+
+                                    self.player.request_hover_thumb(hover_secs, ctx);
+
+                                    // Vertical hover indicator tick on the seek bar
+                                    ui.painter().line_segment(
+                                        [
+                                            egui::pos2(hover_x, rect.top() + 2.0),
+                                            egui::pos2(hover_x, rect.bottom() - 2.0),
+                                        ],
+                                        Stroke::new(1.5_f32, Color32::from_rgb(180, 210, 255)),
+                                    );
+
+                                    let (tw, th) = self.player.thumb_size();
+                                    let thumb_scale = (220.0 / tw.max(1) as f32)
+                                        .min(126.0 / th.max(1) as f32)
+                                        .min(1.0);
+                                    let disp_w = (tw as f32 * thumb_scale).max(110.0);
+                                    let disp_h = (th as f32 * thumb_scale).max(62.0);
+                                    let card_w = disp_w + 12.0;
+                                    let card_h = disp_h + 32.0;
+
+                                    let screen = ctx.screen_rect();
+                                    let popup_x = (hover_x - card_w * 0.5)
+                                        .clamp(screen.left() + 12.0, (screen.right() - card_w - 12.0).max(screen.left() + 12.0));
+                                    let popup_y = (rect.top() - card_h - 10.0).max(screen.top() + 12.0);
+
+                                    egui::Area::new(Id::new("seekbar_hover_thumb_popup"))
+                                        .order(egui::Order::Foreground)
+                                        .interactable(false)
+                                        .fixed_pos(egui::pos2(popup_x, popup_y))
+                                        .show(ctx, |ui| {
+                                            Frame::new()
+                                                .fill(Color32::from_rgb(18, 21, 28))
+                                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(64, 78, 104)))
+                                                .corner_radius(CornerRadius::same(7))
+                                                .inner_margin(Margin::same(6))
+                                                .shadow(egui::Shadow {
+                                                    offset: [0, 4],
+                                                    blur: 14,
+                                                    spread: 0,
+                                                    color: Color32::from_black_alpha(150),
+                                                })
+                                                .show(ui, |ui| {
+                                                    ui.vertical_centered(|ui| {
+                                                        let (thumb_rect, _) = ui.allocate_exact_size(
+                                                            Vec2::new(disp_w, disp_h),
+                                                            Sense::hover(),
+                                                        );
+                                                        let p = ui.painter();
+                                                        p.rect_filled(
+                                                            thumb_rect,
+                                                            CornerRadius::same(4),
+                                                            Color32::from_rgb(10, 11, 14),
+                                                        );
+                                                        if let Some(tex) = self.player.hover_texture() {
+                                                            p.image(
+                                                                tex.id(),
+                                                                thumb_rect,
+                                                                egui::Rect::from_min_max(
+                                                                    egui::pos2(0.0, 0.0),
+                                                                    egui::pos2(1.0, 1.0),
+                                                                ),
+                                                                Color32::WHITE,
+                                                            );
+                                                        } else {
+                                                            p.text(
+                                                                thumb_rect.center(),
+                                                                Align2::CENTER_CENTER,
+                                                                "Preview...",
+                                                                egui::FontId::proportional(11.0),
+                                                                Color32::from_rgb(130, 138, 154),
+                                                            );
+                                                        }
+                                                        ui.add_space(4.0);
+                                                        ui.label(
+                                                            RichText::new(format_timestamp(hover_secs, true))
+                                                                .monospace()
+                                                                .strong()
+                                                                .size(12.0)
+                                                                .color(Color32::from_rgb(235, 240, 248)),
+                                                        );
+                                                    });
+                                                });
                                         });
-                                    }
                                 }
                             }
 

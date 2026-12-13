@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -14,6 +14,9 @@ use crate::media::MediaInfo;
 
 const MAX_PREVIEW_WIDTH: u32 = 1280;
 const MAX_PREVIEW_HEIGHT: u32 = 720;
+const MAX_THUMB_WIDTH: u32 = 240;
+const MAX_THUMB_HEIGHT: u32 = 136;
+const THUMB_CACHE_LIMIT: usize = 120;
 const AUDIO_SAMPLE_RATE: u32 = 48_000;
 const AUDIO_CHANNELS: u16 = 2;
 const FRAME_HISTORY_LIMIT: usize = 45;
@@ -454,10 +457,124 @@ impl Drop for ScrubWorker {
     }
 }
 
+struct ThumbRequest {
+    media_gen: u64,
+    bucket: u32,
+    info: MediaInfo,
+    ts_secs: f64,
+    thumb_w: u32,
+    thumb_h: u32,
+    ctx: egui::Context,
+}
+
+struct ThumbResult {
+    media_gen: u64,
+    bucket: u32,
+    frame: DecodedFrame,
+}
+
+struct ThumbSlot {
+    pending: Option<ThumbRequest>,
+    shutdown: bool,
+}
+
+/// Dedicated single-flight thumbnail decoder for hover-over-seekbar previews.
+struct HoverThumbWorker {
+    slot: Arc<(Mutex<ThumbSlot>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl HoverThumbWorker {
+    fn new(tx: mpsc::Sender<ThumbResult>) -> Self {
+        let slot = Arc::new((
+            Mutex::new(ThumbSlot {
+                pending: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_slot = Arc::clone(&slot);
+        let thread = thread::spawn(move || {
+            let (lock, cvar) = &*worker_slot;
+            loop {
+                let req = {
+                    let mut guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                    while guard.pending.is_none() && !guard.shutdown {
+                        guard = match cvar.wait(guard) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    if guard.shutdown {
+                        break;
+                    }
+                    guard.pending.take()
+                };
+
+                if let Some(req) = req {
+                    if let Ok(frame) = extract_fast_thumb(
+                        &req.info,
+                        req.ts_secs,
+                        req.thumb_w,
+                        req.thumb_h,
+                    ) {
+                        let _ = tx.send(ThumbResult {
+                            media_gen: req.media_gen,
+                            bucket: req.bucket,
+                            frame,
+                        });
+                        req.ctx.request_repaint();
+                    }
+                }
+            }
+        });
+
+        Self {
+            slot,
+            thread: Some(thread),
+        }
+    }
+
+    fn submit(&self, req: ThumbRequest) {
+        let (lock, cvar) = &*self.slot;
+        if let Ok(mut guard) = lock.lock() {
+            guard.pending = Some(req);
+            cvar.notify_one();
+        }
+    }
+
+    fn clear_pending(&self) {
+        let (lock, _) = &*self.slot;
+        if let Ok(mut guard) = lock.lock() {
+            guard.pending = None;
+        }
+    }
+}
+
+impl Drop for HoverThumbWorker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.slot;
+        if let Ok(mut guard) = lock.lock() {
+            guard.shutdown = true;
+            guard.pending = None;
+            cvar.notify_all();
+        }
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 pub struct VideoPlayer {
     info: Option<MediaInfo>,
+    media_gen: u64,
     preview_w: u32,
     preview_h: u32,
+    thumb_w: u32,
+    thumb_h: u32,
 
     selected_audio_track: Option<usize>,
     selected_subtitle_track: Option<usize>,
@@ -485,6 +602,13 @@ pub struct VideoPlayer {
     scrub_rx: mpsc::Receiver<ScrubResult>,
     scrub_worker: ScrubWorker,
 
+    hover_texture: Option<TextureHandle>,
+    hover_last_bucket: Option<u32>,
+    hover_cache: HashMap<u32, DecodedFrame>,
+    hover_cache_order: VecDeque<u32>,
+    hover_rx: mpsc::Receiver<ThumbResult>,
+    hover_worker: HoverThumbWorker,
+
     last_error: Option<String>,
 }
 
@@ -496,11 +620,16 @@ impl VideoPlayer {
         };
         let (scrub_tx, scrub_rx) = mpsc::channel();
         let scrub_worker = ScrubWorker::new(scrub_tx);
+        let (hover_tx, hover_rx) = mpsc::channel();
+        let hover_worker = HoverThumbWorker::new(hover_tx);
 
         Self {
             info: None,
+            media_gen: 0,
             preview_w: 0,
             preview_h: 0,
+            thumb_w: 240,
+            thumb_h: 136,
             selected_audio_track: None,
             selected_subtitle_track: None,
             texture: None,
@@ -520,6 +649,12 @@ impl VideoPlayer {
             last_scrub_ts: None,
             scrub_rx,
             scrub_worker,
+            hover_texture: None,
+            hover_last_bucket: None,
+            hover_cache: HashMap::new(),
+            hover_cache_order: VecDeque::new(),
+            hover_rx,
+            hover_worker,
             last_error: None,
         }
     }
@@ -575,6 +710,14 @@ impl VideoPlayer {
         self.texture.as_ref()
     }
 
+    pub fn hover_texture(&self) -> Option<&TextureHandle> {
+        self.hover_texture.as_ref()
+    }
+
+    pub fn thumb_size(&self) -> (u32, u32) {
+        (self.thumb_w, self.thumb_h)
+    }
+
     pub fn take_error(&mut self) -> Option<String> {
         self.last_error.take()
     }
@@ -603,8 +746,12 @@ impl VideoPlayer {
     pub fn load(&mut self, info: MediaInfo, ctx: &egui::Context) {
         self.unload();
         let (pw, ph) = compute_preview_size(info.width, info.height);
+        let (tw, th) = compute_thumb_size(info.width, info.height);
+        self.media_gen = self.media_gen.wrapping_add(1);
         self.preview_w = pw;
         self.preview_h = ph;
+        self.thumb_w = tw;
+        self.thumb_h = th;
         self.selected_audio_track = if info.audio_tracks.is_empty() {
             None
         } else {
@@ -623,9 +770,15 @@ impl VideoPlayer {
         self.session_desynced_by_step = false;
         self.clear_history();
         self.info = None;
+        self.media_gen = self.media_gen.wrapping_add(1);
         self.selected_audio_track = None;
         self.selected_subtitle_track = None;
         self.texture = None;
+        self.hover_texture = None;
+        self.hover_last_bucket = None;
+        self.hover_cache.clear();
+        self.hover_cache_order.clear();
+        self.hover_worker.clear_pending();
         self.playing = false;
         self.clock_origin = None;
         self.clock_base_secs = 0.0;
@@ -633,6 +786,42 @@ impl VideoPlayer {
         self.last_scrub_ts = None;
         self.scrub_generation = self.scrub_generation.wrapping_add(1);
         self.scrub_worker.clear_pending();
+    }
+
+    /// Request an on-the-fly seekbar hover thumbnail at `ts_secs` (uses RAM cache + single-flight worker).
+    pub fn request_hover_thumb(&mut self, ts_secs: f64, ctx: &egui::Context) {
+        let Some(info) = self.info.clone() else {
+            return;
+        };
+        let duration = info.duration_secs.max(0.0);
+        if duration <= 0.0 {
+            return;
+        }
+        let clamped = ts_secs.clamp(0.0, (duration - 0.02).max(0.0));
+        // Quantize into ~160–240 clean buckets across the timeline so hovering back & forth hits cache instantly
+        let step = (duration / 200.0).clamp(0.2, 2.0);
+        let bucket = (clamped / step).round().max(0.0) as u32;
+
+        if self.hover_last_bucket == Some(bucket) {
+            return;
+        }
+        self.hover_last_bucket = Some(bucket);
+
+        if let Some(cached) = self.hover_cache.get(&bucket).cloned() {
+            self.upload_hover_thumb(ctx, &cached);
+            return;
+        }
+
+        let decode_ts = (bucket as f64 * step).clamp(0.0, (duration - 0.02).max(0.0));
+        self.hover_worker.submit(ThumbRequest {
+            media_gen: self.media_gen,
+            bucket,
+            info,
+            ts_secs: decode_ts,
+            thumb_w: self.thumb_w,
+            thumb_h: self.thumb_h,
+            ctx: ctx.clone(),
+        });
     }
 
     pub fn set_audio_track(&mut self, track: Option<usize>, ctx: &egui::Context) {
@@ -987,6 +1176,28 @@ impl VideoPlayer {
     }
 
     pub fn tick(&mut self, ctx: &egui::Context) {
+        // Apply any newly decoded hover-over-seekbar thumbnails
+        let mut latest_hover: Option<ThumbResult> = None;
+        while let Ok(res) = self.hover_rx.try_recv() {
+            if res.media_gen == self.media_gen {
+                if !self.hover_cache.contains_key(&res.bucket) {
+                    if self.hover_cache_order.len() >= THUMB_CACHE_LIMIT {
+                        if let Some(oldest) = self.hover_cache_order.pop_front() {
+                            self.hover_cache.remove(&oldest);
+                        }
+                    }
+                    self.hover_cache_order.push_back(res.bucket);
+                    self.hover_cache.insert(res.bucket, res.frame.clone());
+                }
+                latest_hover = Some(res);
+            }
+        }
+        if let Some(res) = latest_hover {
+            if self.hover_last_bucket.is_none() || self.hover_last_bucket == Some(res.bucket) || self.hover_texture.is_none() {
+                self.upload_hover_thumb(ctx, &res.frame);
+            }
+        }
+
         // Apply any finished single-frame scrub or backward-step previews
         let mut latest_scrub: Option<(bool, Result<DecodedFrame, String>)> = None;
         while let Ok(res) = self.scrub_rx.try_recv() {
@@ -1099,6 +1310,20 @@ impl VideoPlayer {
             }
         }
     }
+
+    fn upload_hover_thumb(&mut self, ctx: &egui::Context, frame: &DecodedFrame) {
+        let image = ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
+        match &mut self.hover_texture {
+            Some(tex) => tex.set(image, TextureOptions::LINEAR),
+            None => {
+                self.hover_texture = Some(ctx.load_texture(
+                    "seekbar_hover_thumb",
+                    image,
+                    TextureOptions::LINEAR,
+                ));
+            }
+        }
+    }
 }
 
 /// 2-level unquoted FFmpeg filtergraph escaping (safe for paths with ', :, [, ], ,, ;, \).
@@ -1192,11 +1417,25 @@ fn effective_fps(raw_fps: f64) -> f64 {
 }
 
 pub fn compute_preview_size(width: u32, height: u32) -> (u32, u32) {
+    fit_even_box(width, height, MAX_PREVIEW_WIDTH, MAX_PREVIEW_HEIGHT, (640, 360))
+}
+
+pub fn compute_thumb_size(width: u32, height: u32) -> (u32, u32) {
+    fit_even_box(width, height, MAX_THUMB_WIDTH, MAX_THUMB_HEIGHT, (240, 136))
+}
+
+fn fit_even_box(
+    width: u32,
+    height: u32,
+    max_w: u32,
+    max_h: u32,
+    fallback: (u32, u32),
+) -> (u32, u32) {
     if width == 0 || height == 0 {
-        return (640, 360);
+        return fallback;
     }
-    let scale_w = MAX_PREVIEW_WIDTH as f64 / width as f64;
-    let scale_h = MAX_PREVIEW_HEIGHT as f64 / height as f64;
+    let scale_w = max_w as f64 / width as f64;
+    let scale_h = max_h as f64 / height as f64;
     let scale = scale_w.min(scale_h).min(1.0);
 
     let mut out_w = (width as f64 * scale).round() as u32;
@@ -1204,6 +1443,49 @@ pub fn compute_preview_size(width: u32, height: u32) -> (u32, u32) {
     out_w = (out_w.max(2)) & !1;
     out_h = (out_h.max(2)) & !1;
     (out_w, out_h)
+}
+
+fn extract_fast_thumb(
+    info: &MediaInfo,
+    ts_secs: f64,
+    thumb_w: u32,
+    thumb_h: u32,
+) -> Result<DecodedFrame, String> {
+    let scale = format!("scale={thumb_w}:{thumb_h}:flags=fast_bilinear");
+    let output = Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin"])
+        .args(["-ss", &format!("{ts_secs:.4}")])
+        .arg("-i")
+        .arg(&info.path)
+        .args([
+            "-an",
+            "-sn",
+            "-vf",
+            &scale,
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "pipe:1",
+        ])
+        .output()
+        .map_err(|err| format!("Thumbnail decode failed: {err}"))?;
+
+    let expected = (thumb_w as usize) * (thumb_h as usize) * 4;
+    if output.status.success() && output.stdout.len() >= expected {
+        let mut rgba = output.stdout;
+        rgba.truncate(expected);
+        Ok(DecodedFrame {
+            pts_secs: ts_secs,
+            width: thumb_w as usize,
+            height: thumb_h as usize,
+            rgba,
+        })
+    } else {
+        Err("Thumbnail decode returned no frame".to_string())
+    }
 }
 
 fn read_exact_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> Result<(), ()> {
@@ -1348,6 +1630,15 @@ mod tests {
         assert_eq!(info.subtitle_tracks.len(), 1);
 
         let (pw, ph) = compute_preview_size(info.width, info.height);
+        let (tw, th) = compute_thumb_size(info.width, info.height);
+        assert!(tw <= MAX_THUMB_WIDTH && th <= MAX_THUMB_HEIGHT);
+        assert_eq!(tw % 2, 0);
+        assert_eq!(th % 2, 0);
+
+        let thumb = extract_fast_thumb(&info, 0.5, tw, th).expect("hover thumb decode");
+        assert_eq!(thumb.width, tw as usize);
+        assert_eq!(thumb.height, th as usize);
+        assert_eq!(thumb.rgba.len(), (tw as usize) * (th as usize) * 4);
 
         // Live streaming session forward step check (verifies pull_next_frame advances frame-by-frame)
         let mut session =
