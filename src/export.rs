@@ -652,16 +652,8 @@ fn append_video_encoder_args(
                 ]);
             }
             "libsvtav1" => {
-                cmd.args([
-                    "-b:v",
-                    &format!("{v}k"),
-                    "-maxrate",
-                    &format!("{}k", (v as f64 * 1.25).round() as u32),
-                    "-bufsize",
-                    &format!("{}k", v * 2),
-                    "-preset",
-                    "6",
-                ]);
+                // SVT-AV1 v3+ rejects -maxrate outside CRF mode; -b:v cleanly selects VBR target bitrate.
+                cmd.args(["-b:v", &format!("{v}k"), "-preset", "6"]);
             }
             "libx265" => {
                 cmd.args([
@@ -700,7 +692,7 @@ fn append_video_encoder_args(
             QualityPreset::Low => cmd.args(["-crf", "40", "-b:v", "0", "-cpu-used", "4"]),
         },
         "libsvtav1" => match req.quality {
-            QualityPreset::Lossless => cmd.args(["-crf", "10", "-preset", "6"]),
+            QualityPreset::Lossless => cmd.args(["-svtav1-params", "lossless=1", "-preset", "6"]),
             QualityPreset::High => cmd.args(["-crf", "24", "-preset", "6"]),
             QualityPreset::Medium => cmd.args(["-crf", "32", "-preset", "7"]),
             QualityPreset::Low => cmd.args(["-crf", "42", "-preset", "8"]),
@@ -1018,5 +1010,54 @@ mod tests {
         );
         let probed2 = probe_media(&path2, None, None, false).expect("probe vp9 out");
         assert_eq!(probed2.height, 360);
+
+        // 3) AV1 (libsvtav1) Web-optimized target file size + Lossless check
+        if CodecPreset::Av1.is_available(&avail) {
+            let out_av1 = dir.path().join("out_av1_web.mp4");
+            let req3 = ExportRequest {
+                media: probe_media(&source, None, None, false).expect("probe source"),
+                output_path: out_av1,
+                start_secs: 0.5,
+                end_secs: 2.5,
+                speed: 1.0,
+                quality: QualityPreset::High,
+                codec: CodecPreset::Av1,
+                resolution: ResolutionPreset::P360,
+                custom_width: None,
+                custom_height: None,
+                audio_track: Some(0),
+                subtitle_track: None,
+                web_optimize: true,
+                target_size_mb: Some(0.5),
+            };
+            let (path3, bytes3) =
+                run_export_sync(&req3, &avail, dir.path(), &cancel, &noop).expect("av1 web export");
+            assert!(bytes3 > 0 && bytes3 < 650_000);
+            let probed3 = probe_media(&path3, None, None, false).expect("probe av1 out");
+            assert_eq!(probed3.video_codec, "av1");
+
+            let out_av1_ll = dir.path().join("out_av1_lossless.mp4");
+            let req4 = ExportRequest {
+                media: probe_media(&source, None, None, false).expect("probe source"),
+                output_path: out_av1_ll,
+                start_secs: 0.0,
+                end_secs: 1.0,
+                speed: 1.0,
+                quality: QualityPreset::Lossless,
+                codec: CodecPreset::Av1,
+                resolution: ResolutionPreset::P360,
+                custom_width: None,
+                custom_height: None,
+                audio_track: None,
+                subtitle_track: None,
+                web_optimize: false,
+                target_size_mb: None,
+            };
+            let (path4, bytes4) = run_export_sync(&req4, &avail, dir.path(), &cancel, &noop)
+                .expect("av1 lossless export");
+            assert!(bytes4 > 0);
+            let probed4 = probe_media(&path4, None, None, false).expect("probe av1 ll");
+            assert_eq!(probed4.video_codec, "av1");
+        }
     }
 }
