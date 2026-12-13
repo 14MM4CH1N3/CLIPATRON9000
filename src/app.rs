@@ -840,7 +840,7 @@ impl ClipatronApp {
                         end_at_secs: ov.end_secs,
                         audio_duration_secs: Some(ov.anim_duration_secs),
                         playback_speed: ov.playback_speed,
-                        pitch_semitones: 0.0,
+                        pitch_semitones: ov.audio_pitch_semitones,
                         loop_audio: ov.loop_playback,
                     });
                 }
@@ -3339,6 +3339,7 @@ impl ClipatronApp {
             }
             o.audio_enabled.hash(&mut h);
             o.audio_volume.to_bits().hash(&mut h);
+            o.audio_pitch_semitones.to_bits().hash(&mut h);
             o.playback_speed.to_bits().hash(&mut h);
             o.loop_playback.hash(&mut h);
         }
@@ -3884,36 +3885,39 @@ impl ClipatronApp {
                     }
                     return;
                 }
-                let all_images = self.player.has_media()
-                    && paths.iter().all(|p| {
-                        p.extension()
+                if self.player.has_media() {
+                    // When a source clip is already loaded, drag-and-drop NEVER replaces it:
+                    // images, animated GIFs/WebPs/APNGs, and videos are added as on-screen overlays,
+                    // and audio files are added as external audio tracks. (Use Browse / Source bar to replace the source clip.)
+                    let mut audio_paths = Vec::new();
+                    let mut overlay_paths = Vec::new();
+                    for p in paths {
+                        if !p.is_file() {
+                            continue;
+                        }
+                        let lower = p
+                            .extension()
                             .and_then(|e| e.to_str())
-                            .map(|e| {
-                                let lower = e.to_ascii_lowercase();
-                                DROP_IMAGE_EXTENSIONS.contains(&lower.as_str())
-                                    || (self.side_tab == SideTab::Images
-                                        && OVERLAY_MEDIA_EXTENSIONS.contains(&lower.as_str()))
-                            })
-                            .unwrap_or(false)
-                    });
-
-                let all_audio = self.player.has_media()
-                    && paths.iter().all(|p| {
-                        p.extension()
-                            .and_then(|e| e.to_str())
-                            .map(|e| {
-                                matches!(
-                                    e.to_ascii_lowercase().as_str(),
-                                    "mp3" | "wav" | "flac" | "ogg" | "opus" | "m4a" | "aac" | "wma"
-                                )
-                            })
-                            .unwrap_or(false)
-                    });
-
-                if all_images {
-                    self.add_image_overlay_paths(paths, ctx);
-                } else if all_audio {
-                    self.add_external_audio_paths(paths, ctx);
+                            .map(|e| e.to_ascii_lowercase())
+                            .unwrap_or_default();
+                        if matches!(
+                            lower.as_str(),
+                            "mp3" | "wav" | "flac" | "ogg" | "opus" | "m4a" | "aac" | "wma"
+                        ) {
+                            audio_paths.push(p);
+                        } else if OVERLAY_MEDIA_EXTENSIONS.contains(&lower.as_str())
+                            || DROP_IMAGE_EXTENSIONS.contains(&lower.as_str())
+                            || matches!(lower.as_str(), "gif" | "apng" | "avif")
+                        {
+                            overlay_paths.push(p);
+                        }
+                    }
+                    if !overlay_paths.is_empty() {
+                        self.add_image_overlay_paths(overlay_paths, ctx);
+                    }
+                    if !audio_paths.is_empty() {
+                        self.add_external_audio_paths(audio_paths, ctx);
+                    }
                 } else {
                     let path_str = paths[0].display().to_string();
                     self.source_input = path_str.clone();
@@ -7216,6 +7220,42 @@ impl ClipatronApp {
                                                     overlay_audio_dirty = true;
                                                 }
                                             });
+                                            ui.horizontal(|ui| {
+                                                ui.add_sized([50.0, 18.0], egui::Label::new("Pitch"));
+                                                ui.spacing_mut().slider_width =
+                                                    (ui.available_width() - 90.0).max(52.0);
+                                                let psl = ui.add(
+                                                    egui::Slider::new(
+                                                        &mut ov.audio_pitch_semitones,
+                                                        -12.0..=12.0,
+                                                    )
+                                                    .show_value(false),
+                                                );
+                                                let pdv = ui.add(
+                                                    egui::DragValue::new(
+                                                        &mut ov.audio_pitch_semitones,
+                                                    )
+                                                    .range(-12.0..=12.0)
+                                                    .speed(0.1)
+                                                    .suffix(" st")
+                                                    .max_decimals(1),
+                                                );
+                                                if psl.drag_stopped()
+                                                    || pdv.drag_stopped()
+                                                    || pdv.lost_focus()
+                                                {
+                                                    overlay_audio_dirty = true;
+                                                }
+                                                if ov.audio_pitch_semitones.abs() > 0.05
+                                                    && ui
+                                                        .small_button("0")
+                                                        .on_hover_text("Reset pitch to 0 semitones")
+                                                        .clicked()
+                                                {
+                                                    ov.audio_pitch_semitones = 0.0;
+                                                    overlay_audio_dirty = true;
+                                                }
+                                            });
                                         }
                                     } else {
                                         ui.label(
@@ -9083,8 +9123,10 @@ impl ClipatronApp {
                 ui.add_sized([42.0, 22.0], egui::Label::new("Font"));
                 let selected_label = self.caption.font.label();
                 let filter_lower = self.font_filter.trim().to_ascii_lowercase();
+                let font_combo_id = egui::Id::new("caption_font_combo");
                 egui::ComboBox::from_id_salt("caption_font_combo")
                     .width((ui.available_width() - 122.0).max(95.0))
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .selected_text(selected_label)
                     .show_ui(ui, |ui| {
                         ui.add(
@@ -9093,16 +9135,22 @@ impl ClipatronApp {
                                 .hint_text("Filter fonts..."),
                         );
                         ui.separator();
+                        let mut picked = false;
                         for builtin in BuiltinFont::ALL {
                             let choice = FontChoice::Builtin(builtin);
                             if filter_lower.is_empty()
                                 || choice.label().to_ascii_lowercase().contains(&filter_lower)
                             {
-                                ui.selectable_value(
-                                    &mut self.caption.font,
-                                    choice.clone(),
-                                    choice.label(),
-                                );
+                                if ui
+                                    .selectable_value(
+                                        &mut self.caption.font,
+                                        choice.clone(),
+                                        choice.label(),
+                                    )
+                                    .clicked()
+                                {
+                                    picked = true;
+                                }
                             }
                         }
                         let sys_fonts = self.font_catalog.system_fonts().to_vec();
@@ -9112,13 +9160,22 @@ impl ClipatronApp {
                                 if filter_lower.is_empty()
                                     || choice.label().to_ascii_lowercase().contains(&filter_lower)
                                 {
-                                    ui.selectable_value(
-                                        &mut self.caption.font,
-                                        choice.clone(),
-                                        choice.label(),
-                                    );
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.caption.font,
+                                            choice.clone(),
+                                            choice.label(),
+                                        )
+                                        .clicked()
+                                    {
+                                        picked = true;
+                                    }
                                 }
                             }
+                        }
+                        if picked {
+                            let _ = font_combo_id;
+                            ui.memory_mut(|m| m.close_popup());
                         }
                     });
 
@@ -13627,7 +13684,7 @@ impl ClipatronApp {
                         egui::StrokeKind::Inside,
                     );
                     let drop_msg = if self.player.has_media() {
-                        "Drop video, audio, or image overlay(s)"
+                        "Drop image, GIF, video overlay, or audio track"
                     } else {
                         "Drop video file to load"
                     };
@@ -17134,6 +17191,18 @@ impl ClipatronApp {
                                         );
                                     });
                                     ui.horizontal_wrapped(|ui| {
+                                        if let Some(first) = self.combine_items.first() {
+                                            if ui
+                                                .small_button("Match #1")
+                                                .on_hover_text("Match canvas dimensions to Item #1")
+                                                .clicked()
+                                            {
+                                                self.combine_layout_opts.canvas_width =
+                                                    first.src_width.clamp(64, 4096);
+                                                self.combine_layout_opts.canvas_height =
+                                                    first.src_height.clamp(64, 4096);
+                                            }
+                                        }
                                         for (lbl, cw, ch) in [
                                             ("512²", 512, 512),
                                             ("800×600", 800, 600),
@@ -17457,7 +17526,7 @@ impl ClipatronApp {
                                         CombineLayout::Grid => {
                                             "Order: Grid (Left → Right, Top → Bottom)"
                                         }
-                                        CombineLayout::OverlayOnTop | CombineLayout::Freeform => {
+                                        CombineLayout::Freeform => {
                                             "Order: Bottom → Top (drag layers in preview, Ctrl+wheel to resize)"
                                         }
                                     })

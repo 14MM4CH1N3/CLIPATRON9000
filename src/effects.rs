@@ -484,7 +484,8 @@ pub fn compile_effects_ffmpeg_filters(
                 ));
             }
             EffectKind::Blur => {
-                let radius = (6.0 * inten).round().clamp(1.0, 20.0) as u32;
+                let max_safe = ((ow.min(oh) / 4).max(1)).min(20);
+                let radius = ((6.0 * inten).round().clamp(1.0, 20.0) as u32).min(max_safe);
                 filters.push(format!(
                     "boxblur=luma_radius={radius}:luma_power=2:enable='between(t,{rs:.4},{re:.4})'"
                 ));
@@ -492,7 +493,7 @@ pub fn compile_effects_ffmpeg_filters(
             EffectKind::RgbSplit => {
                 let shift = (8.0 * inten).round().clamp(2.0, 32.0) as i32;
                 filters.push(format!(
-                    "rgbashift=rh={shift}:bh=-{shift}:rv={}:enable='between(t,{rs:.4},{re:.4})'",
+                    "format=rgba,rgbashift=rh={shift}:bh=-{shift}:rv={}:enable='between(t,{rs:.4},{re:.4})'",
                     (shift / 2).max(1)
                 ));
             }

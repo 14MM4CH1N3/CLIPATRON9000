@@ -2099,7 +2099,7 @@ fn build_ffmpeg_command(
                 volume: ov.audio_volume.clamp(0.0, 10.0),
                 delay_ms,
                 effective_speed,
-                pitch_semitones: 0.0,
+                pitch_semitones: ov.audio_pitch_semitones.clamp(-12.0, 12.0),
                 atrim_dur: needs_loop.then_some(src_read_dur),
             });
         }

@@ -27,16 +27,14 @@ use crate::overlay::blend_rgba_over;
 pub enum CombineLayout {
     SideBySide,
     StackedVertical,
-    OverlayOnTop,
     Grid,
     Freeform,
 }
 
 impl CombineLayout {
-    pub const ALL: [CombineLayout; 5] = [
+    pub const ALL: [CombineLayout; 4] = [
         CombineLayout::SideBySide,
         CombineLayout::StackedVertical,
-        CombineLayout::OverlayOnTop,
         CombineLayout::Grid,
         CombineLayout::Freeform,
     ];
@@ -45,14 +43,13 @@ impl CombineLayout {
         match self {
             CombineLayout::SideBySide => "Side by Side",
             CombineLayout::StackedVertical => "Stacked (Top / Bottom)",
-            CombineLayout::OverlayOnTop => "On Top (Layered)",
             CombineLayout::Grid => "Grid",
-            CombineLayout::Freeform => "Freeform Canvas",
+            CombineLayout::Freeform => "Freeform / Layered",
         }
     }
 
     pub fn supports_free_drag(self) -> bool {
-        matches!(self, CombineLayout::OverlayOnTop | CombineLayout::Freeform)
+        matches!(self, CombineLayout::Freeform)
     }
 }
 
@@ -482,40 +479,6 @@ pub fn composite_combine_frame(
             }
             Some(canvas)
         }
-        CombineLayout::OverlayOnTop => {
-            // Base canvas dimensions come from the first item (or max of all items)
-            let base_w = frames[0].width().max(2);
-            let base_h = frames[0].height().max(2);
-            let out_w = (base_w + 1) & !1;
-            let out_h = (base_h + 1) & !1;
-            let mut canvas = RgbaImage::from_pixel(out_w, out_h, Rgba(bg_rgba));
-
-            for (idx, (item, img)) in items.iter().zip(frames.iter()).enumerate() {
-                let (dw, dh) = if idx == 0 && (item.scale - 1.0).abs() < 0.001 {
-                    (img.width(), img.height())
-                } else {
-                    // Scale relative to canvas width when scale != 1.0, or preserve natural aspect fitting canvas
-                    let fit_s = ((out_w as f32) / (img.width().max(1) as f32))
-                        .min((out_h as f32) / (img.height().max(1) as f32));
-                    let s = fit_s * item.scale.clamp(0.05, 3.0);
-                    (
-                        ((img.width() as f32) * s).round().max(2.0) as u32,
-                        ((img.height() as f32) * s).round().max(2.0) as u32,
-                    )
-                };
-                let resized = if img.width() == dw && img.height() == dh {
-                    img.clone()
-                } else {
-                    image::imageops::resize(img, dw, dh, FilterType::Lanczos3)
-                };
-                let cx = item.pos_x * (out_w as f32);
-                let cy = item.pos_y * (out_h as f32);
-                let left = (cx - (dw as f32) * 0.5).round() as i32;
-                let top = (cy - (dh as f32) * 0.5).round() as i32;
-                blend_rgba_over(&mut canvas, &resized, left, top, item.opacity.clamp(0.0, 1.0));
-            }
-            Some(canvas)
-        }
         CombineLayout::Grid => {
             let n = items.len();
             let cols = if opts.grid_columns > 0 {
@@ -563,8 +526,18 @@ pub fn composite_combine_frame(
             Some(canvas)
         }
         CombineLayout::Freeform => {
-            let out_w = (opts.canvas_width.clamp(32, 4096) + 1) & !1;
-            let out_h = (opts.canvas_height.clamp(32, 4096) + 1) & !1;
+            let raw_w = if opts.canvas_width == 0 {
+                frames[0].width().max(2)
+            } else {
+                opts.canvas_width.clamp(32, 4096)
+            };
+            let raw_h = if opts.canvas_height == 0 {
+                frames[0].height().max(2)
+            } else {
+                opts.canvas_height.clamp(32, 4096)
+            };
+            let out_w = (raw_w + 1) & !1;
+            let out_h = (raw_h + 1) & !1;
             let mut canvas = RgbaImage::from_pixel(out_w, out_h, Rgba(bg_rgba));
 
             for (item, img) in items.iter().zip(frames.iter()) {
@@ -1580,12 +1553,17 @@ mod tests {
         let probed_stack = probe_media(&p_stack, None, None, false).expect("probe stack");
         assert_eq!((probed_stack.width, probed_stack.height), (80, 120));
 
-        // 3) Layered On Top (80 x 60) with mirror mode enabled on item_a
+        // 3) Freeform / Layered (matching Item #1's 80 x 60) with mirror mode enabled on item_a
         item_a.mirror = MirrorMode::LeftToRight;
         let out_top = dir.path().join("ontop.gif");
         let req_top = CombineExportRequest {
             items: vec![item_a, item_b],
-            layout: CombineLayout::OverlayOnTop,
+            layout: CombineLayout::Freeform,
+            layout_opts: CombineLayoutOptions {
+                grid_columns: 0,
+                canvas_width: 80,
+                canvas_height: 60,
+            },
             sync_mode: LoopSyncMode::SmartMultiple,
             output_path: out_top,
             ..req_sbs

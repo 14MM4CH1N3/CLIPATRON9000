@@ -90,6 +90,7 @@ pub struct ImageOverlay {
     pub has_audio: bool,
     pub audio_enabled: bool,
     pub audio_volume: f32,
+    pub audio_pitch_semitones: f32,
     pub playback_speed: f64,
     pub loop_playback: bool,
 }
@@ -124,6 +125,7 @@ impl ImageOverlay {
             has_audio: false,
             audio_enabled: false,
             audio_volume: 1.0,
+            audio_pitch_semitones: 0.0,
             playback_speed: 1.0,
             loop_playback: true,
         }
@@ -178,6 +180,7 @@ impl ImageOverlay {
                     has_audio: false,
                     audio_enabled: false,
                     audio_volume: 1.0,
+                    audio_pitch_semitones: 0.0,
                     playback_speed: 1.0,
                     loop_playback: true,
                 });
@@ -218,6 +221,7 @@ impl ImageOverlay {
             has_audio: false,
             audio_enabled: false,
             audio_volume: 1.0,
+            audio_pitch_semitones: 0.0,
             playback_speed: 1.0,
             loop_playback: true,
         })
@@ -1444,6 +1448,7 @@ fn load_video_overlay(id: u64, name: String, path: PathBuf) -> Result<ImageOverl
         has_audio,
         audio_enabled: has_audio,
         audio_volume: 1.0,
+        audio_pitch_semitones: 0.0,
         playback_speed: 1.0,
         loop_playback: true,
     })
