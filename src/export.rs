@@ -1043,6 +1043,7 @@ pub(crate) fn prepare_visual_layers(
     let mut banner_png = None;
     let mut on_video_text_img: Option<image::RgbaImage> = None;
     let mut timed_text_layers: Vec<crate::caption::TimedCaptionLayer> = Vec::new();
+    let mut animated_text_layers: Vec<crate::caption::AnimatedCaptionLayer> = Vec::new();
 
     if caption.is_active() {
         let font = load_font_choice(&caption.font)
@@ -1063,6 +1064,7 @@ pub(crate) fn prepare_visual_layers(
                     timed_text_layers.push(layer);
                 }
             }
+            animated_text_layers = rendered.animated_text_layers;
         }
     }
 
@@ -1381,6 +1383,45 @@ pub(crate) fn prepare_visual_layers(
             y: 0,
             enable_window: window,
             anim_fps: 0.0,
+        });
+    }
+
+    for (ai, alayer) in animated_text_layers.iter().enumerate() {
+        let s = alayer.start_secs.unwrap_or(clip_start_secs);
+        let e = alayer.end_secs.unwrap_or(clip_end_secs);
+        let ov_s = s.max(clip_start_secs);
+        let ov_e = e.min(clip_end_secs);
+        if ov_e <= ov_s + 0.005 {
+            continue;
+        }
+        let rel_s = ((ov_s - clip_start_secs).max(0.0)) / speed;
+        let rel_e = ((ov_e - clip_start_secs).max(0.0)) / speed;
+        let window = if rel_s <= 0.005 && rel_e >= out_dur - 0.005 {
+            None
+        } else {
+            Some((rel_s, rel_e))
+        };
+        let _ = fs::create_dir_all(work_dir);
+        let path = work_dir.join(format!("overlay_anim_text_{ai}.apng"));
+        let (box_x, box_y, kf_fps) = crate::caption::render_animated_caption_layer_apng(
+            alayer,
+            out_w,
+            out_h,
+            clip_start_secs,
+            clip_end_secs,
+            speed,
+            &path,
+        )
+        .map_err(ExportError::Message)?;
+        overlay_layers.push(TimedOverlayLayer {
+            path,
+            kind: OverlayLayerKind::AnimatedApng {
+                loop_playback: false,
+            },
+            x: box_x,
+            y: box_y,
+            enable_window: window,
+            anim_fps: kf_fps.clamp(1.0, 60.0),
         });
     }
 

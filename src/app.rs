@@ -47,7 +47,10 @@ use crate::media::{
     format_timestamp, parse_timestamp, probe_audio_duration, probe_media, sequence_spans,
     sequence_total_duration, ClipSegment, MediaInfo,
 };
-use crate::overlay::{ImageOverlay, OverlayKeyframe, OverlayTransformKind};
+use crate::overlay::{
+    apply_timed_transform_to_keyframes, evaluate_keyframes_pose, upsert_keyframe_in,
+    EvaluatedOverlayPose, ImageOverlay, OverlayKeyframe, OverlayTransformKind,
+};
 use crate::platform::{load_app_settings, save_app_settings, AppSettings};
 use crate::player::VideoPlayer;
 use crate::theme;
@@ -385,6 +388,9 @@ pub struct ClipatronApp {
     ov_xf_end_scale: f32,
     ov_xf_start_opacity: f32,
     ov_xf_end_opacity: f32,
+
+    // Timed Transform ("From X -> Y") builder state for "On Timeline" text blocks
+    txt_xf: TextTransformUiState,
     next_effect_id: u64,
     selected_effect_id: Option<u64>,
 
@@ -642,6 +648,7 @@ impl ClipatronApp {
             ov_xf_end_scale: 0.55,
             ov_xf_start_opacity: 1.0,
             ov_xf_end_opacity: 0.0,
+            txt_xf: TextTransformUiState::default(),
             next_effect_id: 1,
             selected_effect_id: None,
             group_mode: false,
@@ -3617,12 +3624,16 @@ impl ClipatronApp {
                         pos_y: self.caption.pos_y,
                         size_scale: self.caption.size_scale,
                         rotation_deg: self.caption.free_rotation_deg,
+                        opacity: self.caption.free_primary_opacity,
                         text_color: self.caption.free_text_color,
                         enabled: true,
                         style: self.caption.style,
                         timed: self.caption.free_primary_timed,
                         start_secs: self.caption.free_primary_start_secs,
                         end_secs: self.caption.free_primary_end_secs,
+                        keyframes: self.caption.free_primary_keyframes.clone(),
+                        fade_in_secs: self.caption.free_primary_fade_in_secs,
+                        fade_out_secs: self.caption.free_primary_fade_out_secs,
                     }))
                 } else {
                     None
@@ -8497,6 +8508,9 @@ impl ClipatronApp {
             ui.add_space(6.0);
             let dur_max = self.player.duration_secs().max(0.1);
             let cur_pos = self.player.position_secs().clamp(0.0, dur_max);
+            let clip_s = self.trim_start_secs;
+            let clip_e = self.trim_end_secs.max(clip_s + 0.1);
+            let mut jump_to_text_kf: Option<f64> = None;
 
             // 1) Above Video Banner section
             if self.caption.is_above_enabled() {
@@ -8652,20 +8666,45 @@ impl ClipatronApp {
                                 self.caption.top_bottom_start_secs = Some(s);
                             }
                             ui.label("to");
-                            if ui
-                                .add(
-                                    egui::DragValue::new(&mut e)
-                                        .range((s + 0.05).min(dur_max)..=dur_max)
-                                        .speed(0.05)
-                                        .suffix("s")
-                                        .max_decimals(2),
-                                )
-                                .changed()
-                            {
-                                self.caption.top_bottom_end_secs = Some(e);
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut e)
+                                            .range((s + 0.05).min(dur_max)..=dur_max)
+                                            .speed(0.05)
+                                            .suffix("s")
+                                            .max_decimals(2),
+                                    )
+                                    .changed()
+                                {
+                                    self.caption.top_bottom_end_secs = Some(e);
+                                }
+                            });
+                            if let Some(jt) = render_timed_text_transform_controls(
+                                ui,
+                                "tb_text_xf",
+                                &mut self.txt_xf,
+                                &mut self.caption.top_bottom_fade_in_secs,
+                                &mut self.caption.top_bottom_fade_out_secs,
+                                &mut self.caption.top_bottom_keyframes,
+                                EvaluatedOverlayPose {
+                                    pos_x: 0.5,
+                                    pos_y: 0.5,
+                                    scale: 1.0,
+                                    rotation_deg: 0.0,
+                                    opacity: 1.0,
+                                },
+                                self.caption.top_bottom_start_secs,
+                                self.caption.top_bottom_end_secs,
+                                0.1,
+                                4.0,
+                                cur_pos,
+                                dur_max,
+                                clip_s,
+                                clip_e,
+                            ) {
+                                jump_to_text_kf = Some(jt);
                             }
-                        });
-                    }
+                        }
                 });
                 ui.add_space(5.0);
             }
@@ -8698,12 +8737,16 @@ impl ClipatronApp {
                                     pos_y: (0.20 + y_off).clamp(0.15, 0.85),
                                     size_scale: self.caption.size_scale,
                                     rotation_deg: 0.0,
+                                    opacity: 1.0,
                                     text_color: self.caption.free_text_color,
                                     enabled: true,
                                     style: self.caption.style,
                                     timed: false,
                                     start_secs: None,
                                     end_secs: None,
+                                    keyframes: Vec::new(),
+                                    fade_in_secs: 0.0,
+                                    fade_out_secs: 0.0,
                                 });
                                 self.selected_free_text_id = new_id;
                             }
@@ -8914,6 +8957,31 @@ impl ClipatronApp {
                                     self.caption.free_primary_end_secs = Some(e);
                                 }
                             });
+                            if let Some(jt) = render_timed_text_transform_controls(
+                                ui,
+                                "free_primary_text_xf",
+                                &mut self.txt_xf,
+                                &mut self.caption.free_primary_fade_in_secs,
+                                &mut self.caption.free_primary_fade_out_secs,
+                                &mut self.caption.free_primary_keyframes,
+                                EvaluatedOverlayPose {
+                                    pos_x: self.caption.pos_x,
+                                    pos_y: self.caption.pos_y,
+                                    scale: self.caption.size_scale,
+                                    rotation_deg: self.caption.free_rotation_deg,
+                                    opacity: self.caption.free_primary_opacity,
+                                },
+                                self.caption.free_primary_start_secs,
+                                self.caption.free_primary_end_secs,
+                                0.1,
+                                20.0,
+                                cur_pos,
+                                dur_max,
+                                clip_s,
+                                clip_e,
+                            ) {
+                                jump_to_text_kf = Some(jt);
+                            }
                         }
                     } else if let Some(it) = self
                         .caption
@@ -9074,9 +9142,33 @@ impl ClipatronApp {
                                     it.end_secs = Some(e);
                                 }
                             });
+                            let base_p = it.base_pose();
+                            if let Some(jt) = render_timed_text_transform_controls(
+                                ui,
+                                &format!("extra_free_text_xf_{}", it.id),
+                                &mut self.txt_xf,
+                                &mut it.fade_in_secs,
+                                &mut it.fade_out_secs,
+                                &mut it.keyframes,
+                                base_p,
+                                it.start_secs,
+                                it.end_secs,
+                                0.1,
+                                20.0,
+                                cur_pos,
+                                dur_max,
+                                clip_s,
+                                clip_e,
+                            ) {
+                                jump_to_text_kf = Some(jt);
+                            }
                         }
                     }
                 });
+            }
+
+            if let Some(t) = jump_to_text_kf {
+                self.player.seek_to(t, ctx);
             }
 
             ui.add_space(4.0);
@@ -13168,24 +13260,24 @@ impl ClipatronApp {
                                     }
                                     let get_block_props = |id: u64| -> Option<(f32, f32, f32, f32)> {
                                         if id == 0 {
-                                            Some((
-                                                self.caption.pos_x,
-                                                self.caption.pos_y,
-                                                self.caption.size_scale,
-                                                self.caption.free_rotation_deg,
-                                            ))
+                                            let p = self.caption.evaluate_free_primary_pose_at(
+                                                viewport_time,
+                                                self.trim_start_secs,
+                                                clip_end,
+                                            );
+                                            Some((p.pos_x, p.pos_y, p.scale, p.rotation_deg))
                                         } else {
                                             self.caption
                                                 .extra_free_texts
                                                 .iter()
                                                 .find(|it| it.id == id)
                                                 .map(|it| {
-                                                    (
-                                                        it.pos_x,
-                                                        it.pos_y,
-                                                        it.size_scale,
-                                                        it.rotation_deg,
-                                                    )
+                                                    let p = it.evaluate_pose_at(
+                                                        viewport_time,
+                                                        self.trim_start_secs,
+                                                        clip_end,
+                                                    );
+                                                    (p.pos_x, p.pos_y, p.scale, p.rotation_deg)
                                                 })
                                         }
                                     };
@@ -13503,39 +13595,76 @@ impl ClipatronApp {
                                             }
                                         }
                                     } else if let Some(ft_id) = self.dragging_free_text_id {
-                                        let target: Option<(&mut f32, &mut f32, &mut f32, &mut f32)> =
-                                            if ft_id == 0 {
-                                                Some((
-                                                    &mut self.caption.pos_x,
-                                                    &mut self.caption.pos_y,
-                                                    &mut self.caption.size_scale,
-                                                    &mut self.caption.free_rotation_deg,
-                                                ))
-                                            } else {
-                                                self.caption
-                                                    .extra_free_texts
-                                                    .iter_mut()
-                                                    .find(|it| it.id == ft_id)
-                                                    .map(|it| {
-                                                        (
-                                                            &mut it.pos_x,
-                                                            &mut it.pos_y,
-                                                            &mut it.size_scale,
-                                                            &mut it.rotation_deg,
-                                                        )
-                                                    })
-                                            };
-                                        if let Some((px, py, sc, rot)) = target {
+                                        let cur_pose_opt = if ft_id == 0 {
+                                            Some(self.caption.evaluate_free_primary_pose_at(
+                                                viewport_time,
+                                                self.trim_start_secs,
+                                                clip_end,
+                                            ))
+                                        } else {
+                                            self.caption
+                                                .extra_free_texts
+                                                .iter()
+                                                .find(|it| it.id == ft_id)
+                                                .map(|it| {
+                                                    it.evaluate_pose_at(
+                                                        viewport_time,
+                                                        self.trim_start_secs,
+                                                        clip_end,
+                                                    )
+                                                })
+                                        };
+                                        let target: Option<(
+                                            &mut f32,
+                                            &mut f32,
+                                            &mut f32,
+                                            &mut f32,
+                                            bool,
+                                            &mut Vec<OverlayKeyframe>,
+                                        )> = if ft_id == 0 {
+                                            Some((
+                                                &mut self.caption.pos_x,
+                                                &mut self.caption.pos_y,
+                                                &mut self.caption.size_scale,
+                                                &mut self.caption.free_rotation_deg,
+                                                self.caption.free_primary_timed,
+                                                &mut self.caption.free_primary_keyframes,
+                                            ))
+                                        } else {
+                                            self.caption
+                                                .extra_free_texts
+                                                .iter_mut()
+                                                .find(|it| it.id == ft_id)
+                                                .map(|it| {
+                                                    (
+                                                        &mut it.pos_x,
+                                                        &mut it.pos_y,
+                                                        &mut it.size_scale,
+                                                        &mut it.rotation_deg,
+                                                        it.timed,
+                                                        &mut it.keyframes,
+                                                    )
+                                                })
+                                        };
+                                        if let (
+                                            Some(mut cur_pose),
+                                            Some((px, py, sc, rot, is_timed, kfs)),
+                                        ) = (cur_pose_opt, target)
+                                        {
                                             let center = egui::pos2(
-                                                vid_rect.left() + *px * vid_rect.width(),
-                                                vid_rect.top() + *py * vid_rect.height(),
+                                                vid_rect.left() + cur_pose.pos_x * vid_rect.width(),
+                                                vid_rect.top() + cur_pose.pos_y * vid_rect.height(),
                                             );
                                             match self.free_text_drag_mode {
                                                 OverlayDragMode::Move { grab_offset } => {
-                                                    *px = (norm_x - grab_offset.0)
+                                                    let nx = (norm_x - grab_offset.0)
                                                         .clamp(-0.25, 1.25);
-                                                    *py = (norm_y - grab_offset.1)
+                                                    let ny = (norm_y - grab_offset.1)
                                                         .clamp(-0.25, 1.25);
+                                                    *px = nx;
+                                                    *py = ny;
+                                                    cur_pose.pos_x = nx;
+                                                    cur_pose.pos_y = ny;
                                                     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                                                 }
                                                 OverlayDragMode::Resize {
@@ -13543,15 +13672,17 @@ impl ClipatronApp {
                                                     orig_dist_px,
                                                 } => {
                                                     let cur_dist = (pos - center).length().max(2.0);
-                                                    *sc = (orig_scale * (cur_dist / orig_dist_px))
+                                                    let ns = (orig_scale * (cur_dist / orig_dist_px))
                                                         .clamp(0.2, 12.0);
+                                                    *sc = ns;
+                                                    cur_pose.scale = ns;
                                                     ctx.set_cursor_icon(resize_cursor_for_delta(
                                                         pos - center,
                                                     ));
                                                     paint_transform_hud_badge(
                                                         &painter,
                                                         pos + Vec2::new(14.0, -14.0),
-                                                        &format!("{:.2}x", *sc),
+                                                        &format!("{:.2}x", ns),
                                                     );
                                                 }
                                                 OverlayDragMode::Rotate {
@@ -13569,11 +13700,12 @@ impl ClipatronApp {
                                                         );
                                                     }
                                                     *rot = deg;
+                                                    cur_pose.rotation_deg = deg;
                                                     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                                                     let badge = if shift_held {
-                                                        format!("{:.0}° (snap)", *rot)
+                                                        format!("{:.0}° (snap)", deg)
                                                     } else {
-                                                        format!("{:.1}°", *rot)
+                                                        format!("{:.1}°", deg)
                                                     };
                                                     paint_transform_hud_badge(
                                                         &painter,
@@ -13581,6 +13713,19 @@ impl ClipatronApp {
                                                         &badge,
                                                     );
                                                 }
+                                            }
+                                            if is_timed && !kfs.is_empty() {
+                                                upsert_keyframe_in(
+                                                    kfs,
+                                                    OverlayKeyframe {
+                                                        time_secs: viewport_time,
+                                                        pos_x: cur_pose.pos_x,
+                                                        pos_y: cur_pose.pos_y,
+                                                        scale: cur_pose.scale,
+                                                        rotation_deg: cur_pose.rotation_deg,
+                                                        opacity: cur_pose.opacity,
+                                                    },
+                                                );
                                             }
                                         }
                                     }
@@ -18421,6 +18566,434 @@ fn paint_transform_hud_badge(painter: &egui::Painter, pos: egui::Pos2, text: &st
         egui::StrokeKind::Inside,
     );
     painter.galley(bg_rect.min + pad, galley, theme::CYAN_BRIGHT);
+}
+
+struct TextTransformUiState {
+    kind: OverlayTransformKind,
+    from_secs: f64,
+    to_secs: f64,
+    start_rot: f32,
+    end_rot: f32,
+    start_x: f32,
+    start_y: f32,
+    end_x: f32,
+    end_y: f32,
+    start_scale: f32,
+    end_scale: f32,
+    start_opacity: f32,
+    end_opacity: f32,
+}
+
+impl Default for TextTransformUiState {
+    fn default() -> Self {
+        Self {
+            kind: OverlayTransformKind::Rotate,
+            from_secs: 0.0,
+            to_secs: 2.0,
+            start_rot: 0.0,
+            end_rot: 360.0,
+            start_x: 0.2,
+            start_y: 0.5,
+            end_x: 0.8,
+            end_y: 0.5,
+            start_scale: 0.8,
+            end_scale: 1.8,
+            start_opacity: 1.0,
+            end_opacity: 0.0,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_timed_text_transform_controls(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    xf: &mut TextTransformUiState,
+    fade_in_secs: &mut f64,
+    fade_out_secs: &mut f64,
+    keyframes: &mut Vec<OverlayKeyframe>,
+    base_pose: EvaluatedOverlayPose,
+    start_secs: Option<f64>,
+    end_secs: Option<f64>,
+    min_scale: f32,
+    max_scale: f32,
+    play_t: f64,
+    dur_max: f64,
+    clip_s: f64,
+    clip_e: f64,
+) -> Option<f64> {
+    let mut jump_to: Option<f64> = None;
+    ui.add_space(4.0);
+    egui::CollapsingHeader::new(
+        RichText::new(if keyframes.is_empty() && *fade_in_secs <= 0.005 && *fade_out_secs <= 0.005 {
+            "Timed Transforms (Rotate / Move / Scale / Fade)".to_string()
+        } else {
+            format!("Timed Transforms ({} KFs)", keyframes.len())
+        })
+        .monospace()
+        .size(10.0)
+        .color(theme::VIOLET),
+    )
+    .id_salt(id_salt)
+    .default_open(!keyframes.is_empty())
+    .show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Fade In").size(10.5));
+            ui.add(
+                egui::DragValue::new(fade_in_secs)
+                    .range(0.0..=30.0)
+                    .speed(0.05)
+                    .suffix("s")
+                    .max_decimals(2),
+            );
+            ui.label(RichText::new("Out").size(10.5));
+            ui.add(
+                egui::DragValue::new(fade_out_secs)
+                    .range(0.0..=30.0)
+                    .speed(0.05)
+                    .suffix("s")
+                    .max_decimals(2),
+            );
+        });
+        ui.add_space(3.0);
+        ui.horizontal_wrapped(|ui| {
+            for k in OverlayTransformKind::ALL {
+                ui.selectable_value(&mut xf.kind, k, k.label());
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("From").size(10.5));
+            ui.add(
+                egui::DragValue::new(&mut xf.from_secs)
+                    .range(0.0..=dur_max)
+                    .speed(0.05)
+                    .suffix("s")
+                    .max_decimals(2),
+            );
+            if ui.small_button("Now").clicked() {
+                xf.from_secs = play_t;
+                if xf.to_secs <= xf.from_secs + 0.05 {
+                    xf.to_secs = (play_t + 2.0).min(dur_max);
+                }
+            }
+            ui.label(RichText::new("To").size(10.5));
+            ui.add(
+                egui::DragValue::new(&mut xf.to_secs)
+                    .range(0.0..=dur_max)
+                    .speed(0.05)
+                    .suffix("s")
+                    .max_decimals(2),
+            );
+            if ui.small_button("Now").clicked() {
+                xf.to_secs = play_t.max(xf.from_secs + 0.05);
+            }
+        });
+
+        match xf.kind {
+            OverlayTransformKind::Rotate => {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Angle").size(10.5));
+                    ui.add(
+                        egui::DragValue::new(&mut xf.start_rot)
+                            .range(-1440.0..=1440.0)
+                            .speed(2.0)
+                            .suffix("°")
+                            .max_decimals(0),
+                    );
+                    ui.label("→");
+                    ui.add(
+                        egui::DragValue::new(&mut xf.end_rot)
+                            .range(-1440.0..=1440.0)
+                            .speed(2.0)
+                            .suffix("°")
+                            .max_decimals(0),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for (lbl, delta) in [
+                        ("+90°", 90.0_f32),
+                        ("+180°", 180.0),
+                        ("+360°", 360.0),
+                        ("-360°", -360.0),
+                    ] {
+                        if ui.small_button(lbl).clicked() {
+                            xf.start_rot = base_pose.rotation_deg;
+                            xf.end_rot = (base_pose.rotation_deg + delta).clamp(-1440.0, 1440.0);
+                        }
+                    }
+                });
+            }
+            OverlayTransformKind::Move => {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Start").size(10.5));
+                    let mut sx = xf.start_x * 100.0;
+                    let mut sy = xf.start_y * 100.0;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut sx)
+                                .range(-25.0..=125.0)
+                                .speed(1.0)
+                                .prefix("X:")
+                                .suffix("%")
+                                .max_decimals(0),
+                        )
+                        .changed()
+                    {
+                        xf.start_x = sx / 100.0;
+                    }
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut sy)
+                                .range(-25.0..=125.0)
+                                .speed(1.0)
+                                .prefix("Y:")
+                                .suffix("%")
+                                .max_decimals(0),
+                        )
+                        .changed()
+                    {
+                        xf.start_y = sy / 100.0;
+                    }
+                    if ui.small_button("Cur").clicked() {
+                        xf.start_x = base_pose.pos_x;
+                        xf.start_y = base_pose.pos_y;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("End  ").size(10.5));
+                    let mut ex = xf.end_x * 100.0;
+                    let mut ey = xf.end_y * 100.0;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut ex)
+                                .range(-25.0..=125.0)
+                                .speed(1.0)
+                                .prefix("X:")
+                                .suffix("%")
+                                .max_decimals(0),
+                        )
+                        .changed()
+                    {
+                        xf.end_x = ex / 100.0;
+                    }
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut ey)
+                                .range(-25.0..=125.0)
+                                .speed(1.0)
+                                .prefix("Y:")
+                                .suffix("%")
+                                .max_decimals(0),
+                        )
+                        .changed()
+                    {
+                        xf.end_y = ey / 100.0;
+                    }
+                    if ui.small_button("Cur").clicked() {
+                        xf.end_x = base_pose.pos_x;
+                        xf.end_y = base_pose.pos_y;
+                    }
+                });
+            }
+            OverlayTransformKind::Scale => {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Scale").size(10.5));
+                    ui.add(
+                        egui::DragValue::new(&mut xf.start_scale)
+                            .range(min_scale..=max_scale)
+                            .speed(0.05)
+                            .suffix("x")
+                            .max_decimals(2),
+                    );
+                    ui.label("→");
+                    ui.add(
+                        egui::DragValue::new(&mut xf.end_scale)
+                            .range(min_scale..=max_scale)
+                            .speed(0.05)
+                            .suffix("x")
+                            .max_decimals(2),
+                    );
+                });
+            }
+            OverlayTransformKind::Fade => {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Opacity").size(10.5));
+                    let mut o0 = xf.start_opacity * 100.0;
+                    let mut o1 = xf.end_opacity * 100.0;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut o0)
+                                .range(0.0..=100.0)
+                                .speed(1.0)
+                                .suffix("%")
+                                .max_decimals(0),
+                        )
+                        .changed()
+                    {
+                        xf.start_opacity = o0 / 100.0;
+                    }
+                    ui.label("→");
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut o1)
+                                .range(0.0..=100.0)
+                                .speed(1.0)
+                                .suffix("%")
+                                .max_decimals(0),
+                        )
+                        .changed()
+                    {
+                        xf.end_opacity = o1 / 100.0;
+                    }
+                    if ui.small_button("In").clicked() {
+                        xf.start_opacity = 0.0;
+                        xf.end_opacity = 1.0;
+                    }
+                    if ui.small_button("Out").clicked() {
+                        xf.start_opacity = 1.0;
+                        xf.end_opacity = 0.0;
+                    }
+                });
+            }
+        }
+
+        let (sa, sb, ea, eb) = match xf.kind {
+            OverlayTransformKind::Rotate => (xf.start_rot, 0.0, xf.end_rot, 0.0),
+            OverlayTransformKind::Move => (xf.start_x, xf.start_y, xf.end_x, xf.end_y),
+            OverlayTransformKind::Scale => (xf.start_scale, 0.0, xf.end_scale, 0.0),
+            OverlayTransformKind::Fade => (xf.start_opacity, 0.0, xf.end_opacity, 0.0),
+        };
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(format!(
+                            "Apply {} ({:.2}s → {:.2}s)",
+                            xf.kind.label(),
+                            xf.from_secs,
+                            xf.to_secs.max(xf.from_secs + 0.05)
+                        ))
+                        .size(10.5)
+                        .strong(),
+                    )
+                    .fill(theme::VIOLET_DIM_BG),
+                )
+                .clicked()
+            {
+                apply_timed_transform_to_keyframes(
+                    base_pose,
+                    keyframes,
+                    xf.kind,
+                    xf.from_secs,
+                    xf.to_secs,
+                    sa,
+                    sb,
+                    ea,
+                    eb,
+                    min_scale,
+                    max_scale,
+                    clip_s,
+                    clip_e,
+                );
+            }
+            if ui
+                .small_button("+ KF")
+                .on_hover_text("Add keyframe at current playhead")
+                .clicked()
+            {
+                let p = evaluate_keyframes_pose(
+                    base_pose,
+                    keyframes,
+                    0.0,
+                    0.0,
+                    start_secs,
+                    end_secs,
+                    play_t,
+                    clip_s,
+                    clip_e,
+                );
+                upsert_keyframe_in(
+                    keyframes,
+                    OverlayKeyframe {
+                        time_secs: play_t,
+                        pos_x: p.pos_x,
+                        pos_y: p.pos_y,
+                        scale: p.scale,
+                        rotation_deg: p.rotation_deg,
+                        opacity: p.opacity,
+                    },
+                );
+            }
+            if !keyframes.is_empty() && ui.small_button("Clear").clicked() {
+                keyframes.clear();
+            }
+        });
+
+        if !keyframes.is_empty() {
+            ui.add_space(2.0);
+            let mut del_kf: Option<usize> = None;
+            let mut resort = false;
+            for (ki, kf) in keyframes.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("#{}", ki + 1))
+                            .monospace()
+                            .size(9.5)
+                            .color(theme::CYAN),
+                    );
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut kf.time_secs)
+                                .range(0.0..=dur_max)
+                                .speed(0.05)
+                                .suffix("s")
+                                .max_decimals(2),
+                        )
+                        .changed()
+                    {
+                        resort = true;
+                    }
+                    ui.add(
+                        egui::DragValue::new(&mut kf.rotation_deg)
+                            .range(-1440.0..=1440.0)
+                            .speed(2.0)
+                            .suffix("°")
+                            .max_decimals(0),
+                    );
+                    let mut op_pct = kf.opacity * 100.0;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut op_pct)
+                                .range(0.0..=100.0)
+                                .speed(1.0)
+                                .suffix("%")
+                                .max_decimals(0),
+                        )
+                        .changed()
+                    {
+                        kf.opacity = (op_pct / 100.0).clamp(0.0, 1.0);
+                    }
+                    if ui.small_button("Go").clicked() {
+                        jump_to = Some(kf.time_secs);
+                    }
+                    if ui.small_button("×").clicked() {
+                        del_kf = Some(ki);
+                    }
+                });
+            }
+            if let Some(ki) = del_kf {
+                keyframes.remove(ki);
+            }
+            if resort {
+                keyframes.sort_by(|a, b| {
+                    a.time_secs
+                        .partial_cmp(&b.time_secs)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            }
+        }
+    });
+    jump_to
 }
 
 #[cfg(test)]

@@ -64,6 +64,203 @@ pub struct EvaluatedOverlayPose {
     pub opacity: f32,
 }
 
+pub fn upsert_keyframe_in(keyframes: &mut Vec<OverlayKeyframe>, kf: OverlayKeyframe) {
+    if let Some(existing) = keyframes
+        .iter_mut()
+        .find(|k| (k.time_secs - kf.time_secs).abs() <= 0.03)
+    {
+        *existing = kf;
+    } else {
+        keyframes.push(kf);
+    }
+    keyframes.sort_by(|a, b| {
+        a.time_secs
+            .partial_cmp(&b.time_secs)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_keyframes_pose(
+    base: EvaluatedOverlayPose,
+    keyframes: &[OverlayKeyframe],
+    fade_in_secs: f64,
+    fade_out_secs: f64,
+    start_secs: Option<f64>,
+    end_secs: Option<f64>,
+    t_secs: f64,
+    clip_start_secs: f64,
+    clip_end_secs: f64,
+) -> EvaluatedOverlayPose {
+    let mut pose = if keyframes.is_empty() {
+        base
+    } else if keyframes.len() == 1 || t_secs <= keyframes[0].time_secs {
+        let k = &keyframes[0];
+        EvaluatedOverlayPose {
+            pos_x: k.pos_x,
+            pos_y: k.pos_y,
+            scale: k.scale,
+            rotation_deg: k.rotation_deg,
+            opacity: k.opacity,
+        }
+    } else if t_secs >= keyframes[keyframes.len() - 1].time_secs {
+        let k = &keyframes[keyframes.len() - 1];
+        EvaluatedOverlayPose {
+            pos_x: k.pos_x,
+            pos_y: k.pos_y,
+            scale: k.scale,
+            rotation_deg: k.rotation_deg,
+            opacity: k.opacity,
+        }
+    } else {
+        let hi_idx = keyframes
+            .partition_point(|k| k.time_secs <= t_secs)
+            .clamp(1, keyframes.len() - 1);
+        let a = &keyframes[hi_idx - 1];
+        let b = &keyframes[hi_idx];
+        let span = (b.time_secs - a.time_secs).max(1e-6);
+        let u = ((t_secs - a.time_secs) / span).clamp(0.0, 1.0) as f32;
+        EvaluatedOverlayPose {
+            pos_x: a.pos_x + (b.pos_x - a.pos_x) * u,
+            pos_y: a.pos_y + (b.pos_y - a.pos_y) * u,
+            scale: a.scale + (b.scale - a.scale) * u,
+            rotation_deg: a.rotation_deg + (b.rotation_deg - a.rotation_deg) * u,
+            opacity: a.opacity + (b.opacity - a.opacity) * u,
+        }
+    };
+
+    let ov_start = start_secs.unwrap_or(clip_start_secs);
+    let ov_end = end_secs.or_else(|| (clip_end_secs > 0.0).then_some(clip_end_secs));
+    let mut fade = 1.0_f32;
+    if fade_in_secs > 0.005 {
+        let dt = (t_secs - ov_start).max(0.0);
+        fade = fade.min((dt / fade_in_secs).clamp(0.0, 1.0) as f32);
+    }
+    if fade_out_secs > 0.005 {
+        if let Some(e) = ov_end {
+            let dt = (e - t_secs).max(0.0);
+            fade = fade.min((dt / fade_out_secs).clamp(0.0, 1.0) as f32);
+        }
+    }
+    pose.opacity = (pose.opacity * fade).clamp(0.0, 1.0);
+    pose
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_timed_transform_to_keyframes(
+    base: EvaluatedOverlayPose,
+    keyframes: &mut Vec<OverlayKeyframe>,
+    kind: OverlayTransformKind,
+    from_secs: f64,
+    to_secs: f64,
+    start_a: f32,
+    start_b: f32,
+    end_a: f32,
+    end_b: f32,
+    min_scale: f32,
+    max_scale: f32,
+    clip_start_secs: f64,
+    clip_end_secs: f64,
+) {
+    let t0 = from_secs.max(0.0);
+    let t1 = to_secs.max(t0 + 0.05);
+
+    let mut p0 = evaluate_keyframes_pose(
+        base,
+        keyframes,
+        0.0,
+        0.0,
+        None,
+        None,
+        t0,
+        clip_start_secs,
+        clip_end_secs,
+    );
+    let mut p1 = evaluate_keyframes_pose(
+        base,
+        keyframes,
+        0.0,
+        0.0,
+        None,
+        None,
+        t1,
+        clip_start_secs,
+        clip_end_secs,
+    );
+
+    let set_channel = |p: &mut EvaluatedOverlayPose, a: f32, b: f32| match kind {
+        OverlayTransformKind::Rotate => p.rotation_deg = a.clamp(-1440.0, 1440.0),
+        OverlayTransformKind::Move => {
+            p.pos_x = a.clamp(-0.25, 1.25);
+            p.pos_y = b.clamp(-0.25, 1.25);
+        }
+        OverlayTransformKind::Scale => p.scale = a.clamp(min_scale, max_scale),
+        OverlayTransformKind::Fade => p.opacity = a.clamp(0.0, 1.0),
+    };
+
+    set_channel(&mut p0, start_a, start_b);
+    set_channel(&mut p1, end_a, end_b);
+
+    let span = (t1 - t0).max(1e-6);
+    for kf in keyframes.iter_mut() {
+        if kf.time_secs > t0 + 0.03 && kf.time_secs < t1 - 0.03 {
+            let u = ((kf.time_secs - t0) / span).clamp(0.0, 1.0) as f32;
+            let ia = start_a + (end_a - start_a) * u;
+            let ib = start_b + (end_b - start_b) * u;
+            let mut tmp = EvaluatedOverlayPose {
+                pos_x: kf.pos_x,
+                pos_y: kf.pos_y,
+                scale: kf.scale,
+                rotation_deg: kf.rotation_deg,
+                opacity: kf.opacity,
+            };
+            set_channel(&mut tmp, ia, ib);
+            kf.pos_x = tmp.pos_x;
+            kf.pos_y = tmp.pos_y;
+            kf.scale = tmp.scale;
+            kf.rotation_deg = tmp.rotation_deg;
+            kf.opacity = tmp.opacity;
+        } else if kf.time_secs >= t1 + 0.03 {
+            let mut tmp = EvaluatedOverlayPose {
+                pos_x: kf.pos_x,
+                pos_y: kf.pos_y,
+                scale: kf.scale,
+                rotation_deg: kf.rotation_deg,
+                opacity: kf.opacity,
+            };
+            set_channel(&mut tmp, end_a, end_b);
+            kf.pos_x = tmp.pos_x;
+            kf.pos_y = tmp.pos_y;
+            kf.scale = tmp.scale;
+            kf.rotation_deg = tmp.rotation_deg;
+            kf.opacity = tmp.opacity;
+        }
+    }
+
+    upsert_keyframe_in(
+        keyframes,
+        OverlayKeyframe {
+            time_secs: t0,
+            pos_x: p0.pos_x,
+            pos_y: p0.pos_y,
+            scale: p0.scale,
+            rotation_deg: p0.rotation_deg,
+            opacity: p0.opacity,
+        },
+    );
+    upsert_keyframe_in(
+        keyframes,
+        OverlayKeyframe {
+            time_secs: t1,
+            pos_x: p1.pos_x,
+            pos_y: p1.pos_y,
+            scale: p1.scale,
+            rotation_deg: p1.rotation_deg,
+            opacity: p1.opacity,
+        },
+    );
+}
+
 #[derive(Debug, Clone)]
 pub struct ImageOverlay {
     pub id: u64,
@@ -375,20 +572,7 @@ impl ImageOverlay {
     }
 
     pub fn upsert_keyframe(&mut self, kf: OverlayKeyframe) {
-        if let Some(existing) = self
-            .keyframes
-            .iter_mut()
-            .find(|k| (k.time_secs - kf.time_secs).abs() <= 0.03)
-        {
-            *existing = kf;
-        } else {
-            self.keyframes.push(kf);
-        }
-        self.keyframes.sort_by(|a, b| {
-            a.time_secs
-                .partial_cmp(&b.time_secs)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        upsert_keyframe_in(&mut self.keyframes, kf);
     }
 
     /// Apply a targeted timed transform (`from_secs` -> `to_secs`) to a single channel
@@ -407,88 +591,28 @@ impl ImageOverlay {
         clip_start_secs: f64,
         clip_end_secs: f64,
     ) {
-        let t0 = from_secs.max(0.0);
-        let t1 = to_secs.max(t0 + 0.05);
-
-        // Snapshot current interpolated poses at t0 and t1 (ignoring fade_in/fade_out multiplier
-        // by evaluating the raw keyframe/base pose first).
-        let raw_pose_at = |t: f64| -> EvaluatedOverlayPose {
-            let mut copy = self.clone();
-            copy.fade_in_secs = 0.0;
-            copy.fade_out_secs = 0.0;
-            copy.evaluate_pose_at(t, clip_start_secs, clip_end_secs)
+        let base = EvaluatedOverlayPose {
+            pos_x: self.pos_x,
+            pos_y: self.pos_y,
+            scale: self.scale,
+            rotation_deg: self.rotation_deg,
+            opacity: self.opacity,
         };
-
-        let mut p0 = raw_pose_at(t0);
-        let mut p1 = raw_pose_at(t1);
-
-        let set_channel = |p: &mut EvaluatedOverlayPose, a: f32, b: f32| match kind {
-            OverlayTransformKind::Rotate => p.rotation_deg = a.clamp(-1440.0, 1440.0),
-            OverlayTransformKind::Move => {
-                p.pos_x = a.clamp(-0.25, 1.25);
-                p.pos_y = b.clamp(-0.25, 1.25);
-            }
-            OverlayTransformKind::Scale => p.scale = a.clamp(0.05, 4.0),
-            OverlayTransformKind::Fade => p.opacity = a.clamp(0.0, 1.0),
-        };
-
-        set_channel(&mut p0, start_a, start_b);
-        set_channel(&mut p1, end_a, end_b);
-
-        // Update any existing intermediate or trailing keyframes so this channel transitions smoothly
-        // across [t0, t1] and holds end value after t1 without snapping back.
-        let span = (t1 - t0).max(1e-6);
-        for kf in &mut self.keyframes {
-            if kf.time_secs > t0 + 0.03 && kf.time_secs < t1 - 0.03 {
-                let u = ((kf.time_secs - t0) / span).clamp(0.0, 1.0) as f32;
-                let ia = start_a + (end_a - start_a) * u;
-                let ib = start_b + (end_b - start_b) * u;
-                let mut tmp = EvaluatedOverlayPose {
-                    pos_x: kf.pos_x,
-                    pos_y: kf.pos_y,
-                    scale: kf.scale,
-                    rotation_deg: kf.rotation_deg,
-                    opacity: kf.opacity,
-                };
-                set_channel(&mut tmp, ia, ib);
-                kf.pos_x = tmp.pos_x;
-                kf.pos_y = tmp.pos_y;
-                kf.scale = tmp.scale;
-                kf.rotation_deg = tmp.rotation_deg;
-                kf.opacity = tmp.opacity;
-            } else if kf.time_secs >= t1 + 0.03 {
-                let mut tmp = EvaluatedOverlayPose {
-                    pos_x: kf.pos_x,
-                    pos_y: kf.pos_y,
-                    scale: kf.scale,
-                    rotation_deg: kf.rotation_deg,
-                    opacity: kf.opacity,
-                };
-                set_channel(&mut tmp, end_a, end_b);
-                kf.pos_x = tmp.pos_x;
-                kf.pos_y = tmp.pos_y;
-                kf.scale = tmp.scale;
-                kf.rotation_deg = tmp.rotation_deg;
-                kf.opacity = tmp.opacity;
-            }
-        }
-
-        self.upsert_keyframe(OverlayKeyframe {
-            time_secs: t0,
-            pos_x: p0.pos_x,
-            pos_y: p0.pos_y,
-            scale: p0.scale,
-            rotation_deg: p0.rotation_deg,
-            opacity: p0.opacity,
-        });
-        self.upsert_keyframe(OverlayKeyframe {
-            time_secs: t1,
-            pos_x: p1.pos_x,
-            pos_y: p1.pos_y,
-            scale: p1.scale,
-            rotation_deg: p1.rotation_deg,
-            opacity: p1.opacity,
-        });
+        apply_timed_transform_to_keyframes(
+            base,
+            &mut self.keyframes,
+            kind,
+            from_secs,
+            to_secs,
+            start_a,
+            start_b,
+            end_a,
+            end_b,
+            0.05,
+            4.0,
+            clip_start_secs,
+            clip_end_secs,
+        );
     }
 
     /// Evaluate animated `(pos_x, pos_y, scale, rotation_deg, opacity)` at timeline timestamp `t_secs`.
@@ -498,68 +622,23 @@ impl ImageOverlay {
         clip_start_secs: f64,
         clip_end_secs: f64,
     ) -> EvaluatedOverlayPose {
-        let mut pose = if self.keyframes.is_empty() {
+        evaluate_keyframes_pose(
             EvaluatedOverlayPose {
                 pos_x: self.pos_x,
                 pos_y: self.pos_y,
                 scale: self.scale,
                 rotation_deg: self.rotation_deg,
                 opacity: self.opacity,
-            }
-        } else if self.keyframes.len() == 1 || t_secs <= self.keyframes[0].time_secs {
-            let k = &self.keyframes[0];
-            EvaluatedOverlayPose {
-                pos_x: k.pos_x,
-                pos_y: k.pos_y,
-                scale: k.scale,
-                rotation_deg: k.rotation_deg,
-                opacity: k.opacity,
-            }
-        } else if t_secs >= self.keyframes[self.keyframes.len() - 1].time_secs {
-            let k = &self.keyframes[self.keyframes.len() - 1];
-            EvaluatedOverlayPose {
-                pos_x: k.pos_x,
-                pos_y: k.pos_y,
-                scale: k.scale,
-                rotation_deg: k.rotation_deg,
-                opacity: k.opacity,
-            }
-        } else {
-            let hi_idx = self
-                .keyframes
-                .partition_point(|k| k.time_secs <= t_secs)
-                .clamp(1, self.keyframes.len() - 1);
-            let a = &self.keyframes[hi_idx - 1];
-            let b = &self.keyframes[hi_idx];
-            let span = (b.time_secs - a.time_secs).max(1e-6);
-            let u = ((t_secs - a.time_secs) / span).clamp(0.0, 1.0) as f32;
-            EvaluatedOverlayPose {
-                pos_x: a.pos_x + (b.pos_x - a.pos_x) * u,
-                pos_y: a.pos_y + (b.pos_y - a.pos_y) * u,
-                scale: a.scale + (b.scale - a.scale) * u,
-                rotation_deg: a.rotation_deg + (b.rotation_deg - a.rotation_deg) * u,
-                opacity: a.opacity + (b.opacity - a.opacity) * u,
-            }
-        };
-
-        // Apply optional smooth Fade-In and Fade-Out ramps relative to overlay visibility window
-        let ov_start = self.start_secs.unwrap_or(clip_start_secs);
-        let ov_end = self
-            .end_secs
-            .or_else(|| (clip_end_secs > 0.0).then_some(clip_end_secs));
-        let mut fade = 1.0_f32;
-        if self.fade_in_secs > 0.005 {
-            let dt = (t_secs - ov_start).max(0.0);
-            fade = fade.min((dt / self.fade_in_secs).clamp(0.0, 1.0) as f32);
-        }
-        if self.fade_out_secs > 0.005 {
-            if let Some(e) = ov_end {
-                let dt = (e - t_secs).max(0.0);
-                fade = fade.min((dt / self.fade_out_secs).clamp(0.0, 1.0) as f32);
-            }
-        }
-        pose.opacity = (pose.opacity * fade).clamp(0.0, 1.0);
-        pose
+            },
+            &self.keyframes,
+            self.fade_in_secs,
+            self.fade_out_secs,
+            self.start_secs,
+            self.end_secs,
+            t_secs,
+            clip_start_secs,
+            clip_end_secs,
+        )
     }
 }
 
@@ -1289,7 +1368,7 @@ pub fn render_animated_overlay_apng(
     Ok((box_x, box_y))
 }
 
-fn encode_rgba_png_chunks(img: &RgbaImage) -> Result<(Vec<u8>, Vec<Vec<u8>>), String> {
+pub(crate) fn encode_rgba_png_chunks(img: &RgbaImage) -> Result<(Vec<u8>, Vec<Vec<u8>>), String> {
     let mut png_bytes = Vec::with_capacity((img.width() * img.height() * 2) as usize);
     let enc = PngEncoder::new_with_quality(
         &mut png_bytes,
@@ -1333,7 +1412,7 @@ fn encode_rgba_png_chunks(img: &RgbaImage) -> Result<(Vec<u8>, Vec<Vec<u8>>), St
     Ok((ihdr, idats))
 }
 
-fn write_apng_from_chunks(
+pub(crate) fn write_apng_from_chunks(
     width: u32,
     height: u32,
     frames: &[(Vec<u8>, Vec<Vec<u8>>, u16)],
