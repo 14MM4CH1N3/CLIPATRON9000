@@ -1141,15 +1141,15 @@ impl ClipatronApp {
                             ui.separator();
                             ui.add_space(6.0);
 
-                            // ---- MODE TABS: EXPORT | TEXT / MEME ----
+                            // ---- MODE TABS: EXPORT | TEXT ----
                             ui.horizontal(|ui| {
                                 let tab_w = (ui.available_width() - 6.0) * 0.5;
                                 let export_selected = self.side_tab == SideTab::Export;
                                 let text_selected = self.side_tab == SideTab::Text;
                                 let text_label = if self.caption.is_active() {
-                                    "Text / Meme  •"
+                                    "Text  •"
                                 } else {
-                                    "Text / Meme"
+                                    "Text"
                                 };
 
                                 if ui
@@ -1817,14 +1817,14 @@ impl ClipatronApp {
     ) {
         ui.add_enabled_ui(!exporting, |ui| {
             ui.label(
-                RichText::new("TEXT / MEME OVERLAY")
+                RichText::new("TEXT OVERLAY")
                     .strong()
                     .size(12.0)
                     .color(Color32::from_rgb(154, 163, 178)),
             );
             ui.add_space(6.0);
 
-            // Mode selector: Off | Caption Above | Meme On Video
+            // Mode selector: Off | Above Video | On Video
             let mut desired_mode = self.caption.mode;
             ui.horizontal(|ui| {
                 for mode in CaptionMode::ALL {
@@ -1845,7 +1845,7 @@ impl ClipatronApp {
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(
-                        "Pick 'Caption Above' for a classic white-bar meme caption or 'Meme On Video' for top/bottom text directly on the footage.",
+                        "Pick 'Above Video' to place a caption banner above the clip, or 'On Video' to overlay text directly on the footage.",
                     )
                     .size(11.5)
                     .color(Color32::from_rgb(138, 146, 162)),
@@ -1855,33 +1855,101 @@ impl ClipatronApp {
 
             ui.add_space(6.0);
 
-            // Text entry fields
+            // Mode-specific toggles & text entry fields
             match self.caption.mode {
                 CaptionMode::AboveContent => {
-                    ui.label(RichText::new("Caption Text").size(12.0));
+                    ui.label(RichText::new("Top Caption").size(12.0));
                     ui.add(
                         egui::TextEdit::multiline(&mut self.caption.caption_text)
                             .desired_rows(3)
                             .desired_width(ui.available_width())
-                            .hint_text("Type caption text above the video..."),
+                            .hint_text("Type text to display above the video..."),
+                    );
+                    ui.add_space(4.0);
+                    ui.checkbox(
+                        &mut self.caption.banner_grow_height,
+                        "Grow banner height (keep full font size)",
+                    )
+                    .on_hover_text(
+                        "ON: top caption banner expands taller freely at full font size.\nOFF: auto-shrinks font size to keep the top banner compact.",
                     );
                 }
                 CaptionMode::OnContent => {
-                    ui.label(RichText::new("Top Text").size(12.0));
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.caption.top_text)
-                            .desired_rows(2)
-                            .desired_width(ui.available_width())
-                            .hint_text("TOP TEXT"),
-                    );
+                    let mut free_pos = self.caption.free_position;
+                    if ui
+                        .checkbox(&mut free_pos, "Place anywhere on screen")
+                        .on_hover_text(
+                            "Enable free positioning: drag directly on the video preview or adjust X/Y sliders.",
+                        )
+                        .changed()
+                    {
+                        self.caption.set_free_position(free_pos);
+                    }
                     ui.add_space(4.0);
-                    ui.label(RichText::new("Bottom Text").size(12.0));
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.caption.bottom_text)
-                            .desired_rows(2)
-                            .desired_width(ui.available_width())
-                            .hint_text("BOTTOM TEXT (optional)"),
-                    );
+
+                    if self.caption.free_position {
+                        ui.label(RichText::new("Text").size(12.0));
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.caption.free_text)
+                                .desired_rows(3)
+                                .desired_width(ui.available_width())
+                                .hint_text("Type text and drag it anywhere on the video..."),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.add_sized([22.0, 18.0], egui::Label::new("X"));
+                            let mut x_pct = self.caption.pos_x * 100.0;
+                            ui.spacing_mut().slider_width = (ui.available_width() - 62.0).max(70.0);
+                            if ui
+                                .add(egui::Slider::new(&mut x_pct, 0.0..=100.0).show_value(false))
+                                .changed()
+                            {
+                                self.caption.pos_x = (x_pct / 100.0).clamp(0.0, 1.0);
+                            }
+                            ui.monospace(format!("{:.0}%", x_pct));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add_sized([22.0, 18.0], egui::Label::new("Y"));
+                            let mut y_pct = self.caption.pos_y * 100.0;
+                            ui.spacing_mut().slider_width = (ui.available_width() - 62.0).max(70.0);
+                            if ui
+                                .add(egui::Slider::new(&mut y_pct, 0.0..=100.0).show_value(false))
+                                .changed()
+                            {
+                                self.caption.pos_y = (y_pct / 100.0).clamp(0.0, 1.0);
+                            }
+                            ui.monospace(format!("{:.0}%", y_pct));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Drag directly on video to move")
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(132, 174, 232)),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("Center").clicked() {
+                                    self.caption.pos_x = 0.5;
+                                    self.caption.pos_y = 0.5;
+                                }
+                            });
+                        });
+                    } else {
+                        ui.label(RichText::new("Top Text").size(12.0));
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.caption.top_text)
+                                .desired_rows(2)
+                                .desired_width(ui.available_width())
+                                .hint_text("Top text"),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Bottom Text").size(12.0));
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.caption.bottom_text)
+                                .desired_rows(2)
+                                .desired_width(ui.available_width())
+                                .hint_text("Bottom text (optional)"),
+                        );
+                    }
                 }
                 CaptionMode::Off => {}
             }
@@ -1894,6 +1962,7 @@ impl ClipatronApp {
                         self.caption.caption_text.clear();
                         self.caption.top_text.clear();
                         self.caption.bottom_text.clear();
+                        self.caption.free_text.clear();
                     }
                 });
             });
@@ -1975,7 +2044,7 @@ impl ClipatronApp {
                 ui.add_sized([42.0, 20.0], egui::Label::new("Size"));
                 ui.spacing_mut().slider_width = (ui.available_width() - 96.0).max(80.0);
                 ui.add(
-                    egui::Slider::new(&mut self.caption.size_scale, 0.4..=2.5)
+                    egui::Slider::new(&mut self.caption.size_scale, 0.3..=3.0)
                         .show_value(false),
                 );
                 ui.monospace(format!("{:.2}x", self.caption.size_scale));
@@ -2605,6 +2674,57 @@ impl ClipatronApp {
 
                             painter.image(texture.id(), image_rect, uv, Color32::WHITE);
                             painter.image(cap_tex.id(), image_rect, uv, Color32::WHITE);
+
+                            if self.caption.free_position && !self.is_exporting() {
+                                let drag_resp = ui.interact(
+                                    image_rect,
+                                    Id::new("free_text_drag_area"),
+                                    Sense::click_and_drag(),
+                                );
+                                if drag_resp.dragged() {
+                                    if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                                        if image_rect.width() > 1.0 && image_rect.height() > 1.0 {
+                                            self.caption.pos_x = ((pos.x - image_rect.left())
+                                                / image_rect.width())
+                                            .clamp(0.0, 1.0);
+                                            self.caption.pos_y = ((pos.y - image_rect.top())
+                                                / image_rect.height())
+                                            .clamp(0.0, 1.0);
+                                        }
+                                    }
+                                    // Subtle crosshair anchor while actively dragging text
+                                    let cx = image_rect.left()
+                                        + self.caption.pos_x * image_rect.width();
+                                    let cy = image_rect.top()
+                                        + self.caption.pos_y * image_rect.height();
+                                    let cross = Stroke::new(
+                                        1.2_f32,
+                                        Color32::from_rgba_unmultiplied(79, 140, 255, 190),
+                                    );
+                                    painter.line_segment(
+                                        [egui::pos2(cx - 10.0, cy), egui::pos2(cx + 10.0, cy)],
+                                        cross,
+                                    );
+                                    painter.line_segment(
+                                        [egui::pos2(cx, cy - 10.0), egui::pos2(cx, cy + 10.0)],
+                                        cross,
+                                    );
+                                } else if drag_resp.clicked() {
+                                    self.player.toggle_play_pause(ctx);
+                                }
+                                if drag_resp.hovered() || drag_resp.dragged() {
+                                    ctx.set_cursor_icon(egui::CursorIcon::Move);
+                                }
+                            } else {
+                                let click_resp = ui.interact(
+                                    outer_rect,
+                                    Id::new("video_viewport_click"),
+                                    Sense::click(),
+                                );
+                                if click_resp.clicked() {
+                                    self.player.toggle_play_pause(ctx);
+                                }
+                            }
                         }
                         _ => {
                             let scale = (inner_rect.width() / tex_size.x)
@@ -2613,16 +2733,27 @@ impl ClipatronApp {
                             let image_rect =
                                 egui::Rect::from_center_size(inner_rect.center(), display_size);
                             painter.image(texture.id(), image_rect, uv, Color32::WHITE);
+
+                            let click_resp = ui.interact(
+                                outer_rect,
+                                Id::new("video_viewport_click"),
+                                Sense::click(),
+                            );
+                            if click_resp.clicked() {
+                                self.player.toggle_play_pause(ctx);
+                            }
                         }
                     }
 
-                    let click_resp = ui.interact(
-                        outer_rect,
-                        Id::new("video_viewport_click"),
-                        Sense::click(),
-                    );
-                    if click_resp.clicked() {
-                        self.player.toggle_play_pause(ctx);
+                    if self.caption_preview_mode == CaptionMode::AboveContent {
+                        let click_resp = ui.interact(
+                            outer_rect,
+                            Id::new("video_viewport_click"),
+                            Sense::click(),
+                        );
+                        if click_resp.clicked() {
+                            self.player.toggle_play_pause(ctx);
+                        }
                     }
                 } else if self.player.has_media() {
                     painter.text(

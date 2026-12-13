@@ -29,8 +29,8 @@ impl CaptionMode {
     pub fn label(self) -> &'static str {
         match self {
             CaptionMode::Off => "Off",
-            CaptionMode::AboveContent => "Caption Above",
-            CaptionMode::OnContent => "Meme On Video",
+            CaptionMode::AboveContent => "Above Video",
+            CaptionMode::OnContent => "On Video",
         }
     }
 }
@@ -53,8 +53,8 @@ impl BuiltinFont {
 
     pub fn label(self) -> &'static str {
         match self {
-            BuiltinFont::CondensedBold => "Caption Condensed Bold (Built-in)",
-            BuiltinFont::ImpactBlack => "Meme Impact Black (Built-in)",
+            BuiltinFont::CondensedBold => "Condensed Bold (Built-in)",
+            BuiltinFont::ImpactBlack => "Impact Black (Built-in)",
             BuiltinFont::ModernBold => "Modern Sans Bold (Built-in)",
             BuiltinFont::ClassicSerif => "Classic Serif Bold (Built-in)",
         }
@@ -91,6 +91,11 @@ pub struct CaptionConfig {
     pub caption_text: String,
     pub top_text: String,
     pub bottom_text: String,
+    pub free_text: String,
+    pub banner_grow_height: bool,
+    pub free_position: bool,
+    pub pos_x: f32, // 0.0..=1.0 normalized center X on video
+    pub pos_y: f32, // 0.0..=1.0 normalized center Y on video
     pub uppercase: bool,
     pub font: FontChoice,
     pub size_scale: f32,
@@ -108,6 +113,11 @@ impl Default for CaptionConfig {
             caption_text: String::new(),
             top_text: String::new(),
             bottom_text: String::new(),
+            free_text: String::new(),
+            banner_grow_height: true,
+            free_position: false,
+            pos_x: 0.5,
+            pos_y: 0.5,
             uppercase: false,
             font: FontChoice::Builtin(BuiltinFont::CondensedBold),
             size_scale: 1.0,
@@ -121,7 +131,7 @@ impl Default for CaptionConfig {
 }
 
 impl CaptionConfig {
-    /// Apply sensible meme defaults when switching between AboveContent and OnContent.
+    /// Apply sensible defaults when switching between AboveContent and OnContent.
     pub fn switch_mode(&mut self, new_mode: CaptionMode) {
         if self.mode == new_mode {
             return;
@@ -131,15 +141,18 @@ impl CaptionConfig {
 
         match new_mode {
             CaptionMode::AboveContent => {
-                // Carry text over if switching from OnContent and caption_text is empty
                 if prev == CaptionMode::OnContent && self.caption_text.trim().is_empty() {
-                    let combined = [self.top_text.trim(), self.bottom_text.trim()]
-                        .into_iter()
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    if !combined.is_empty() {
-                        self.caption_text = combined;
+                    let carried = if self.free_position {
+                        self.free_text.trim().to_string()
+                    } else {
+                        [self.top_text.trim(), self.bottom_text.trim()]
+                            .into_iter()
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    if !carried.is_empty() {
+                        self.caption_text = carried;
                     }
                 }
                 self.font = FontChoice::Builtin(BuiltinFont::CondensedBold);
@@ -149,12 +162,15 @@ impl CaptionConfig {
                 self.uppercase = false;
             }
             CaptionMode::OnContent => {
-                if prev == CaptionMode::AboveContent
-                    && self.top_text.trim().is_empty()
-                    && self.bottom_text.trim().is_empty()
-                    && !self.caption_text.trim().is_empty()
-                {
-                    self.top_text = self.caption_text.clone();
+                if prev == CaptionMode::AboveContent && !self.caption_text.trim().is_empty() {
+                    if self.free_position && self.free_text.trim().is_empty() {
+                        self.free_text = self.caption_text.clone();
+                    } else if !self.free_position
+                        && self.top_text.trim().is_empty()
+                        && self.bottom_text.trim().is_empty()
+                    {
+                        self.top_text = self.caption_text.clone();
+                    }
                 }
                 self.font = FontChoice::Builtin(BuiltinFont::ImpactBlack);
                 self.text_color = [255, 255, 255];
@@ -167,12 +183,41 @@ impl CaptionConfig {
         }
     }
 
+    /// Toggle between Top/Bottom placement and Free Position anywhere on screen, carrying text over.
+    pub fn set_free_position(&mut self, enabled: bool) {
+        if self.free_position == enabled {
+            return;
+        }
+        self.free_position = enabled;
+        if enabled {
+            if self.free_text.trim().is_empty() {
+                let combined = [self.top_text.trim(), self.bottom_text.trim()]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !combined.is_empty() {
+                    self.free_text = combined;
+                }
+            }
+        } else if self.top_text.trim().is_empty()
+            && self.bottom_text.trim().is_empty()
+            && !self.free_text.trim().is_empty()
+        {
+            self.top_text = self.free_text.clone();
+        }
+    }
+
     pub fn is_active(&self) -> bool {
         match self.mode {
             CaptionMode::Off => false,
             CaptionMode::AboveContent => !self.caption_text.trim().is_empty(),
             CaptionMode::OnContent => {
-                !self.top_text.trim().is_empty() || !self.bottom_text.trim().is_empty()
+                if self.free_position {
+                    !self.free_text.trim().is_empty()
+                } else {
+                    !self.top_text.trim().is_empty() || !self.bottom_text.trim().is_empty()
+                }
             }
         }
     }
@@ -184,6 +229,11 @@ impl CaptionConfig {
         self.caption_text.hash(&mut h);
         self.top_text.hash(&mut h);
         self.bottom_text.hash(&mut h);
+        self.free_text.hash(&mut h);
+        self.banner_grow_height.hash(&mut h);
+        self.free_position.hash(&mut h);
+        self.pos_x.to_bits().hash(&mut h);
+        self.pos_y.to_bits().hash(&mut h);
         self.uppercase.hash(&mut h);
         self.font.hash(&mut h);
         self.size_scale.to_bits().hash(&mut h);
@@ -332,10 +382,10 @@ pub fn compute_dynamic_font_px(video_w: u32, video_h: u32, size_scale: f32) -> f
     let w = video_w.max(64) as f32;
     let h = video_h.max(64) as f32;
     let base = (w * 0.082).min(h * 0.125).max(18.0);
-    (base * size_scale.clamp(0.4, 2.5)).clamp(14.0, 320.0)
+    (base * size_scale.clamp(0.3, 3.0)).clamp(12.0, 380.0)
 }
 
-/// Render the caption banner (`AboveContent`) or full-frame transparent meme overlay (`OnContent`).
+/// Render the caption banner (`AboveContent`) or full-frame transparent text overlay (`OnContent`).
 /// Both the live preview viewport and FFmpeg export call this exact function for 1:1 visual parity.
 pub fn render_caption_image(
     config: &CaptionConfig,
@@ -354,7 +404,20 @@ pub fn render_caption_image(
         CaptionMode::Off => None,
         CaptionMode::AboveContent => {
             let text = apply_case(&config.caption_text, config.uppercase);
-            let (font_px, lines) = fit_wrapped_lines(font, &text, desired_px, max_text_w, None);
+            let (font_px, lines) = if config.banner_grow_height {
+                // Grow banner height freely without auto-shrinking the chosen font size.
+                let wrapped = wrap_text_break_long_words(font, desired_px, &text, max_text_w);
+                (desired_px, wrapped)
+            } else {
+                // Keep top banner compact by auto-shrinking font to stay within ~24% of video height.
+                fit_wrapped_lines(
+                    font,
+                    &text,
+                    desired_px,
+                    max_text_w,
+                    Some((video_h as f32 * 0.24).max(40.0)),
+                )
+            };
             if lines.is_empty() {
                 return None;
             }
@@ -370,7 +433,7 @@ pub fn render_caption_image(
             let ascent = scaled.ascent();
             let descent = scaled.descent();
             let line_h = (ascent - descent + scaled.line_gap()).max(font_px * 1.12);
-            let pad_y = (font_px * 0.38).max(10.0) + stroke_px as f32;
+            let pad_y = (font_px * 0.36).max(10.0) + stroke_px as f32;
             let raw_h = (pad_y * 2.0 + line_h * lines.len() as f32).ceil() as u32;
             // Ensure even height so FFmpeg yuv420p vstack never fails on odd dimensions
             let banner_h = ((raw_h + 1) & !1).max(2);
@@ -413,6 +476,86 @@ pub fn render_caption_image(
             })
         }
         CaptionMode::OnContent => {
+            let w = video_w as usize;
+            let h = video_h as usize;
+            let mut fill_alpha = vec![0u8; w * h];
+
+            if config.free_position {
+                let text = apply_case(&config.free_text, config.uppercase);
+                if text.trim().is_empty() {
+                    return None;
+                }
+                let (font_px, lines) = fit_wrapped_lines(
+                    font,
+                    &text,
+                    desired_px,
+                    max_text_w,
+                    Some(video_h as f32 * 0.90),
+                );
+                if lines.is_empty() {
+                    return None;
+                }
+
+                let stroke_px = if config.outline_enabled {
+                    ((font_px * 0.075 * config.outline_thickness.clamp(0.3, 2.5)).round() as i32)
+                        .clamp(1, 28)
+                } else {
+                    0
+                };
+
+                let scaled = font.as_scaled(PxScale::from(font_px));
+                let ascent = scaled.ascent();
+                let line_h = (ascent - scaled.descent() + scaled.line_gap()).max(font_px * 1.12);
+                let block_h = line_h * lines.len() as f32;
+                let max_line_w = lines
+                    .iter()
+                    .map(|l| measure_line_width(font, font_px, l))
+                    .fold(0.0f32, f32::max);
+
+                let pad = stroke_px as f32 + 6.0;
+                let half_w = max_line_w * 0.5;
+                let half_h = block_h * 0.5;
+
+                // Keep text block comfortably inside frame bounds while tracking (pos_x, pos_y)
+                let min_cx = (half_w + pad).min(video_w as f32 * 0.5);
+                let max_cx = (video_w as f32 - half_w - pad).max(video_w as f32 * 0.5);
+                let min_cy = (half_h + pad).min(video_h as f32 * 0.5);
+                let max_cy = (video_h as f32 - half_h - pad).max(video_h as f32 * 0.5);
+
+                let center_x = (config.pos_x.clamp(0.0, 1.0) * video_w as f32).clamp(min_cx, max_cx);
+                let center_y = (config.pos_y.clamp(0.0, 1.0) * video_h as f32).clamp(min_cy, max_cy);
+                let top_y = center_y - half_h;
+
+                for (idx, line) in lines.iter().enumerate() {
+                    let line_w = measure_line_width(font, font_px, line);
+                    let x = (center_x - line_w * 0.5).clamp(pad, (video_w as f32 - line_w - pad).max(pad));
+                    let baseline_y = top_y + idx as f32 * line_h + ascent;
+                    rasterize_line_into_mask(font, font_px, line, x, baseline_y, w, h, &mut fill_alpha);
+                }
+
+                let outline_alpha = if stroke_px > 0 {
+                    Some(dilate_alpha_disk(&fill_alpha, w, h, stroke_px))
+                } else {
+                    None
+                };
+
+                let mut img = RgbaImage::from_pixel(video_w, video_h, Rgba([0, 0, 0, 0]));
+                composite_text_onto_image(
+                    &mut img,
+                    &fill_alpha,
+                    outline_alpha.as_deref(),
+                    config.text_color,
+                    config.outline_color,
+                    false,
+                );
+
+                return Some(RenderedCaption {
+                    mode: CaptionMode::OnContent,
+                    image: img,
+                    font_px,
+                });
+            }
+
             let top_clean = apply_case(&config.top_text, config.uppercase);
             let bottom_clean = apply_case(&config.bottom_text, config.uppercase);
             let has_top = !top_clean.trim().is_empty();
@@ -452,9 +595,6 @@ pub fn render_caption_image(
                 0
             };
 
-            let w = video_w as usize;
-            let h = video_h as usize;
-            let mut fill_alpha = vec![0u8; w * h];
             let margin_y = (video_h as f32 * 0.035).max(8.0) + stroke_px as f32;
 
             if !top_lines.is_empty() {
@@ -516,6 +656,71 @@ pub fn render_caption_image(
             })
         }
     }
+}
+
+/// Word-wrap text at a fixed `font_px` without shrinking the font, breaking extra-long words if needed.
+fn wrap_text_break_long_words(
+    font: &FontVec,
+    font_px: f32,
+    text: &str,
+    max_width: f32,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+
+    for raw_para in text.lines() {
+        let trimmed = raw_para.trim();
+        if trimmed.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        for word in trimmed.split_whitespace() {
+            // If a single word is wider than max_width, break it across lines by character
+            if measure_line_width(font, font_px, word) > max_width {
+                if !current.is_empty() {
+                    lines.push(std::mem::take(&mut current));
+                }
+                let mut chunk = String::new();
+                for ch in word.chars() {
+                    let mut next = chunk.clone();
+                    next.push(ch);
+                    if measure_line_width(font, font_px, &next) > max_width && !chunk.is_empty() {
+                        lines.push(std::mem::take(&mut chunk));
+                        chunk.push(ch);
+                    } else {
+                        chunk = next;
+                    }
+                }
+                if !chunk.is_empty() {
+                    current = chunk;
+                }
+                continue;
+            }
+
+            let candidate = if current.is_empty() {
+                word.to_string()
+            } else {
+                format!("{current} {word}")
+            };
+            if measure_line_width(font, font_px, &candidate) <= max_width || current.is_empty() {
+                current = candidate;
+            } else {
+                lines.push(current);
+                current = word.to_string();
+            }
+        }
+        if !current.is_empty() {
+            lines.push(current);
+        }
+    }
+
+    while lines.first().is_some_and(|l| l.is_empty()) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines
 }
 
 fn apply_case(text: &str, uppercase: bool) -> String {
@@ -813,5 +1018,46 @@ mod tests {
             alpha_with > alpha_no,
             "outline must expand opaque pixel coverage"
         );
+    }
+
+    #[test]
+    fn banner_grow_toggle_and_free_position_render_distinctly() {
+        let mut catalog = FontCatalog::discover();
+        let mut cfg = CaptionConfig::default();
+        cfg.switch_mode(CaptionMode::AboveContent);
+        cfg.caption_text = "This is a much longer multi-line caption meant to test compact vs growing banner height behavior cleanly".to_string();
+        cfg.size_scale = 1.4;
+        let font = catalog.resolve_font(&cfg.font);
+
+        cfg.banner_grow_height = false;
+        let compact = render_caption_image(&cfg, &font, 640, 360).expect("compact banner");
+        cfg.banner_grow_height = true;
+        let grown = render_caption_image(&cfg, &font, 640, 360).expect("grown banner");
+
+        assert!(
+            grown.image.height() > compact.image.height(),
+            "growing banner should expand taller instead of shrinking font ({} vs {})",
+            grown.image.height(),
+            compact.image.height()
+        );
+        assert!(grown.font_px > compact.font_px);
+
+        // Free position check: placing at top-left vs bottom-right moves rendered pixels
+        let mut free_cfg = CaptionConfig::default();
+        free_cfg.switch_mode(CaptionMode::OnContent);
+        free_cfg.set_free_position(true);
+        free_cfg.free_text = "ANYWHERE".to_string();
+        let free_font = catalog.resolve_font(&free_cfg.font);
+
+        free_cfg.pos_x = 0.2;
+        free_cfg.pos_y = 0.2;
+        let top_left = render_caption_image(&free_cfg, &free_font, 640, 360).expect("top-left");
+
+        free_cfg.pos_x = 0.8;
+        free_cfg.pos_y = 0.8;
+        let bottom_right =
+            render_caption_image(&free_cfg, &free_font, 640, 360).expect("bottom-right");
+
+        assert_ne!(top_left.image.as_raw(), bottom_right.image.as_raw());
     }
 }
