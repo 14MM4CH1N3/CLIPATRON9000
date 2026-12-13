@@ -121,7 +121,8 @@ impl ClipatronApp {
         thread::spawn(move || {
             let mut dialog = rfd::FileDialog::new()
                 .set_title("Select Video File")
-                .add_filter("Video Files", VIDEO_EXTENSIONS);
+                .add_filter("Video Files", VIDEO_EXTENSIONS)
+                .add_filter("All Files", &["*"]);
             if let Some(dir) = initial_dir {
                 if dir.is_dir() {
                     dialog = dialog.set_directory(dir);

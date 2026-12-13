@@ -6,7 +6,7 @@ description = "Single-binary video trimmer and high-quality captioned GIF creato
 
 [dependencies]
 eframe = "0.31"
-rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+rfd = "0.15"
 rodio = { version = "0.20", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
