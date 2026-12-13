@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
-use image::AnimationDecoder;
+use image::{AnimationDecoder, ImageDecoder};
 use serde::Deserialize;
 
 #[derive(Debug, Clone)]
@@ -250,6 +250,11 @@ pub fn probe_media(
         .map_err(|err| format!("Could not run ffprobe (is FFmpeg installed?): {err}"))?;
 
     if !output.status.success() {
+        // Older FFmpeg builds (e.g. 6.x) cannot demux animated WebP; fall back to pure-Rust WebP decoder.
+        if let Some(info) = probe_webp_media_fallback(path, source.clone(), title.clone(), is_remote)
+        {
+            return Ok(info);
+        }
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let detail = if stderr.is_empty() {
             "Unrecognized or unreadable media file.".to_string()
@@ -294,7 +299,7 @@ pub fn probe_media(
 
     let video_codec = video_stream.codec_name.clone().unwrap_or_default();
 
-    // Animated GIFs often report missing duration or 100fps timebase in ffprobe;
+    // Animated GIFs & WebPs often report missing duration or odd timebase in ffprobe;
     // inspect exact frame delays directly in pure Rust when needed.
     if video_codec == "gif" && (duration_secs <= 0.0 || fps <= 0.0 || fps > 60.0) {
         if let Some((gif_dur, gif_fps)) = probe_gif_timing(path) {
@@ -303,6 +308,15 @@ pub fn probe_media(
             }
             if (fps <= 0.0 || fps > 60.0) && gif_fps > 0.0 {
                 fps = gif_fps;
+            }
+        }
+    } else if video_codec == "webp" && (duration_secs <= 0.0 || fps <= 0.0 || fps > 60.0) {
+        if let Some((webp_dur, webp_fps)) = probe_webp_timing(path) {
+            if duration_secs <= 0.0 && webp_dur > 0.0 {
+                duration_secs = webp_dur;
+            }
+            if (fps <= 0.0 || fps > 60.0) && webp_fps > 0.0 {
+                fps = webp_fps;
             }
         }
     }
@@ -377,15 +391,68 @@ pub fn is_animated_image_codec(codec: &str) -> bool {
 fn probe_gif_timing(path: &Path) -> Option<(f64, f64)> {
     let file = File::open(path).ok()?;
     let decoder = image::codecs::gif::GifDecoder::new(BufReader::new(file)).ok()?;
+    sum_animated_frames(decoder.into_frames())
+}
+
+/// Pure-Rust WebP timing inspector: works even on older FFmpeg 6.x builds without animated WebP demuxing.
+fn probe_webp_timing(path: &Path) -> Option<(f64, f64)> {
+    let file = File::open(path).ok()?;
+    let decoder = image::codecs::webp::WebPDecoder::new(BufReader::new(file)).ok()?;
+    if !decoder.has_animation() {
+        return None;
+    }
+    sum_animated_frames(decoder.into_frames())
+}
+
+fn probe_webp_media_fallback(
+    path: &Path,
+    source: Option<String>,
+    title: Option<String>,
+    is_remote: bool,
+) -> Option<MediaInfo> {
+    let file = File::open(path).ok()?;
+    let decoder = image::codecs::webp::WebPDecoder::new(BufReader::new(file)).ok()?;
+    if !decoder.has_animation() {
+        return None;
+    }
+    let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let (duration_secs, fps) = sum_animated_frames(decoder.into_frames())?;
+    let resolved_title = title
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| {
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+        })
+        .unwrap_or_else(|| "Animated WebP".to_string());
+    Some(MediaInfo {
+        path: path.to_path_buf(),
+        source: source.unwrap_or_else(|| path.display().to_string()),
+        title: resolved_title,
+        width,
+        height,
+        duration_secs,
+        fps,
+        video_codec: "webp".to_string(),
+        audio_tracks: Vec::new(),
+        subtitle_tracks: Vec::new(),
+        is_remote,
+    })
+}
+
+fn sum_animated_frames(frames_iter: image::Frames<'_>) -> Option<(f64, f64)> {
     let mut total_ms: f64 = 0.0;
     let mut frames: u64 = 0;
-    for frame in decoder.into_frames() {
+    for frame in frames_iter {
         let frame = frame.ok()?;
         let (num, den) = frame.delay().numer_denom_ms();
         let ms = if den > 0 && num > 0 {
             num as f64 / den as f64
         } else {
-            // Standard browser/FFmpeg fallback for 0-delay GIF frames (100ms = 10fps)
+            // Standard browser/FFmpeg fallback for 0-delay frames (100ms = 10fps)
             100.0
         };
         total_ms += ms.max(10.0);
