@@ -107,6 +107,60 @@ pub fn format_timestamp(seconds: f64, include_ms: bool) -> String {
     }
 }
 
+/// Parse a user-entered or pasted timestamp (`HH:MM:SS.mmm`, `MM:SS.mmm`, `MM:SS`, or seconds).
+pub fn parse_timestamp(raw: &str) -> Result<f64, String> {
+    let cleaned = raw.trim().replace(',', ".");
+    if cleaned.is_empty() {
+        return Err("Timestamp is empty.".to_string());
+    }
+
+    let parts: Vec<&str> = cleaned.split(':').collect();
+    let secs = match parts.len() {
+        1 => parts[0]
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| format!("Invalid timestamp '{raw}'"))?,
+        2 => {
+            let mins = parts[0]
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| format!("Invalid minutes in '{raw}'"))?;
+            let s = parts[1]
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| format!("Invalid seconds in '{raw}'"))?;
+            if mins < 0.0 || s < 0.0 {
+                return Err("Timestamp cannot be negative.".to_string());
+            }
+            mins * 60.0 + s
+        }
+        3 => {
+            let hrs = parts[0]
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| format!("Invalid hours in '{raw}'"))?;
+            let mins = parts[1]
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| format!("Invalid minutes in '{raw}'"))?;
+            let s = parts[2]
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| format!("Invalid seconds in '{raw}'"))?;
+            if hrs < 0.0 || mins < 0.0 || s < 0.0 {
+                return Err("Timestamp cannot be negative.".to_string());
+            }
+            hrs * 3600.0 + mins * 60.0 + s
+        }
+        _ => return Err(format!("Unrecognized timestamp format '{raw}'")),
+    };
+
+    if !secs.is_finite() || secs < 0.0 {
+        return Err("Timestamp must be a non-negative number.".to_string());
+    }
+    Ok(secs)
+}
+
 #[derive(Deserialize)]
 struct FfprobeOutput {
     #[serde(default)]
@@ -313,5 +367,15 @@ mod tests {
         assert!((parse_fps(Some("30000/1001")) - 29.97002997).abs() < 1e-4);
         assert_eq!(parse_fps(Some("60/1")), 60.0);
         assert_eq!(parse_fps(Some("0/0")), 0.0);
+    }
+
+    #[test]
+    fn parses_various_timestamp_formats() {
+        assert!((parse_timestamp("12.5").unwrap() - 12.5).abs() < 1e-6);
+        assert!((parse_timestamp("01:05.250").unwrap() - 65.25).abs() < 1e-6);
+        assert!((parse_timestamp("01:02:03,500").unwrap() - 3723.5).abs() < 1e-6);
+        assert!((parse_timestamp("2:30").unwrap() - 150.0).abs() < 1e-6);
+        assert!(parse_timestamp("-5").is_err());
+        assert!(parse_timestamp("not-a-time").is_err());
     }
 }

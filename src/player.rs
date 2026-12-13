@@ -787,7 +787,7 @@ impl VideoPlayer {
     }
 }
 
-fn escape_ffmpeg_filter_path(path: &Path) -> String {
+pub fn escape_ffmpeg_filter_path(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let mut out = String::with_capacity(raw.len() + 8);
     for ch in raw.chars() {

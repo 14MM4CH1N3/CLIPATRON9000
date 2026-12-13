@@ -1,4 +1,5 @@
 mod app;
+mod export;
 mod loader;
 mod media;
 mod player;
@@ -9,8 +10,8 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("CLIPATRON9000")
-            .with_inner_size([1060.0, 720.0])
-            .with_min_inner_size([880.0, 560.0])
+            .with_inner_size([1240.0, 760.0])
+            .with_min_inner_size([980.0, 620.0])
             .with_drag_and_drop(true),
         ..Default::default()
     };

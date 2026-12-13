@@ -4,12 +4,16 @@ use std::thread;
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Frame, Id, Key, Layout, Margin, Modifiers,
-    ProgressBar, RichText, Sense, Stroke, Vec2,
+    ProgressBar, RichText, ScrollArea, Sense, Stroke, Vec2,
 };
 use tempfile::TempDir;
 
+use crate::export::{
+    compute_bitrate_budget, format_file_size, start_export, AvailableEncoders, CodecPreset,
+    ExportEvent, ExportHandle, ExportRequest, QualityPreset, ResolutionPreset,
+};
 use crate::loader::{start_load, LoadEvent, LoadHandle};
-use crate::media::format_timestamp;
+use crate::media::{format_timestamp, parse_timestamp};
 use crate::player::VideoPlayer;
 
 const VIDEO_EXTENSIONS: &[&str] = &[
@@ -19,7 +23,13 @@ const VIDEO_EXTENSIONS: &[&str] = &[
 enum BannerState {
     Hidden,
     Loading { message: String, progress: Option<f32> },
+    Success(String),
     Error(String),
+}
+
+struct ExportStatus {
+    message: String,
+    progress: f32,
 }
 
 pub struct ClipatronApp {
@@ -33,11 +43,35 @@ pub struct ClipatronApp {
     banner: BannerState,
 
     file_dialog_rx: Option<mpsc::Receiver<Option<PathBuf>>>,
+    save_dialog_rx: Option<mpsc::Receiver<Option<PathBuf>>>,
     last_browse_dir: Option<PathBuf>,
+    last_export_dir: Option<PathBuf>,
 
     player: VideoPlayer,
     scrubbing: bool,
     scrub_value: f64,
+
+    // Trim state
+    trim_start_secs: f64,
+    trim_end_secs: f64,
+    trim_start_input: String,
+    trim_end_input: String,
+    trim_start_valid: bool,
+    trim_end_valid: bool,
+
+    // Export settings & state
+    available_encoders: AvailableEncoders,
+    export_codec: CodecPreset,
+    export_quality: QualityPreset,
+    export_speed_input: String,
+    export_resolution: ResolutionPreset,
+    export_custom_w_input: String,
+    export_custom_h_input: String,
+    export_web_optimize: bool,
+    export_target_mb_input: String,
+
+    active_export: Option<ExportHandle>,
+    export_status: Option<ExportStatus>,
 }
 
 impl ClipatronApp {
@@ -49,6 +83,16 @@ impl ClipatronApp {
             .tempdir()
             .ok();
 
+        let home_dir = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from);
+
+        let available_encoders = AvailableEncoders::detect();
+        let default_codec = CodecPreset::ALL
+            .into_iter()
+            .find(|c| c.is_available(&available_encoders))
+            .unwrap_or(CodecPreset::H264);
+
         Self {
             source_input: String::new(),
             focus_source_next_frame: false,
@@ -57,12 +101,29 @@ impl ClipatronApp {
             active_load: None,
             banner: BannerState::Hidden,
             file_dialog_rx: None,
-            last_browse_dir: std::env::var_os("HOME")
-                .or_else(|| std::env::var_os("USERPROFILE"))
-                .map(PathBuf::from),
+            save_dialog_rx: None,
+            last_browse_dir: home_dir.clone(),
+            last_export_dir: home_dir,
             player: VideoPlayer::new(),
             scrubbing: false,
             scrub_value: 0.0,
+            trim_start_secs: 0.0,
+            trim_end_secs: 0.0,
+            trim_start_input: "00:00.000".to_string(),
+            trim_end_input: "00:00.000".to_string(),
+            trim_start_valid: true,
+            trim_end_valid: true,
+            available_encoders,
+            export_codec: default_codec,
+            export_quality: QualityPreset::High,
+            export_speed_input: "1.0".to_string(),
+            export_resolution: ResolutionPreset::Original,
+            export_custom_w_input: String::new(),
+            export_custom_h_input: String::new(),
+            export_web_optimize: false,
+            export_target_mb_input: "8.0".to_string(),
+            active_export: None,
+            export_status: None,
         }
     }
 
@@ -70,17 +131,109 @@ impl ClipatronApp {
         self.active_load.is_some()
     }
 
-    fn next_job_dir(&mut self) -> PathBuf {
+    fn is_exporting(&self) -> bool {
+        self.active_export.is_some()
+    }
+
+    fn next_job_dir(&mut self, prefix: &str) -> PathBuf {
         self.job_counter += 1;
         if let Some(root) = &self.temp_dir {
-            root.path().join(format!("source_{:03}", self.job_counter))
+            root.path().join(format!("{prefix}_{:03}", self.job_counter))
         } else {
-            std::env::temp_dir().join(format!("clipatron9000_source_{:03}", self.job_counter))
+            std::env::temp_dir().join(format!("clipatron9000_{prefix}_{:03}", self.job_counter))
+        }
+    }
+
+    fn parsed_speed(&self) -> Option<f64> {
+        self.export_speed_input
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.25 && *v <= 16.0)
+    }
+
+    fn parsed_target_mb(&self) -> Option<f64> {
+        self.export_target_mb_input
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.25 && *v <= 10_000.0)
+    }
+
+    fn set_trim_start(&mut self, secs: f64) {
+        let duration = self.player.duration_secs().max(0.0);
+        let clamped = if duration > 0.0 {
+            secs.clamp(0.0, duration)
+        } else {
+            secs.max(0.0)
+        };
+        self.trim_start_secs = clamped;
+        self.trim_start_input = format_timestamp(clamped, true);
+        self.trim_start_valid = true;
+    }
+
+    fn set_trim_end(&mut self, secs: f64) {
+        let duration = self.player.duration_secs().max(0.0);
+        let clamped = if duration > 0.0 {
+            secs.clamp(0.0, duration)
+        } else {
+            secs.max(0.0)
+        };
+        self.trim_end_secs = clamped;
+        self.trim_end_input = format_timestamp(clamped, true);
+        self.trim_end_valid = true;
+    }
+
+    fn reset_trim(&mut self) {
+        let duration = self.player.duration_secs().max(0.0);
+        self.set_trim_start(0.0);
+        self.set_trim_end(duration);
+    }
+
+    fn sync_trim_start_from_text(&mut self, reformat: bool) {
+        let duration = self.player.duration_secs().max(0.0);
+        match parse_timestamp(&self.trim_start_input) {
+            Ok(val) => {
+                let clamped = if duration > 0.0 {
+                    val.clamp(0.0, duration)
+                } else {
+                    val.max(0.0)
+                };
+                self.trim_start_secs = clamped;
+                self.trim_start_valid = true;
+                if reformat {
+                    self.trim_start_input = format_timestamp(clamped, true);
+                }
+            }
+            Err(_) => {
+                self.trim_start_valid = false;
+            }
+        }
+    }
+
+    fn sync_trim_end_from_text(&mut self, reformat: bool) {
+        let duration = self.player.duration_secs().max(0.0);
+        match parse_timestamp(&self.trim_end_input) {
+            Ok(val) => {
+                let clamped = if duration > 0.0 {
+                    val.clamp(0.0, duration)
+                } else {
+                    val.max(0.0)
+                };
+                self.trim_end_secs = clamped;
+                self.trim_end_valid = true;
+                if reformat {
+                    self.trim_end_input = format_timestamp(clamped, true);
+                }
+            }
+            Err(_) => {
+                self.trim_end_valid = false;
+            }
         }
     }
 
     fn trigger_load(&mut self, source: String, ctx: &egui::Context) {
-        if self.is_loading() {
+        if self.is_loading() || self.is_exporting() {
             return;
         }
         let cleaned = source.trim().to_string();
@@ -91,7 +244,7 @@ impl ClipatronApp {
             return;
         }
 
-        let job_dir = self.next_job_dir();
+        let job_dir = self.next_job_dir("source");
         self.banner = BannerState::Loading {
             message: "Preparing video...".to_string(),
             progress: None,
@@ -110,7 +263,7 @@ impl ClipatronApp {
     }
 
     fn open_file_picker(&mut self, ctx: &egui::Context) {
-        if self.is_loading() || self.file_dialog_rx.is_some() {
+        if self.is_loading() || self.is_exporting() || self.file_dialog_rx.is_some() {
             return;
         }
 
@@ -136,8 +289,166 @@ impl ClipatronApp {
         self.file_dialog_rx = Some(rx);
     }
 
+    fn open_export_save_dialog(&mut self, ctx: &egui::Context) {
+        if !self.player.has_media() || self.is_exporting() || self.save_dialog_rx.is_some() {
+            return;
+        }
+
+        self.sync_trim_start_from_text(true);
+        self.sync_trim_end_from_text(true);
+
+        if !self.trim_start_valid || !self.trim_end_valid {
+            self.banner = BannerState::Error("Fix invalid Start or Finish timestamps first.".to_string());
+            return;
+        }
+        if self.trim_end_secs <= self.trim_start_secs + 0.05 {
+            self.banner = BannerState::Error(
+                "Finish timestamp must be greater than Start timestamp.".to_string(),
+            );
+            return;
+        }
+        if self.parsed_speed().is_none() {
+            self.banner = BannerState::Error(
+                "Speed must be a number between 0.25 and 16.0.".to_string(),
+            );
+            return;
+        }
+        if self.export_web_optimize
+            && self.export_codec != CodecPreset::Ffv1
+            && self.parsed_target_mb().is_none()
+        {
+            self.banner = BannerState::Error(
+                "Target file size must be a valid number in MB (e.g. 8.0).".to_string(),
+            );
+            return;
+        }
+
+        let ext = self.export_codec.extension();
+        let default_name = self.build_default_export_filename(ext);
+        let initial_dir = self
+            .last_export_dir
+            .clone()
+            .or_else(|| {
+                self.player
+                    .media_info()
+                    .and_then(|m| (!m.is_remote).then(|| m.path.parent().map(PathBuf::from)))
+                    .flatten()
+            });
+
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+
+        thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new()
+                .set_title("Export Clipped Video")
+                .set_file_name(&default_name)
+                .add_filter(format!("{} Video", ext.to_uppercase()), &[ext])
+                .add_filter("All Files", &["*"]);
+            if let Some(dir) = initial_dir {
+                if dir.is_dir() {
+                    dialog = dialog.set_directory(dir);
+                }
+            }
+            let picked = dialog.save_file();
+            let _ = tx.send(picked);
+            ctx_clone.request_repaint();
+        });
+
+        self.save_dialog_rx = Some(rx);
+    }
+
+    fn build_default_export_filename(&self, ext: &str) -> String {
+        let stem = self
+            .player
+            .media_info()
+            .map(|m| {
+                m.path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "clip".to_string())
+            })
+            .unwrap_or_else(|| "clip".to_string());
+        let safe_stem: String = stem
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(40)
+            .collect();
+        let start_tag = format_timestamp(self.trim_start_secs, false).replace(':', "-");
+        let end_tag = format_timestamp(self.trim_end_secs, false).replace(':', "-");
+        format!("{safe_stem}_[{start_tag}_{end_tag}].{ext}")
+    }
+
+    fn begin_export_to_path(&mut self, mut output_path: PathBuf, ctx: &egui::Context) {
+        let Some(media) = self.player.media_info().cloned() else {
+            return;
+        };
+
+        let expected_ext = self.export_codec.extension();
+        if output_path.extension().is_none() {
+            output_path.set_extension(expected_ext);
+        }
+
+        if let Some(parent) = output_path.parent() {
+            self.last_export_dir = Some(parent.to_path_buf());
+        }
+
+        let custom_width = self.export_custom_w_input.trim().parse::<u32>().ok();
+        let custom_height = self.export_custom_h_input.trim().parse::<u32>().ok();
+        let speed = self.parsed_speed().unwrap_or(1.0);
+        let target_size_mb = if self.export_web_optimize && self.export_codec != CodecPreset::Ffv1 {
+            self.parsed_target_mb()
+        } else {
+            None
+        };
+
+        let request = ExportRequest {
+            media,
+            output_path,
+            start_secs: self.trim_start_secs,
+            end_secs: self.trim_end_secs,
+            speed,
+            quality: self.export_quality,
+            codec: self.export_codec,
+            resolution: self.export_resolution,
+            custom_width,
+            custom_height,
+            audio_track: self.player.selected_audio_track(),
+            subtitle_track: self.player.selected_subtitle_track(),
+            web_optimize: self.export_web_optimize,
+            target_size_mb,
+        };
+
+        let pass_dir = self.next_job_dir("export");
+        self.export_status = Some(ExportStatus {
+            message: "Starting export...".to_string(),
+            progress: 0.0,
+        });
+        self.banner = BannerState::Hidden;
+        self.active_export = Some(start_export(
+            request,
+            self.available_encoders.clone(),
+            pass_dir,
+            ctx.clone(),
+        ));
+    }
+
+    fn cancel_export(&mut self) {
+        if let Some(handle) = &self.active_export {
+            handle.cancel();
+            if let Some(st) = &mut self.export_status {
+                st.message = "Cancelling export...".to_string();
+            }
+        }
+    }
+
     fn poll_background_tasks(&mut self, ctx: &egui::Context) {
-        // Poll native file picker result
+        // Poll open file picker
         if let Some(rx) = &self.file_dialog_rx {
             match rx.try_recv() {
                 Ok(Some(path)) => {
@@ -156,7 +467,21 @@ impl ClipatronApp {
             }
         }
 
-        // Poll active video load/download worker
+        // Poll export save dialog
+        if let Some(rx) = &self.save_dialog_rx {
+            match rx.try_recv() {
+                Ok(Some(path)) => {
+                    self.save_dialog_rx = None;
+                    self.begin_export_to_path(path, ctx);
+                }
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.save_dialog_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // Poll active video loader
         let mut finish_load = false;
         let mut loaded_media = None;
         let mut failed_msg = None;
@@ -219,13 +544,84 @@ impl ClipatronApp {
                 "CLIPATRON9000 — {}",
                 info.title
             )));
+            let duration = info.duration_secs;
             self.scrubbing = false;
             self.scrub_value = 0.0;
             self.player.load(info, ctx);
+            self.set_trim_start(0.0);
+            self.set_trim_end(duration);
         } else if let Some(err) = failed_msg {
             self.banner = BannerState::Error(err);
         } else if was_cancelled {
             self.banner = BannerState::Hidden;
+        }
+
+        // Poll active video export
+        let mut finish_export = false;
+        let mut export_done: Option<(PathBuf, u64)> = None;
+        let mut export_err: Option<String> = None;
+
+        if let Some(handle) = &self.active_export {
+            loop {
+                match handle.try_recv() {
+                    Ok(ExportEvent::Status(msg)) => {
+                        let prev_p = self.export_status.as_ref().map(|s| s.progress).unwrap_or(0.0);
+                        self.export_status = Some(ExportStatus {
+                            message: msg,
+                            progress: prev_p,
+                        });
+                    }
+                    Ok(ExportEvent::Progress(p)) => {
+                        let prev_msg = self
+                            .export_status
+                            .as_ref()
+                            .map(|s| s.message.clone())
+                            .unwrap_or_else(|| "Encoding...".to_string());
+                        self.export_status = Some(ExportStatus {
+                            message: prev_msg,
+                            progress: p,
+                        });
+                    }
+                    Ok(ExportEvent::Finished { path, size_bytes }) => {
+                        export_done = Some((path, size_bytes));
+                        finish_export = true;
+                        break;
+                    }
+                    Ok(ExportEvent::Failed(err)) => {
+                        export_err = Some(err);
+                        finish_export = true;
+                        break;
+                    }
+                    Ok(ExportEvent::Cancelled) => {
+                        finish_export = true;
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        finish_export = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if finish_export {
+            self.active_export = None;
+            self.export_status = None;
+        }
+        if let Some((path, size_bytes)) = export_done {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            self.banner = BannerState::Success(format!(
+                "Exported {} ({})  →  {}",
+                name,
+                format_file_size(size_bytes),
+                path.display()
+            ));
+        } else if let Some(err) = export_err {
+            self.banner = BannerState::Error(format!("Export failed: {err}"));
         }
 
         if let Some(err) = self.player.take_error() {
@@ -234,7 +630,6 @@ impl ClipatronApp {
     }
 
     fn handle_shortcuts_and_drops(&mut self, ctx: &egui::Context) {
-        // Drag-and-drop local files onto window
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if let Some(file) = dropped.first() {
             if let Some(path) = &file.path {
@@ -244,7 +639,6 @@ impl ClipatronApp {
             }
         }
 
-        // Global shortcuts
         let open_pressed = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O));
         if open_pressed {
             self.open_file_picker(ctx);
@@ -255,7 +649,7 @@ impl ClipatronApp {
             self.focus_source_next_frame = true;
         }
 
-        // Playback shortcuts (disabled while typing inside text input)
+        // Playback & trim shortcuts (disabled while typing inside any text input)
         if !ctx.wants_keyboard_input() && self.player.has_media() {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
                 self.player.toggle_play_pause(ctx);
@@ -275,6 +669,14 @@ impl ClipatronApp {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::M)) {
                 self.player.toggle_mute();
             }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::I)) {
+                let pos = self.player.position_secs();
+                self.set_trim_start(pos);
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::O)) {
+                let pos = self.player.position_secs();
+                self.set_trim_end(pos);
+            }
         }
     }
 
@@ -286,7 +688,6 @@ impl ClipatronApp {
                     .inner_margin(Margin::symmetric(14, 12)),
             )
             .show(ctx, |ui| {
-                // Source bar card
                 Frame::new()
                     .fill(Color32::from_rgb(28, 31, 38))
                     .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 47, 58)))
@@ -300,7 +701,7 @@ impl ClipatronApp {
                                     .color(Color32::from_rgb(154, 163, 178)),
                             );
 
-                            let loading = self.is_loading();
+                            let busy = self.is_loading() || self.is_exporting();
                             let browse_width = 96.0;
                             let action_width = 84.0;
                             let input_width =
@@ -309,7 +710,7 @@ impl ClipatronApp {
 
                             let input_id = Id::new("source_url_or_path_input");
                             let response = ui.add_enabled(
-                                !loading,
+                                !busy,
                                 egui::TextEdit::singleline(&mut self.source_input)
                                     .id(input_id)
                                     .desired_width(input_width)
@@ -329,7 +730,7 @@ impl ClipatronApp {
                             }
 
                             let browse_btn = ui.add_enabled(
-                                !loading && self.file_dialog_rx.is_none(),
+                                !busy && self.file_dialog_rx.is_none(),
                                 egui::Button::new("Browse...")
                                     .min_size(Vec2::new(browse_width, 28.0)),
                             );
@@ -337,7 +738,7 @@ impl ClipatronApp {
                                 self.open_file_picker(ctx);
                             }
 
-                            if loading {
+                            if self.is_loading() {
                                 let cancel_btn = ui.add(
                                     egui::Button::new(
                                         RichText::new("Cancel").strong().color(Color32::WHITE),
@@ -349,7 +750,8 @@ impl ClipatronApp {
                                     self.cancel_load();
                                 }
                             } else {
-                                let load_btn = ui.add(
+                                let load_btn = ui.add_enabled(
+                                    !self.is_exporting(),
                                     egui::Button::new(
                                         RichText::new("Load").strong().color(Color32::WHITE),
                                     )
@@ -364,7 +766,7 @@ impl ClipatronApp {
                         });
                     });
 
-                // Inline loading / error banner
+                // Inline banner (loading / success / error)
                 match &self.banner {
                     BannerState::Hidden => {}
                     BannerState::Loading { message, progress } => {
@@ -389,6 +791,32 @@ impl ClipatronApp {
                                     });
                                 });
                             });
+                    }
+                    BannerState::Success(msg) => {
+                        let text = msg.clone();
+                        let mut dismiss = false;
+                        ui.add_space(8.0);
+                        Frame::new()
+                            .fill(Color32::from_rgb(21, 44, 31))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(46, 112, 74)))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(text)
+                                            .color(Color32::from_rgb(174, 240, 198)),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.small_button("Dismiss").clicked() {
+                                            dismiss = true;
+                                        }
+                                    });
+                                });
+                            });
+                        if dismiss {
+                            self.banner = BannerState::Hidden;
+                        }
                     }
                     BannerState::Error(err) => {
                         let err_text = err.clone();
@@ -420,6 +848,482 @@ impl ClipatronApp {
             });
     }
 
+    fn render_export_panel(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::right("export_panel")
+            .resizable(true)
+            .default_width(310.0)
+            .min_width(275.0)
+            .max_width(420.0)
+            .frame(
+                Frame::new()
+                    .fill(Color32::from_rgb(20, 22, 26))
+                    .inner_margin(Margin {
+                        left: 0,
+                        right: 14,
+                        top: 0,
+                        bottom: 0,
+                    }),
+            )
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(Color32::from_rgb(28, 31, 38))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 47, 58)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                            let has_media = self.player.has_media();
+                            let exporting = self.is_exporting();
+
+                            // ---- TRIM RANGE ----
+                            ui.label(
+                                RichText::new("CLIP RANGE")
+                                    .strong()
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(154, 163, 178)),
+                            );
+                            ui.add_space(6.0);
+
+                            // Start row
+                            ui.horizontal(|ui| {
+                                ui.add_sized([46.0, 22.0], egui::Label::new("Start"));
+                                let mut edit = egui::TextEdit::singleline(&mut self.trim_start_input)
+                                    .desired_width(108.0)
+                                    .font(egui::TextStyle::Monospace)
+                                    .hint_text("00:00.000");
+                                if !self.trim_start_valid {
+                                    edit = edit.text_color(Color32::from_rgb(248, 130, 138));
+                                }
+                                let resp = ui.add_enabled(has_media && !exporting, edit);
+                                if resp.changed() {
+                                    self.sync_trim_start_from_text(false);
+                                }
+                                if resp.lost_focus() {
+                                    self.sync_trim_start_from_text(true);
+                                }
+
+                                if ui
+                                    .add_enabled(has_media && !exporting, egui::Button::new("Set"))
+                                    .on_hover_text("Set Start to current playback time (I)")
+                                    .clicked()
+                                {
+                                    let pos = self.player.position_secs();
+                                    self.set_trim_start(pos);
+                                }
+                                if ui
+                                    .add_enabled(has_media && self.trim_start_valid, egui::Button::new("Go"))
+                                    .on_hover_text("Jump player to Start timestamp")
+                                    .clicked()
+                                {
+                                    self.player.seek_to(self.trim_start_secs, ctx);
+                                }
+                            });
+
+                            ui.add_space(4.0);
+
+                            // Finish row
+                            ui.horizontal(|ui| {
+                                ui.add_sized([46.0, 22.0], egui::Label::new("Finish"));
+                                let mut edit = egui::TextEdit::singleline(&mut self.trim_end_input)
+                                    .desired_width(108.0)
+                                    .font(egui::TextStyle::Monospace)
+                                    .hint_text("00:00.000");
+                                if !self.trim_end_valid {
+                                    edit = edit.text_color(Color32::from_rgb(248, 130, 138));
+                                }
+                                let resp = ui.add_enabled(has_media && !exporting, edit);
+                                if resp.changed() {
+                                    self.sync_trim_end_from_text(false);
+                                }
+                                if resp.lost_focus() {
+                                    self.sync_trim_end_from_text(true);
+                                }
+
+                                if ui
+                                    .add_enabled(has_media && !exporting, egui::Button::new("Set"))
+                                    .on_hover_text("Set Finish to current playback time (O)")
+                                    .clicked()
+                                {
+                                    let pos = self.player.position_secs();
+                                    self.set_trim_end(pos);
+                                }
+                                if ui
+                                    .add_enabled(has_media && self.trim_end_valid, egui::Button::new("Go"))
+                                    .on_hover_text("Jump player to Finish timestamp")
+                                    .clicked()
+                                {
+                                    self.player.seek_to(self.trim_end_secs, ctx);
+                                }
+                            });
+
+                            ui.add_space(6.0);
+
+                            let clip_len = (self.trim_end_secs - self.trim_start_secs).max(0.0);
+                            let speed_val = self.parsed_speed().unwrap_or(1.0);
+                            let out_len = clip_len / speed_val;
+
+                            ui.horizontal(|ui| {
+                                let len_text = if (speed_val - 1.0).abs() > 0.001 && clip_len > 0.0 {
+                                    format!(
+                                        "Clip: {} → {}",
+                                        format_timestamp(clip_len, true),
+                                        format_timestamp(out_len, true)
+                                    )
+                                } else {
+                                    format!("Clip: {}", format_timestamp(clip_len, true))
+                                };
+                                ui.label(
+                                    RichText::new(len_text)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(Color32::from_rgb(154, 163, 178)),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add_enabled(
+                                            has_media && !exporting,
+                                            egui::Button::new("Reset").small(),
+                                        )
+                                        .on_hover_text("Reset range to full video")
+                                        .clicked()
+                                    {
+                                        self.reset_trim();
+                                    }
+                                });
+                            });
+
+                            if has_media && (!self.trim_start_valid || !self.trim_end_valid) {
+                                ui.label(
+                                    RichText::new("Use MM:SS.mmm, HH:MM:SS.mmm, or seconds")
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(248, 150, 156)),
+                                );
+                            } else if has_media && self.trim_end_secs <= self.trim_start_secs {
+                                ui.label(
+                                    RichText::new("Finish must be after Start")
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(248, 150, 156)),
+                                );
+                            }
+
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(8.0);
+
+                            // ---- EXPORT SETTINGS ----
+                            ui.label(
+                                RichText::new("EXPORT SETTINGS")
+                                    .strong()
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(154, 163, 178)),
+                            );
+                            ui.add_space(8.0);
+
+                            // Codec selector
+                            ui.add_enabled_ui(!exporting, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.add_sized([74.0, 22.0], egui::Label::new("Codec"));
+                                    egui::ComboBox::from_id_salt("export_codec_combo")
+                                        .width(ui.available_width())
+                                        .selected_text(self.export_codec.label())
+                                        .show_ui(ui, |ui| {
+                                            for codec in CodecPreset::ALL {
+                                                let avail = codec.is_available(&self.available_encoders);
+                                                let text = if avail {
+                                                    codec.label().to_string()
+                                                } else {
+                                                    format!("{} (unavailable)", codec.label())
+                                                };
+                                                ui.add_enabled_ui(avail, |ui| {
+                                                    ui.selectable_value(&mut self.export_codec, codec, text);
+                                                });
+                                            }
+                                        });
+                                });
+
+                                ui.add_space(6.0);
+
+                                // Quality presets
+                                let target_controls_quality =
+                                    self.export_web_optimize && self.export_codec != CodecPreset::Ffv1;
+                                ui.horizontal(|ui| {
+                                    ui.add_sized([74.0, 22.0], egui::Label::new("Quality"));
+                                    ui.add_enabled_ui(!target_controls_quality, |ui| {
+                                        egui::ComboBox::from_id_salt("export_quality_combo")
+                                            .width(ui.available_width())
+                                            .selected_text(if target_controls_quality {
+                                                "Auto (Target Size)".to_string()
+                                            } else {
+                                                self.export_quality.label().to_string()
+                                            })
+                                            .show_ui(ui, |ui| {
+                                                for q in QualityPreset::ALL {
+                                                    ui.selectable_value(
+                                                        &mut self.export_quality,
+                                                        q,
+                                                        q.label(),
+                                                    );
+                                                }
+                                            });
+                                    });
+                                });
+
+                                if self.export_codec == CodecPreset::H264
+                                    && self.export_quality == QualityPreset::Lossless
+                                    && !target_controls_quality
+                                    && !self.available_encoders.has("libx264")
+                                {
+                                    ui.label(
+                                        RichText::new("Note: OpenH264 uses max-bitrate mode; pick VP9 or FFV1 for bit-exact lossless.")
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(176, 184, 198)),
+                                    );
+                                }
+
+                                ui.add_space(6.0);
+
+                                // Speed multiplier
+                                ui.horizontal(|ui| {
+                                    ui.add_sized([74.0, 22.0], egui::Label::new("Speed"));
+                                    let speed_ok = self.parsed_speed().is_some();
+                                    let mut edit =
+                                        egui::TextEdit::singleline(&mut self.export_speed_input)
+                                            .desired_width(58.0)
+                                            .font(egui::TextStyle::Monospace)
+                                            .hint_text("1.0");
+                                    if !speed_ok {
+                                        edit = edit.text_color(Color32::from_rgb(248, 130, 138));
+                                    }
+                                    ui.add(edit);
+                                    ui.label("x");
+
+                                    for preset in ["0.5", "1.0", "1.5", "2.0"] {
+                                        if ui.small_button(format!("{preset}x")).clicked() {
+                                            self.export_speed_input = preset.to_string();
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(6.0);
+
+                                // Resolution selector
+                                ui.horizontal(|ui| {
+                                    ui.add_sized([74.0, 22.0], egui::Label::new("Resolution"));
+                                    egui::ComboBox::from_id_salt("export_res_combo")
+                                        .width(ui.available_width())
+                                        .selected_text(self.export_resolution.label())
+                                        .show_ui(ui, |ui| {
+                                            for res in ResolutionPreset::ALL {
+                                                ui.selectable_value(
+                                                    &mut self.export_resolution,
+                                                    res,
+                                                    res.label(),
+                                                );
+                                            }
+                                        });
+                                });
+
+                                if self.export_resolution == ResolutionPreset::Custom {
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized([74.0, 22.0], egui::Label::new(""));
+                                        ui.add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.export_custom_w_input,
+                                            )
+                                            .desired_width(64.0)
+                                            .hint_text("W (auto)"),
+                                        );
+                                        ui.label("×");
+                                        ui.add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.export_custom_h_input,
+                                            )
+                                            .desired_width(64.0)
+                                            .hint_text("H (auto)"),
+                                        );
+                                    });
+                                }
+
+                                ui.add_space(10.0);
+
+                                // Optimize for web posting + target file size
+                                let web_resp = ui.checkbox(
+                                    &mut self.export_web_optimize,
+                                    RichText::new("Optimize for web posting").strong(),
+                                );
+                                if web_resp.changed()
+                                    && self.export_web_optimize
+                                    && self.export_codec == CodecPreset::Ffv1
+                                {
+                                    self.export_codec = CodecPreset::H264;
+                                }
+
+                                if self.export_web_optimize {
+                                    ui.add_space(4.0);
+                                    Frame::new()
+                                        .fill(Color32::from_rgb(22, 26, 34))
+                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(44, 54, 72)))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::same(8))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label("Target size");
+                                                let mb_ok = self.parsed_target_mb().is_some();
+                                                let mut edit = egui::TextEdit::singleline(
+                                                    &mut self.export_target_mb_input,
+                                                )
+                                                .desired_width(58.0)
+                                                .font(egui::TextStyle::Monospace)
+                                                .hint_text("8.0");
+                                                if !mb_ok {
+                                                    edit = edit.text_color(Color32::from_rgb(
+                                                        248, 130, 138,
+                                                    ));
+                                                }
+                                                ui.add(edit);
+                                                ui.label("MB");
+                                            });
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                for preset in ["8", "10", "25", "50"] {
+                                                    if ui.small_button(format!("{preset} MB")).clicked() {
+                                                        self.export_target_mb_input =
+                                                            format!("{preset}.0");
+                                                    }
+                                                }
+                                            });
+                                            if let Some(mb) = self.parsed_target_mb() {
+                                                if out_len > 0.05 {
+                                                    let has_aud = self
+                                                        .player
+                                                        .selected_audio_track()
+                                                        .is_some();
+                                                    let b = compute_bitrate_budget(
+                                                        mb, out_len, has_aud,
+                                                    );
+                                                    let detail = if b.audio_kbps > 0 {
+                                                        format!(
+                                                            "~{} kbps video + {} kbps audio • faststart",
+                                                            b.video_kbps, b.audio_kbps
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "~{} kbps video (no audio) • faststart",
+                                                            b.video_kbps
+                                                        )
+                                                    };
+                                                    ui.add_space(3.0);
+                                                    ui.label(
+                                                        RichText::new(detail)
+                                                            .size(11.0)
+                                                            .color(Color32::from_rgb(138, 174, 232)),
+                                                    );
+                                                }
+                                            }
+                                        });
+                                }
+                            });
+
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.add_space(8.0);
+
+                            // ---- INCLUDED TRACKS SUMMARY ----
+                            ui.label(
+                                RichText::new("INCLUDED TRACKS")
+                                    .strong()
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(154, 163, 178)),
+                            );
+                            ui.add_space(4.0);
+
+                            let audio_desc = self
+                                .player
+                                .media_info()
+                                .and_then(|m| {
+                                    self.player
+                                        .selected_audio_track()
+                                        .and_then(|i| m.audio_tracks.get(i))
+                                        .map(|t| t.label())
+                                })
+                                .unwrap_or_else(|| "None".to_string());
+                            let sub_desc = self
+                                .player
+                                .media_info()
+                                .and_then(|m| {
+                                    self.player
+                                        .selected_subtitle_track()
+                                        .and_then(|i| m.subtitle_tracks.get(i))
+                                        .map(|t| t.label())
+                                })
+                                .unwrap_or_else(|| "Off".to_string());
+
+                            ui.label(
+                                RichText::new(format!("Audio:  {audio_desc}"))
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(186, 194, 208)),
+                            );
+                            ui.label(
+                                RichText::new(format!("Subs:   {sub_desc}"))
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(186, 194, 208)),
+                            );
+
+                            ui.add_space(12.0);
+
+                            // ---- EXPORT PROGRESS / BUTTON ----
+                            if let Some(st) = &self.export_status {
+                                ui.label(RichText::new(&st.message).size(12.0));
+                                ui.add_space(4.0);
+                                ui.add(
+                                    ProgressBar::new(st.progress)
+                                        .desired_width(ui.available_width())
+                                        .desired_height(12.0),
+                                );
+                                ui.add_space(8.0);
+                                let cancel_btn = ui.add(
+                                    egui::Button::new(
+                                        RichText::new("Cancel Export")
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(185, 56, 56))
+                                    .min_size(Vec2::new(ui.available_width(), 34.0)),
+                                );
+                                if cancel_btn.clicked() {
+                                    self.cancel_export();
+                                }
+                            } else {
+                                let can_export = has_media
+                                    && !self.is_loading()
+                                    && self.save_dialog_rx.is_none()
+                                    && self.trim_start_valid
+                                    && self.trim_end_valid
+                                    && self.trim_end_secs > self.trim_start_secs + 0.05
+                                    && self.parsed_speed().is_some()
+                                    && self.export_codec.is_available(&self.available_encoders);
+
+                                let export_btn = ui.add_enabled(
+                                    can_export,
+                                    egui::Button::new(
+                                        RichText::new("Export Video...")
+                                            .strong()
+                                            .size(14.0)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(47, 111, 235))
+                                    .min_size(Vec2::new(ui.available_width(), 36.0)),
+                                );
+                                if export_btn.clicked() {
+                                    self.open_export_save_dialog(ctx);
+                                }
+                            }
+                        });
+                    });
+            });
+    }
+
     fn render_bottom_panel(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("controls_and_meta_panel")
             .frame(
@@ -428,7 +1332,6 @@ impl ClipatronApp {
                     .inner_margin(Margin::symmetric(14, 10)),
             )
             .show(ctx, |ui| {
-                // Playback controls card
                 Frame::new()
                     .fill(Color32::from_rgb(28, 31, 38))
                     .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 47, 58)))
@@ -439,6 +1342,7 @@ impl ClipatronApp {
                         let duration = self.player.duration_secs().max(0.0);
 
                         // Timeline seek row
+                        let mut slider_rect = None;
                         ui.horizontal(|ui| {
                             let displayed_pos = if self.scrubbing {
                                 self.scrub_value
@@ -466,6 +1370,7 @@ impl ClipatronApp {
                                 egui::Slider::new(&mut slider_val, 0.0..=duration.max(0.001))
                                     .show_value(false),
                             );
+                            slider_rect = Some(slider_resp.rect);
 
                             if slider_resp.drag_started() {
                                 self.scrubbing = true;
@@ -485,7 +1390,38 @@ impl ClipatronApp {
                             });
                         });
 
-                        ui.add_space(6.0);
+                        // Visual clip range indicator aligned directly under the seek slider
+                        if let Some(srect) = slider_rect {
+                            let bar_height = 5.0;
+                            let (_, strip_rect) = ui.allocate_space(Vec2::new(ui.available_width(), bar_height + 2.0));
+                            let track = egui::Rect::from_min_max(
+                                egui::pos2(srect.left(), strip_rect.top() + 1.0),
+                                egui::pos2(srect.right(), strip_rect.top() + 1.0 + bar_height),
+                            );
+                            let painter = ui.painter();
+                            painter.rect_filled(
+                                track,
+                                CornerRadius::same(2),
+                                Color32::from_rgb(38, 43, 54),
+                            );
+                            if has_media && duration > 0.0 && self.trim_end_secs > self.trim_start_secs {
+                                let start_frac = (self.trim_start_secs / duration).clamp(0.0, 1.0) as f32;
+                                let end_frac = (self.trim_end_secs / duration).clamp(0.0, 1.0) as f32;
+                                let x0 = track.left() + track.width() * start_frac;
+                                let x1 = track.left() + track.width() * end_frac;
+                                let sel = egui::Rect::from_min_max(
+                                    egui::pos2(x0, track.top()),
+                                    egui::pos2(x1.max(x0 + 2.0), track.bottom()),
+                                );
+                                painter.rect_filled(
+                                    sel,
+                                    CornerRadius::same(2),
+                                    Color32::from_rgb(79, 140, 255),
+                                );
+                            }
+                        }
+
+                        ui.add_space(5.0);
 
                         // Buttons + track selectors + volume row
                         let audio_tracks = self
@@ -581,7 +1517,7 @@ impl ClipatronApp {
                             };
                             ui.add_enabled_ui(has_media && !audio_tracks.is_empty(), |ui| {
                                 egui::ComboBox::from_id_salt("audio_track_combo")
-                                    .width(120.0)
+                                    .width(124.0)
                                     .selected_text(audio_selected_label)
                                     .show_ui(ui, |ui| {
                                         ui.selectable_value(&mut next_audio, None, "None");
@@ -612,7 +1548,7 @@ impl ClipatronApp {
                             };
                             ui.add_enabled_ui(has_media && !subtitle_tracks.is_empty(), |ui| {
                                 egui::ComboBox::from_id_salt("subtitle_track_combo")
-                                    .width(120.0)
+                                    .width(124.0)
                                     .selected_text(sub_selected_label)
                                     .show_ui(ui, |ui| {
                                         ui.selectable_value(&mut next_subtitle, None, "Off");
@@ -693,7 +1629,7 @@ impl ClipatronApp {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(
                                         RichText::new(
-                                            "Space: Play/Pause  •  , / .: ±1 Frame  •  Left/Right: ±5s  •  Ctrl+O: Open",
+                                            "Space: Play/Pause  •  , / .: ±1f  •  I / O: Set Start/Finish  •  Ctrl+O: Open",
                                         )
                                         .size(12.0)
                                         .color(Color32::from_rgb(130, 138, 154)),
@@ -710,7 +1646,12 @@ impl ClipatronApp {
             .frame(
                 Frame::new()
                     .fill(Color32::from_rgb(20, 22, 26))
-                    .inner_margin(Margin::symmetric(14, 0)),
+                    .inner_margin(Margin {
+                        left: 14,
+                        right: 10,
+                        top: 0,
+                        bottom: 0,
+                    }),
             )
             .show(ctx, |ui| {
                 let outer_rect = ui.available_rect_before_wrap();
@@ -739,7 +1680,6 @@ impl ClipatronApp {
                         Color32::WHITE,
                     );
 
-                    // Click video surface to toggle play/pause
                     let click_resp = ui.interact(
                         outer_rect,
                         Id::new("video_viewport_click"),
@@ -773,7 +1713,6 @@ impl ClipatronApp {
                     );
                 }
 
-                // Drag-over visual highlight
                 let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
                 if hovering_files {
                     painter.rect(
@@ -803,11 +1742,15 @@ impl eframe::App for ClipatronApp {
 
         self.render_top_panel(ctx);
         self.render_bottom_panel(ctx);
+        self.render_export_panel(ctx);
         self.render_viewport(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if let Some(handle) = &self.active_load {
+            handle.cancel();
+        }
+        if let Some(handle) = &self.active_export {
             handle.cancel();
         }
         self.player.unload();
