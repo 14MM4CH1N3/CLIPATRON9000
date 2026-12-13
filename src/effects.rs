@@ -131,6 +131,11 @@ pub struct EvaluatedEffectsPreview {
     /// Optional color wash `(r, g, b, alpha_0_to_1)` for Flash / Fade In / Fade Out.
     pub color_wash: Option<([u8; 3], f32)>,
     pub vignette_alpha: f32,
+    /// Real-time pixel-shader effects rendered directly onto the live viewport preview frame.
+    pub invert: bool,
+    pub grayscale: f32,
+    pub blur_radius: u32,
+    pub rgb_split_px: i32,
     pub active_badges: Vec<&'static str>,
 }
 
@@ -143,8 +148,28 @@ impl Default for EvaluatedEffectsPreview {
             shake_offset_norm: (0.0, 0.0),
             color_wash: None,
             vignette_alpha: 0.0,
+            invert: false,
+            grayscale: 0.0,
+            blur_radius: 0,
+            rgb_split_px: 0,
             active_badges: Vec::new(),
         }
+    }
+}
+
+impl EvaluatedEffectsPreview {
+    pub fn has_pixel_fx(&self) -> bool {
+        self.invert || self.grayscale > 0.005 || self.blur_radius > 0 || self.rgb_split_px > 0
+    }
+
+    pub fn pixel_fx_hash(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.invert.hash(&mut h);
+        ((self.grayscale * 100.0).round() as u32).hash(&mut h);
+        self.blur_radius.hash(&mut h);
+        self.rgb_split_px.hash(&mut h);
+        h.finish()
     }
 }
 
@@ -201,13 +226,155 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
             EffectKind::Vignette => {
                 out.vignette_alpha = (out.vignette_alpha + 0.45 * inten).clamp(0.0, 0.85);
             }
-            EffectKind::Grayscale => out.active_badges.push("GRAYSCALE"),
-            EffectKind::Invert => out.active_badges.push("INVERT"),
-            EffectKind::Blur => out.active_badges.push("BLUR"),
-            EffectKind::RgbSplit => out.active_badges.push("RGB SPLIT"),
+            EffectKind::Grayscale => {
+                out.grayscale = (out.grayscale + inten).clamp(0.0, 1.0);
+            }
+            EffectKind::Invert => {
+                out.invert = !out.invert;
+            }
+            EffectKind::Blur => {
+                let r = (5.0 * inten).round().clamp(1.0, 14.0) as u32;
+                out.blur_radius = out.blur_radius.max(r);
+            }
+            EffectKind::RgbSplit => {
+                let s = (7.0 * inten).round().clamp(2.0, 24.0) as i32;
+                out.rgb_split_px = out.rgb_split_px.max(s);
+            }
         }
     }
     out
+}
+
+/// Apply live pixel effects (Grayscale, Invert Colors, RGB Split, Blur) to an RGBA preview frame.
+pub fn apply_pixel_effects_preview(
+    src_rgba: &[u8],
+    width: usize,
+    height: usize,
+    fx: &EvaluatedEffectsPreview,
+) -> Vec<u8> {
+    let expected = width.saturating_mul(height).saturating_mul(4);
+    if width == 0 || height == 0 || src_rgba.len() < expected {
+        return src_rgba.to_vec();
+    }
+    let mut buf = src_rgba[..expected].to_vec();
+
+    // 1) Grayscale
+    if fx.grayscale > 0.005 {
+        let amt = fx.grayscale.clamp(0.0, 1.0);
+        let inv = 1.0 - amt;
+        for px in buf.chunks_exact_mut(4) {
+            let r = px[0] as f32;
+            let g = px[1] as f32;
+            let b = px[2] as f32;
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            px[0] = (r * inv + luma * amt).round().clamp(0.0, 255.0) as u8;
+            px[1] = (g * inv + luma * amt).round().clamp(0.0, 255.0) as u8;
+            px[2] = (b * inv + luma * amt).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    // 2) Invert Colors
+    if fx.invert {
+        for px in buf.chunks_exact_mut(4) {
+            px[0] = 255 - px[0];
+            px[1] = 255 - px[1];
+            px[2] = 255 - px[2];
+        }
+    }
+
+    // 3) RGB Split (chromatic aberration shift matching FFmpeg rgbashift)
+    if fx.rgb_split_px > 0 {
+        let shift = fx.rgb_split_px;
+        let vshift = (shift / 2).max(1);
+        let src = buf.clone();
+        let wi = width as i32;
+        let hi = height as i32;
+        for y in 0..height {
+            let yi = y as i32;
+            let ry = (yi - vshift).clamp(0, hi - 1) as usize;
+            let row_out = y * width * 4;
+            let row_r = ry * width * 4;
+            let row_b = y * width * 4;
+            for x in 0..width {
+                let xi = x as i32;
+                let rx = (xi - shift).clamp(0, wi - 1) as usize;
+                let bx = (xi + shift).clamp(0, wi - 1) as usize;
+                let o = row_out + x * 4;
+                buf[o] = src[row_r + rx * 4];
+                buf[o + 2] = src[row_b + bx * 4 + 2];
+            }
+        }
+    }
+
+    // 4) Fast O(W*H) separable 2-pass box blur
+    if fx.blur_radius > 0 {
+        let r = fx.blur_radius.min(14) as i32;
+        let win = (2 * r + 1) as u32;
+        let mut tmp = vec![0u8; expected];
+        let wi = width as i32;
+        let hi = height as i32;
+
+        // Horizontal pass
+        for y in 0..height {
+            let row = y * width * 4;
+            let mut sr = 0u32;
+            let mut sg = 0u32;
+            let mut sb = 0u32;
+            for dx in -r..=r {
+                let sx = dx.clamp(0, wi - 1) as usize;
+                let o = row + sx * 4;
+                sr += buf[o] as u32;
+                sg += buf[o + 1] as u32;
+                sb += buf[o + 2] as u32;
+            }
+            for x in 0..width {
+                let o = row + x * 4;
+                tmp[o] = (sr / win) as u8;
+                tmp[o + 1] = (sg / win) as u8;
+                tmp[o + 2] = (sb / win) as u8;
+                tmp[o + 3] = buf[o + 3];
+
+                let old_x = (x as i32 - r).clamp(0, wi - 1) as usize;
+                let new_x = (x as i32 + r + 1).clamp(0, wi - 1) as usize;
+                let oo = row + old_x * 4;
+                let no = row + new_x * 4;
+                sr = sr + buf[no] as u32 - buf[oo] as u32;
+                sg = sg + buf[no + 1] as u32 - buf[oo + 1] as u32;
+                sb = sb + buf[no + 2] as u32 - buf[oo + 2] as u32;
+            }
+        }
+
+        // Vertical pass
+        for x in 0..width {
+            let mut sr = 0u32;
+            let mut sg = 0u32;
+            let mut sb = 0u32;
+            for dy in -r..=r {
+                let sy = dy.clamp(0, hi - 1) as usize;
+                let o = (sy * width + x) * 4;
+                sr += tmp[o] as u32;
+                sg += tmp[o + 1] as u32;
+                sb += tmp[o + 2] as u32;
+            }
+            for y in 0..height {
+                let o = (y * width + x) * 4;
+                buf[o] = (sr / win) as u8;
+                buf[o + 1] = (sg / win) as u8;
+                buf[o + 2] = (sb / win) as u8;
+                buf[o + 3] = tmp[o + 3];
+
+                let old_y = (y as i32 - r).clamp(0, hi - 1) as usize;
+                let new_y = (y as i32 + r + 1).clamp(0, hi - 1) as usize;
+                let oo = (old_y * width + x) * 4;
+                let no = (new_y * width + x) * 4;
+                sr = sr + tmp[no] as u32 - tmp[oo] as u32;
+                sg = sg + tmp[no + 1] as u32 - tmp[oo + 1] as u32;
+                sb = sb + tmp[no + 2] as u32 - tmp[oo + 2] as u32;
+            }
+        }
+    }
+
+    buf
 }
 
 /// Compile all enabled `VideoEffect`s overlapping `[clip_start, clip_end]` into universal built-in
@@ -310,8 +477,10 @@ pub fn compile_effects_ffmpeg_filters(
                 ));
             }
             EffectKind::Invert => {
+                // Convert to RGBA before negate so full-range RGB inversion is exact across
+                // YUV, paletted GIF, and alpha-bearing formats without inverting alpha.
                 filters.push(format!(
-                    "negate=enable='between(t,{rs:.4},{re:.4})'"
+                    "format=rgba,negate=negate_alpha=0:enable='between(t,{rs:.4},{re:.4})'"
                 ));
             }
             EffectKind::Blur => {
@@ -355,5 +524,19 @@ mod tests {
         assert!(filters.len() >= 5);
         assert!(filters[0].contains("crop="));
         assert!(filters[1].contains("drawbox="));
+
+        // Invert Colors live preview pixel shader + FFmpeg filter
+        let mut inv = VideoEffect::new(3, EffectKind::Invert, 0.5, 4.0);
+        inv.end_secs = 2.0;
+        let eval_inv = evaluate_effects_preview(&[inv.clone()], 1.0);
+        assert!(eval_inv.invert);
+        assert!(eval_inv.has_pixel_fx());
+        let src = vec![240u8, 20, 10, 255, 0, 255, 128, 255];
+        let dst = apply_pixel_effects_preview(&src, 2, 1, &eval_inv);
+        assert_eq!(&dst[0..4], &[15, 235, 245, 255]);
+        assert_eq!(&dst[4..8], &[255, 0, 127, 255]);
+        let inv_filters = compile_effects_ffmpeg_filters(&[inv], 0.0, 4.0, 1.0, 640, 360);
+        assert_eq!(inv_filters.len(), 1);
+        assert!(inv_filters[0].contains("negate=negate_alpha=0:enable='between(t,"));
     }
 }

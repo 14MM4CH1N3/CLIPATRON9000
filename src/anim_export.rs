@@ -767,6 +767,10 @@ fn build_anim_video_graph(
                 }
                 if !is_image_seq && speed_changed {
                     f.push(format!("setpts=(PTS-STARTPTS)/{speed:.6}"));
+                } else if !is_image_seq
+                    && !crate::media::is_animated_image_codec(&sl0.seg.media.video_codec)
+                {
+                    f.push("setpts=PTS-STARTPTS".to_string());
                 }
                 f.push(format!("fps={fps:.4}"));
                 f.push(crop_then_resize);

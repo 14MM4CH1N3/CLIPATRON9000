@@ -880,6 +880,8 @@ pub struct VideoPlayer {
     selected_subtitle_track: Option<usize>,
 
     texture: Option<TextureHandle>,
+    displayed_frame: Option<DecodedFrame>,
+    displayed_frame_seq: u64,
     session: Option<PlaybackSession>,
     session_desynced_by_step: bool,
 
@@ -937,6 +939,8 @@ impl VideoPlayer {
             clip_bounds: None,
             selected_subtitle_track: None,
             texture: None,
+            displayed_frame: None,
+            displayed_frame_seq: 0,
             session: None,
             session_desynced_by_step: false,
             frame_history: VecDeque::with_capacity(FRAME_HISTORY_LIMIT + 1),
@@ -1036,6 +1040,12 @@ impl VideoPlayer {
 
     pub fn texture(&self) -> Option<&TextureHandle> {
         self.texture.as_ref()
+    }
+
+    pub fn displayed_frame(&self) -> Option<(&DecodedFrame, u64)> {
+        self.displayed_frame
+            .as_ref()
+            .map(|f| (f, self.displayed_frame_seq))
     }
 
     pub fn hover_texture(&self) -> Option<&TextureHandle> {
@@ -1154,6 +1164,8 @@ impl VideoPlayer {
         self.selected_audio_track = None;
         self.selected_subtitle_track = None;
         self.texture = None;
+        self.displayed_frame = None;
+        self.displayed_frame_seq = self.displayed_frame_seq.wrapping_add(1);
         self.hover_texture = None;
         self.hover_last_bucket = None;
         self.hover_cache.clear();
@@ -1765,6 +1777,8 @@ impl VideoPlayer {
     }
 
     fn upload_frame(&mut self, ctx: &egui::Context, frame: &DecodedFrame) {
+        self.displayed_frame = Some(frame.clone());
+        self.displayed_frame_seq = self.displayed_frame_seq.wrapping_add(1);
         let image = ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
         match &mut self.texture {
             Some(tex) => tex.set(image, TextureOptions::LINEAR),

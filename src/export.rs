@@ -1088,6 +1088,11 @@ pub(crate) fn prepare_visual_layers(
             window: Option<(f64, f64)>,
             overlay: ImageOverlay,
         },
+        KeyframedVideo {
+            window: Option<(f64, f64)>,
+            phase_secs: f64,
+            overlay: ImageOverlay,
+        },
         Video {
             window: Option<(f64, f64)>,
             phase_secs: f64,
@@ -1097,7 +1102,9 @@ pub(crate) fn prepare_visual_layers(
 
     let mut specs: Vec<LayerSpec> = Vec::new();
     for ov in overlays {
-        if !ov.enabled || ov.opacity <= 0.005 {
+        if !ov.enabled
+            || (ov.opacity <= 0.005 && ov.keyframes.iter().all(|k| k.opacity <= 0.005))
+        {
             continue;
         }
         let window = if ov.has_custom_timing() {
@@ -1129,11 +1136,19 @@ pub(crate) fn prepare_visual_layers(
             } else {
                 0.0
             };
-            specs.push(LayerSpec::Video {
-                window,
-                phase_secs,
-                overlay: ov.clone(),
-            });
+            if ov.has_motion_animation() {
+                specs.push(LayerSpec::KeyframedVideo {
+                    window,
+                    phase_secs,
+                    overlay: ov.clone(),
+                });
+            } else {
+                specs.push(LayerSpec::Video {
+                    window,
+                    phase_secs,
+                    overlay: ov.clone(),
+                });
+            }
             continue;
         }
 
@@ -1249,6 +1264,35 @@ pub(crate) fn prepare_visual_layers(
                     clip_start_secs,
                     clip_end_secs,
                     speed,
+                    &path,
+                )
+                .map_err(ExportError::Message)?;
+                overlay_layers.push(TimedOverlayLayer {
+                    path,
+                    kind: OverlayLayerKind::AnimatedApng {
+                        loop_playback: false,
+                    },
+                    x: box_x,
+                    y: box_y,
+                    enable_window: window,
+                    anim_fps: kf_fps.clamp(1.0, 60.0),
+                });
+            }
+            LayerSpec::KeyframedVideo {
+                window,
+                phase_secs,
+                overlay,
+            } => {
+                let _ = fs::create_dir_all(work_dir);
+                let path = work_dir.join(format!("overlay_kf_vid_{idx}.apng"));
+                let (box_x, box_y, kf_fps) = crate::overlay::render_keyframed_video_overlay_apng(
+                    &overlay,
+                    out_w,
+                    out_h,
+                    clip_start_secs,
+                    clip_end_secs,
+                    speed,
+                    phase_secs,
                     &path,
                 )
                 .map_err(ExportError::Message)?;
@@ -2243,7 +2287,7 @@ fn build_ffmpeg_command(
                     f.push(sub_filter);
                     if speed_changed {
                         f.push(format!("setpts=(PTS-STARTPTS)/{speed:.6}"));
-                    } else if sl0.local_start > 0.0001 {
+                    } else {
                         f.push("setpts=PTS-STARTPTS".to_string());
                     }
                     if let Some(scale) = &scale_opt {
@@ -2263,6 +2307,8 @@ fn build_ffmpeg_command(
                     }
                     if speed_changed {
                         f.push(format!("setpts=(PTS-STARTPTS)/{speed:.6}"));
+                    } else if !anim_filter_trim {
+                        f.push("setpts=PTS-STARTPTS".to_string());
                     }
                     if let Some(scale) = &scale_opt {
                         f.push(scale.clone());
@@ -4236,5 +4282,149 @@ mod tests {
         let p_clip2 = sample_mid(1.1);
         assert!(p_clip1[1] > 100 && p_clip1[0] < 60, "Clip 1 trimmed portion should be GREEN, got {p_clip1:?}");
         assert!(p_clip2[0] > 180 && p_clip2[1] > 180 && p_clip2[2] < 60, "Clip 2 trimmed portion should be YELLOW, got {p_clip2:?}");
+    }
+
+    #[test]
+    fn exports_invert_fx_and_timed_transform_on_video_overlay() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base_mp4 = dir.path().join("base_red.mp4");
+        let ov_mp4 = dir.path().join("ov_green.mp4");
+        let out_mp4 = dir.path().join("out_inv_vidov.mp4");
+
+        // Solid red 2.0s base video
+        let st1 = crate::platform::tool_command("ffmpeg")
+            .args([
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=red:s=240x160:d=2.0:r=15",
+                "-c:v", "mpeg4", "-q:v", "2", "-pix_fmt", "yuv420p",
+            ])
+            .arg(&base_mp4)
+            .status()
+            .expect("gen base");
+        assert!(st1.success());
+
+        // Solid bright green 2.0s video overlay
+        let st2 = crate::platform::tool_command("ffmpeg")
+            .args([
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=lime:s=80x80:d=2.0:r=15",
+                "-c:v", "mpeg4", "-q:v", "2", "-pix_fmt", "yuv420p",
+            ])
+            .arg(&ov_mp4)
+            .status()
+            .expect("gen ov");
+        assert!(st2.success());
+
+        let base_media = probe_media(&base_mp4, None, None, false).expect("probe base");
+        let avail = AvailableEncoders::detect();
+
+        let mut ov = crate::overlay::ImageOverlay::load_from_path(1, ov_mp4).expect("load vid ov");
+        assert!(ov.is_video);
+        ov.scale = 0.25;
+        // Stack timed Move (left -> right) AND timed Rotate (0° -> 180°) on the video overlay!
+        ov.apply_timed_transform(
+            crate::overlay::OverlayTransformKind::Move,
+            0.0,
+            1.6,
+            0.18,
+            0.5,
+            0.82,
+            0.5,
+            0.0,
+            2.0,
+        );
+        ov.apply_timed_transform(
+            crate::overlay::OverlayTransformKind::Rotate,
+            0.2,
+            1.4,
+            0.0,
+            0.0,
+            180.0,
+            0.0,
+            0.0,
+            2.0,
+        );
+        assert!(ov.has_motion_animation());
+
+        // Invert Colors FX active ONLY from 0.8s to 1.8s
+        let mut inv_fx = crate::effects::VideoEffect::new(1, crate::effects::EffectKind::Invert, 0.8, 2.0);
+        inv_fx.end_secs = 1.8;
+
+        let req = ExportRequest {
+            media: base_media,
+            segments: Vec::new(),
+            output_path: out_mp4,
+            start_secs: 0.0,
+            end_secs: 2.0,
+            speed: 1.0,
+            codec: CodecPreset::H264,
+            advanced: AdvancedExportSettings::from_preset(
+                CodecPreset::H264,
+                QualityPreset::Medium,
+                &avail,
+            ),
+            resolution: ResolutionPreset::Original,
+            aspect_ratio: AspectRatioMode::Original,
+            custom_aspect: None,
+            aspect_fit: AspectFitMode::Crop,
+            custom_width: None,
+            custom_height: None,
+            audio_track: None,
+            source_audio: SourceAudioSettings::default(),
+            external_audios: Vec::new(),
+            subtitle_track: None,
+            caption: CaptionConfig::default(),
+            overlays: vec![ov],
+            effects: vec![inv_fx],
+            web_optimize: false,
+            target_size_mb: None,
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let noop = |_: ExportEvent| {};
+        let (path, bytes) =
+            run_export_sync(&req, &avail, dir.path(), &cancel, &noop).expect("export inv + vidov");
+        assert!(bytes > 500);
+
+        let grab = |ts: f64| -> image::RgbaImage {
+            let out = crate::platform::tool_command("ffmpeg")
+                .args(["-v", "error", "-nostdin", "-ss", &format!("{ts:.2}"), "-i"])
+                .arg(&path)
+                .args(["-frames:v", "1", "-c:v", "png", "-f", "image2pipe", "pipe:1"])
+                .output()
+                .expect("extract");
+            assert!(out.status.success());
+            image::load_from_memory(&out.stdout).expect("decode").to_rgba8()
+        };
+
+        // At t=0.2s: background corner (10,10) is NOT inverted -> RED; green video overlay is on LEFT
+        let f_early = grab(0.2);
+        let bg_early = f_early.get_pixel(10, 10);
+        assert!(
+            bg_early[0] > 180 && bg_early[1] < 60 && bg_early[2] < 60,
+            "background before Invert FX should be RED, got {:?}",
+            bg_early.0
+        );
+        let left_early = f_early.get_pixel((f_early.width() as f32 * 0.25) as u32, f_early.height() / 2);
+        assert!(
+            left_early[1] > 170 && left_early[0] < 80,
+            "animated video overlay should be on LEFT at t=0.2s, got {:?}",
+            left_early.0
+        );
+
+        // At t=1.5s: background corner (10,10) IS inverted -> CYAN; green video overlay has moved to RIGHT!
+        let f_late = grab(1.5);
+        let bg_late = f_late.get_pixel(10, 10);
+        assert!(
+            bg_late[0] < 60 && bg_late[1] > 180 && bg_late[2] > 180,
+            "background during Invert FX should be CYAN, got {:?}",
+            bg_late.0
+        );
+        let right_late = f_late.get_pixel((f_late.width() as f32 * 0.78) as u32, f_late.height() / 2);
+        assert!(
+            right_late[1] > 170 && right_late[0] < 80,
+            "animated video overlay should have moved to RIGHT at t=1.5s, got {:?}",
+            right_late.0
+        );
     }
 }
