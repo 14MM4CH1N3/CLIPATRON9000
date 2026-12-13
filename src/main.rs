@@ -1,4 +1,5 @@
 mod app;
+mod caption;
 mod export;
 mod loader;
 mod media;

@@ -1,0 +1,817 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use ab_glyph::{point, Font, FontVec, GlyphId, PxScale, ScaleFont};
+use image::{Rgba, RgbaImage};
+
+const FONT_CONDENSED_BOLD: &[u8] = include_bytes!("../assets/fonts/NotoSans-CondensedBold.ttf");
+const FONT_IMPACT_BLACK: &[u8] = include_bytes!("../assets/fonts/NotoSans-CondensedBlack.ttf");
+const FONT_MODERN_BOLD: &[u8] = include_bytes!("../assets/fonts/NotoSans-Bold.ttf");
+const FONT_CLASSIC_SERIF: &[u8] = include_bytes!("../assets/fonts/Caladea-Bold.ttf");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CaptionMode {
+    Off,
+    AboveContent,
+    OnContent,
+}
+
+impl CaptionMode {
+    pub const ALL: [CaptionMode; 3] = [
+        CaptionMode::Off,
+        CaptionMode::AboveContent,
+        CaptionMode::OnContent,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CaptionMode::Off => "Off",
+            CaptionMode::AboveContent => "Caption Above",
+            CaptionMode::OnContent => "Meme On Video",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BuiltinFont {
+    CondensedBold,
+    ImpactBlack,
+    ModernBold,
+    ClassicSerif,
+}
+
+impl BuiltinFont {
+    pub const ALL: [BuiltinFont; 4] = [
+        BuiltinFont::CondensedBold,
+        BuiltinFont::ImpactBlack,
+        BuiltinFont::ModernBold,
+        BuiltinFont::ClassicSerif,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BuiltinFont::CondensedBold => "Caption Condensed Bold (Built-in)",
+            BuiltinFont::ImpactBlack => "Meme Impact Black (Built-in)",
+            BuiltinFont::ModernBold => "Modern Sans Bold (Built-in)",
+            BuiltinFont::ClassicSerif => "Classic Serif Bold (Built-in)",
+        }
+    }
+
+    pub fn bytes(self) -> &'static [u8] {
+        match self {
+            BuiltinFont::CondensedBold => FONT_CONDENSED_BOLD,
+            BuiltinFont::ImpactBlack => FONT_IMPACT_BLACK,
+            BuiltinFont::ModernBold => FONT_MODERN_BOLD,
+            BuiltinFont::ClassicSerif => FONT_CLASSIC_SERIF,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum FontChoice {
+    Builtin(BuiltinFont),
+    System { name: String, path: PathBuf },
+}
+
+impl FontChoice {
+    pub fn label(&self) -> String {
+        match self {
+            FontChoice::Builtin(b) => b.label().to_string(),
+            FontChoice::System { name, .. } => name.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CaptionConfig {
+    pub mode: CaptionMode,
+    pub caption_text: String,
+    pub top_text: String,
+    pub bottom_text: String,
+    pub uppercase: bool,
+    pub font: FontChoice,
+    pub size_scale: f32,
+    pub text_color: [u8; 3],
+    pub banner_bg_color: [u8; 3],
+    pub outline_enabled: bool,
+    pub outline_thickness: f32,
+    pub outline_color: [u8; 3],
+}
+
+impl Default for CaptionConfig {
+    fn default() -> Self {
+        Self {
+            mode: CaptionMode::Off,
+            caption_text: String::new(),
+            top_text: String::new(),
+            bottom_text: String::new(),
+            uppercase: false,
+            font: FontChoice::Builtin(BuiltinFont::CondensedBold),
+            size_scale: 1.0,
+            text_color: [16, 16, 16],
+            banner_bg_color: [255, 255, 255],
+            outline_enabled: false,
+            outline_thickness: 1.0,
+            outline_color: [0, 0, 0],
+        }
+    }
+}
+
+impl CaptionConfig {
+    /// Apply sensible meme defaults when switching between AboveContent and OnContent.
+    pub fn switch_mode(&mut self, new_mode: CaptionMode) {
+        if self.mode == new_mode {
+            return;
+        }
+        let prev = self.mode;
+        self.mode = new_mode;
+
+        match new_mode {
+            CaptionMode::AboveContent => {
+                // Carry text over if switching from OnContent and caption_text is empty
+                if prev == CaptionMode::OnContent && self.caption_text.trim().is_empty() {
+                    let combined = [self.top_text.trim(), self.bottom_text.trim()]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !combined.is_empty() {
+                        self.caption_text = combined;
+                    }
+                }
+                self.font = FontChoice::Builtin(BuiltinFont::CondensedBold);
+                self.text_color = [16, 16, 16];
+                self.banner_bg_color = [255, 255, 255];
+                self.outline_enabled = false;
+                self.uppercase = false;
+            }
+            CaptionMode::OnContent => {
+                if prev == CaptionMode::AboveContent
+                    && self.top_text.trim().is_empty()
+                    && self.bottom_text.trim().is_empty()
+                    && !self.caption_text.trim().is_empty()
+                {
+                    self.top_text = self.caption_text.clone();
+                }
+                self.font = FontChoice::Builtin(BuiltinFont::ImpactBlack);
+                self.text_color = [255, 255, 255];
+                self.outline_color = [0, 0, 0];
+                self.outline_enabled = true;
+                self.outline_thickness = 1.0;
+                self.uppercase = true;
+            }
+            CaptionMode::Off => {}
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        match self.mode {
+            CaptionMode::Off => false,
+            CaptionMode::AboveContent => !self.caption_text.trim().is_empty(),
+            CaptionMode::OnContent => {
+                !self.top_text.trim().is_empty() || !self.bottom_text.trim().is_empty()
+            }
+        }
+    }
+
+    /// Stable hash for dirty-checking live preview re-renders.
+    pub fn render_key(&self, video_w: u32, video_h: u32) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.mode.hash(&mut h);
+        self.caption_text.hash(&mut h);
+        self.top_text.hash(&mut h);
+        self.bottom_text.hash(&mut h);
+        self.uppercase.hash(&mut h);
+        self.font.hash(&mut h);
+        self.size_scale.to_bits().hash(&mut h);
+        self.text_color.hash(&mut h);
+        self.banner_bg_color.hash(&mut h);
+        self.outline_enabled.hash(&mut h);
+        self.outline_thickness.to_bits().hash(&mut h);
+        self.outline_color.hash(&mut h);
+        video_w.hash(&mut h);
+        video_h.hash(&mut h);
+        h.finish()
+    }
+}
+
+pub struct FontCatalog {
+    system_fonts: Vec<FontChoice>,
+    cache: HashMap<FontChoice, Arc<FontVec>>,
+}
+
+impl FontCatalog {
+    pub fn discover() -> Self {
+        let system_fonts = scan_system_fonts();
+        Self {
+            system_fonts,
+            cache: HashMap::new(),
+        }
+    }
+
+    pub fn system_fonts(&self) -> &[FontChoice] {
+        &self.system_fonts
+    }
+
+    pub fn resolve_font(&mut self, choice: &FontChoice) -> Arc<FontVec> {
+        if let Some(cached) = self.cache.get(choice) {
+            return Arc::clone(cached);
+        }
+
+        let loaded = load_font_choice(choice).unwrap_or_else(|| {
+            Arc::new(
+                FontVec::try_from_vec(FONT_CONDENSED_BOLD.to_vec())
+                    .expect("built-in fallback font must be valid"),
+            )
+        });
+        self.cache.insert(choice.clone(), Arc::clone(&loaded));
+        loaded
+    }
+}
+
+pub fn load_font_choice(choice: &FontChoice) -> Option<Arc<FontVec>> {
+    match choice {
+        FontChoice::Builtin(b) => FontVec::try_from_vec(b.bytes().to_vec()).ok().map(Arc::new),
+        FontChoice::System { path, .. } => {
+            let bytes = fs::read(path).ok()?;
+            FontVec::try_from_vec(bytes).ok().map(Arc::new)
+        }
+    }
+}
+
+fn scan_system_fonts() -> Vec<FontChoice> {
+    let mut roots = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        roots.push(PathBuf::from("/usr/share/fonts"));
+        roots.push(PathBuf::from("/usr/local/share/fonts"));
+        if let Some(home) = std::env::var_os("HOME") {
+            roots.push(PathBuf::from(&home).join(".local/share/fonts"));
+            roots.push(PathBuf::from(home).join(".fonts"));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        roots.push(PathBuf::from(r"C:\Windows\Fonts"));
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            roots.push(PathBuf::from(local).join(r"Microsoft\Windows\Fonts"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        roots.push(PathBuf::from("/System/Library/Fonts"));
+        roots.push(PathBuf::from("/Library/Fonts"));
+        if let Some(home) = std::env::var_os("HOME") {
+            roots.push(PathBuf::from(home).join("Library/Fonts"));
+        }
+    }
+
+    let mut seen_names = HashSet::new();
+    let mut found = Vec::new();
+    for root in roots {
+        collect_fonts_recursive(&root, 0, 4, &mut seen_names, &mut found);
+    }
+    found.sort_by_key(|f| f.label().to_ascii_lowercase());
+    found
+}
+
+fn collect_fonts_recursive(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    seen_names: &mut HashSet<String>,
+    out: &mut Vec<FontChoice>,
+) {
+    if depth > max_depth || !dir.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_fonts_recursive(&path, depth + 1, max_depth, seen_names, out);
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !matches!(ext.to_ascii_lowercase().as_str(), "ttf" | "otf") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        // Skip bitmap/color emoji & symbol-only fallback fonts that don't render Latin text cleanly
+        let lower = stem.to_ascii_lowercase();
+        if lower.contains("emoji") || lower.contains("colrv1") || lower.contains("symbola") {
+            continue;
+        }
+        let nice_name = stem.replace('_', " ");
+        if seen_names.insert(nice_name.to_ascii_lowercase()) {
+            out.push(FontChoice::System {
+                name: nice_name,
+                path,
+            });
+        }
+    }
+}
+
+pub struct RenderedCaption {
+    pub mode: CaptionMode,
+    pub image: RgbaImage,
+    pub font_px: f32,
+}
+
+/// Compute the dynamically scaled base font pixel size for a target video resolution.
+pub fn compute_dynamic_font_px(video_w: u32, video_h: u32, size_scale: f32) -> f32 {
+    let w = video_w.max(64) as f32;
+    let h = video_h.max(64) as f32;
+    let base = (w * 0.082).min(h * 0.125).max(18.0);
+    (base * size_scale.clamp(0.4, 2.5)).clamp(14.0, 320.0)
+}
+
+/// Render the caption banner (`AboveContent`) or full-frame transparent meme overlay (`OnContent`).
+/// Both the live preview viewport and FFmpeg export call this exact function for 1:1 visual parity.
+pub fn render_caption_image(
+    config: &CaptionConfig,
+    font: &FontVec,
+    video_w: u32,
+    video_h: u32,
+) -> Option<RenderedCaption> {
+    if !config.is_active() || video_w < 16 || video_h < 16 {
+        return None;
+    }
+
+    let max_text_w = (video_w as f32 * 0.90).max(24.0);
+    let desired_px = compute_dynamic_font_px(video_w, video_h, config.size_scale);
+
+    match config.mode {
+        CaptionMode::Off => None,
+        CaptionMode::AboveContent => {
+            let text = apply_case(&config.caption_text, config.uppercase);
+            let (font_px, lines) = fit_wrapped_lines(font, &text, desired_px, max_text_w, None);
+            if lines.is_empty() {
+                return None;
+            }
+
+            let stroke_px = if config.outline_enabled {
+                ((font_px * 0.065 * config.outline_thickness.clamp(0.3, 2.5)).round() as i32)
+                    .clamp(1, 24)
+            } else {
+                0
+            };
+
+            let scaled = font.as_scaled(PxScale::from(font_px));
+            let ascent = scaled.ascent();
+            let descent = scaled.descent();
+            let line_h = (ascent - descent + scaled.line_gap()).max(font_px * 1.12);
+            let pad_y = (font_px * 0.38).max(10.0) + stroke_px as f32;
+            let raw_h = (pad_y * 2.0 + line_h * lines.len() as f32).ceil() as u32;
+            // Ensure even height so FFmpeg yuv420p vstack never fails on odd dimensions
+            let banner_h = ((raw_h + 1) & !1).max(2);
+
+            let w = video_w as usize;
+            let h = banner_h as usize;
+            let mut fill_alpha = vec![0u8; w * h];
+
+            let block_h = line_h * lines.len() as f32;
+            let start_y = ((banner_h as f32 - block_h) * 0.5).max(pad_y * 0.5);
+
+            for (idx, line) in lines.iter().enumerate() {
+                let line_w = measure_line_width(font, font_px, line);
+                let x = ((video_w as f32 - line_w) * 0.5).max(4.0);
+                let baseline_y = start_y + idx as f32 * line_h + ascent;
+                rasterize_line_into_mask(font, font_px, line, x, baseline_y, w, h, &mut fill_alpha);
+            }
+
+            let outline_alpha = if stroke_px > 0 {
+                Some(dilate_alpha_disk(&fill_alpha, w, h, stroke_px))
+            } else {
+                None
+            };
+
+            let bg = config.banner_bg_color;
+            let mut img = RgbaImage::from_pixel(video_w, banner_h, Rgba([bg[0], bg[1], bg[2], 255]));
+            composite_text_onto_image(
+                &mut img,
+                &fill_alpha,
+                outline_alpha.as_deref(),
+                config.text_color,
+                config.outline_color,
+                true,
+            );
+
+            Some(RenderedCaption {
+                mode: CaptionMode::AboveContent,
+                image: img,
+                font_px,
+            })
+        }
+        CaptionMode::OnContent => {
+            let top_clean = apply_case(&config.top_text, config.uppercase);
+            let bottom_clean = apply_case(&config.bottom_text, config.uppercase);
+            let has_top = !top_clean.trim().is_empty();
+            let has_bottom = !bottom_clean.trim().is_empty();
+            if !has_top && !has_bottom {
+                return None;
+            }
+
+            let max_block_h = if has_top && has_bottom {
+                Some(video_h as f32 * 0.43)
+            } else {
+                Some(video_h as f32 * 0.85)
+            };
+
+            let (top_px, top_lines) = if has_top {
+                fit_wrapped_lines(font, &top_clean, desired_px, max_text_w, max_block_h)
+            } else {
+                (desired_px, Vec::new())
+            };
+            let (bottom_px, bottom_lines) = if has_bottom {
+                fit_wrapped_lines(font, &bottom_clean, desired_px, max_text_w, max_block_h)
+            } else {
+                (desired_px, Vec::new())
+            };
+
+            let effective_px = match (has_top, has_bottom) {
+                (true, true) => top_px.min(bottom_px),
+                (true, false) => top_px,
+                (false, true) => bottom_px,
+                (false, false) => desired_px,
+            };
+
+            let stroke_px = if config.outline_enabled {
+                ((effective_px * 0.075 * config.outline_thickness.clamp(0.3, 2.5)).round() as i32)
+                    .clamp(1, 28)
+            } else {
+                0
+            };
+
+            let w = video_w as usize;
+            let h = video_h as usize;
+            let mut fill_alpha = vec![0u8; w * h];
+            let margin_y = (video_h as f32 * 0.035).max(8.0) + stroke_px as f32;
+
+            if !top_lines.is_empty() {
+                let scaled = font.as_scaled(PxScale::from(top_px));
+                let ascent = scaled.ascent();
+                let line_h = (ascent - scaled.descent() + scaled.line_gap()).max(top_px * 1.12);
+                for (idx, line) in top_lines.iter().enumerate() {
+                    let line_w = measure_line_width(font, top_px, line);
+                    let x = ((video_w as f32 - line_w) * 0.5).max(4.0);
+                    let baseline_y = margin_y + idx as f32 * line_h + ascent;
+                    rasterize_line_into_mask(font, top_px, line, x, baseline_y, w, h, &mut fill_alpha);
+                }
+            }
+
+            if !bottom_lines.is_empty() {
+                let scaled = font.as_scaled(PxScale::from(bottom_px));
+                let ascent = scaled.ascent();
+                let line_h =
+                    (ascent - scaled.descent() + scaled.line_gap()).max(bottom_px * 1.12);
+                let block_h = line_h * bottom_lines.len() as f32;
+                let start_y = (video_h as f32 - margin_y - block_h).max(margin_y);
+                for (idx, line) in bottom_lines.iter().enumerate() {
+                    let line_w = measure_line_width(font, bottom_px, line);
+                    let x = ((video_w as f32 - line_w) * 0.5).max(4.0);
+                    let baseline_y = start_y + idx as f32 * line_h + ascent;
+                    rasterize_line_into_mask(
+                        font,
+                        bottom_px,
+                        line,
+                        x,
+                        baseline_y,
+                        w,
+                        h,
+                        &mut fill_alpha,
+                    );
+                }
+            }
+
+            let outline_alpha = if stroke_px > 0 {
+                Some(dilate_alpha_disk(&fill_alpha, w, h, stroke_px))
+            } else {
+                None
+            };
+
+            let mut img = RgbaImage::from_pixel(video_w, video_h, Rgba([0, 0, 0, 0]));
+            composite_text_onto_image(
+                &mut img,
+                &fill_alpha,
+                outline_alpha.as_deref(),
+                config.text_color,
+                config.outline_color,
+                false,
+            );
+
+            Some(RenderedCaption {
+                mode: CaptionMode::OnContent,
+                image: img,
+                font_px: effective_px,
+            })
+        }
+    }
+}
+
+fn apply_case(text: &str, uppercase: bool) -> String {
+    if uppercase {
+        text.to_uppercase()
+    } else {
+        text.to_string()
+    }
+}
+
+fn measure_line_width(font: &FontVec, font_px: f32, line: &str) -> f32 {
+    let scaled = font.as_scaled(PxScale::from(font_px));
+    let mut width = 0.0f32;
+    let mut prev: Option<GlyphId> = None;
+    for ch in line.chars() {
+        let gid = font.glyph_id(ch);
+        if let Some(p) = prev {
+            width += scaled.kern(p, gid);
+        }
+        width += scaled.h_advance(gid);
+        prev = Some(gid);
+    }
+    width
+}
+
+fn wrap_text(font: &FontVec, font_px: f32, text: &str, max_width: f32) -> (Vec<String>, f32) {
+    let mut lines = Vec::new();
+    let mut widest = 0.0f32;
+
+    for raw_para in text.lines() {
+        let trimmed = raw_para.trim();
+        if trimmed.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        for word in trimmed.split_whitespace() {
+            let candidate = if current.is_empty() {
+                word.to_string()
+            } else {
+                format!("{current} {word}")
+            };
+            let cand_w = measure_line_width(font, font_px, &candidate);
+            if cand_w <= max_width || current.is_empty() {
+                current = candidate;
+            } else {
+                let cur_w = measure_line_width(font, font_px, &current);
+                widest = widest.max(cur_w);
+                lines.push(current);
+                current = word.to_string();
+            }
+        }
+        if !current.is_empty() {
+            let cur_w = measure_line_width(font, font_px, &current);
+            widest = widest.max(cur_w);
+            lines.push(current);
+        }
+    }
+
+    // Trim leading/trailing empty lines
+    while lines.first().is_some_and(|l| l.is_empty()) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+
+    (lines, widest)
+}
+
+fn fit_wrapped_lines(
+    font: &FontVec,
+    text: &str,
+    desired_px: f32,
+    max_width: f32,
+    max_height: Option<f32>,
+) -> (f32, Vec<String>) {
+    let mut px = desired_px;
+    for _ in 0..8 {
+        let (lines, widest) = wrap_text(font, px, text, max_width);
+        if lines.is_empty() {
+            return (px, lines);
+        }
+        let mut needs_shrink = false;
+        let mut shrink_factor = 1.0f32;
+
+        if widest > max_width && widest > 1.0 {
+            shrink_factor = shrink_factor.min((max_width / widest) * 0.98);
+            needs_shrink = true;
+        }
+        if let Some(max_h) = max_height {
+            let scaled = font.as_scaled(PxScale::from(px));
+            let line_h = (scaled.ascent() - scaled.descent() + scaled.line_gap()).max(px * 1.12);
+            let total_h = line_h * lines.len() as f32;
+            if total_h > max_h && total_h > 1.0 {
+                shrink_factor = shrink_factor.min((max_h / total_h).sqrt().min(0.92));
+                needs_shrink = true;
+            }
+        }
+
+        if !needs_shrink || px <= 14.5 {
+            return (px, lines);
+        }
+        px = (px * shrink_factor).max(14.0);
+    }
+
+    let (lines, _) = wrap_text(font, px, text, max_width);
+    (px, lines)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_line_into_mask(
+    font: &FontVec,
+    font_px: f32,
+    line: &str,
+    start_x: f32,
+    baseline_y: f32,
+    width: usize,
+    height: usize,
+    mask: &mut [u8],
+) {
+    let scaled = font.as_scaled(PxScale::from(font_px));
+    let mut caret_x = start_x;
+    let mut prev: Option<GlyphId> = None;
+
+    for ch in line.chars() {
+        let gid = font.glyph_id(ch);
+        if let Some(p) = prev {
+            caret_x += scaled.kern(p, gid);
+        }
+        let glyph = gid.with_scale_and_position(PxScale::from(font_px), point(caret_x, baseline_y));
+        if let Some(outlined) = font.outline_glyph(glyph) {
+            let bounds = outlined.px_bounds();
+            let min_x = bounds.min.x.floor() as i32;
+            let min_y = bounds.min.y.floor() as i32;
+            outlined.draw(|gx, gy, cov| {
+                let px = min_x + gx as i32;
+                let py = min_y + gy as i32;
+                if px >= 0 && py >= 0 && (px as usize) < width && (py as usize) < height {
+                    let a = (cov.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let idx = (py as usize) * width + (px as usize);
+                    if a > mask[idx] {
+                        mask[idx] = a;
+                    }
+                }
+            });
+        }
+        caret_x += scaled.h_advance(gid);
+        prev = Some(gid);
+    }
+}
+
+/// Fast, smooth circular disk dilation over active mask pixels for crisp round outlines.
+fn dilate_alpha_disk(src: &[u8], width: usize, height: usize, radius: i32) -> Vec<u8> {
+    let mut dst = vec![0u8; src.len()];
+    let r = radius.max(1);
+    let r_f = r as f32;
+
+    // Precompute circular kernel with smooth 1px antialiased rim
+    let mut kernel: Vec<(i32, i32, f32)> = Vec::new();
+    for dy in -r..=r {
+        for dx in -r..=r {
+            let dist = ((dx * dx + dy * dy) as f32).sqrt();
+            if dist <= r_f + 0.5 {
+                let weight = (r_f + 0.5 - dist).clamp(0.0, 1.0);
+                if weight > 0.01 {
+                    kernel.push((dx, dy, weight));
+                }
+            }
+        }
+    }
+
+    let w_i = width as i32;
+    let h_i = height as i32;
+    for y in 0..height {
+        let row_off = y * width;
+        for x in 0..width {
+            let val = src[row_off + x];
+            if val == 0 {
+                continue;
+            }
+            let xi = x as i32;
+            let yi = y as i32;
+            for &(dx, dy, weight) in &kernel {
+                let nx = xi + dx;
+                let ny = yi + dy;
+                if nx >= 0 && ny >= 0 && nx < w_i && ny < h_i {
+                    let cand = (val as f32 * weight).round() as u8;
+                    let idx = (ny as usize) * width + (nx as usize);
+                    if cand > dst[idx] {
+                        dst[idx] = cand;
+                    }
+                }
+            }
+        }
+    }
+
+    dst
+}
+
+fn composite_text_onto_image(
+    img: &mut RgbaImage,
+    fill_alpha: &[u8],
+    outline_alpha: Option<&[u8]>,
+    text_rgb: [u8; 3],
+    outline_rgb: [u8; 3],
+    opaque_background: bool,
+) {
+    let w = img.width() as usize;
+    let h = img.height() as usize;
+    let raw = img.as_mut();
+
+    for i in 0..(w * h) {
+        let fa = fill_alpha[i] as f32 / 255.0;
+        let oa = outline_alpha.map(|o| o[i] as f32 / 255.0).unwrap_or(0.0);
+        if fa <= 0.0 && oa <= 0.0 {
+            continue;
+        }
+        let off = i * 4;
+        if opaque_background {
+            let mut r = raw[off] as f32;
+            let mut g = raw[off + 1] as f32;
+            let mut b = raw[off + 2] as f32;
+            if oa > 0.0 {
+                r = outline_rgb[0] as f32 * oa + r * (1.0 - oa);
+                g = outline_rgb[1] as f32 * oa + g * (1.0 - oa);
+                b = outline_rgb[2] as f32 * oa + b * (1.0 - oa);
+            }
+            if fa > 0.0 {
+                r = text_rgb[0] as f32 * fa + r * (1.0 - fa);
+                g = text_rgb[1] as f32 * fa + g * (1.0 - fa);
+                b = text_rgb[2] as f32 * fa + b * (1.0 - fa);
+            }
+            raw[off] = r.round().clamp(0.0, 255.0) as u8;
+            raw[off + 1] = g.round().clamp(0.0, 255.0) as u8;
+            raw[off + 2] = b.round().clamp(0.0, 255.0) as u8;
+            raw[off + 3] = 255;
+        } else {
+            // Porter-Duff "text over outline" onto transparent canvas (straight alpha output)
+            let out_a = fa + oa * (1.0 - fa);
+            if out_a > 0.001 {
+                let pr = text_rgb[0] as f32 * fa + outline_rgb[0] as f32 * oa * (1.0 - fa);
+                let pg = text_rgb[1] as f32 * fa + outline_rgb[1] as f32 * oa * (1.0 - fa);
+                let pb = text_rgb[2] as f32 * fa + outline_rgb[2] as f32 * oa * (1.0 - fa);
+                raw[off] = (pr / out_a).round().clamp(0.0, 255.0) as u8;
+                raw[off + 1] = (pg / out_a).round().clamp(0.0, 255.0) as u8;
+                raw[off + 2] = (pb / out_a).round().clamp(0.0, 255.0) as u8;
+                raw[off + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_above_content_banner_with_even_height_and_dynamic_scaling() {
+        let mut catalog = FontCatalog::discover();
+        let mut cfg = CaptionConfig::default();
+        cfg.switch_mode(CaptionMode::AboveContent);
+        cfg.caption_text = "When the Rust caption engine compiles on the first try".to_string();
+
+        let font = catalog.resolve_font(&cfg.font);
+        let small = render_caption_image(&cfg, &font, 480, 270).expect("small banner");
+        let large = render_caption_image(&cfg, &font, 1920, 1080).expect("large banner");
+
+        assert_eq!(small.image.width(), 480);
+        assert_eq!(large.image.width(), 1920);
+        assert_eq!(small.image.height() % 2, 0);
+        assert_eq!(large.image.height() % 2, 0);
+        assert!(large.font_px > small.font_px * 2.5);
+    }
+
+    #[test]
+    fn renders_on_content_meme_with_and_without_outline() {
+        let mut catalog = FontCatalog::discover();
+        let mut cfg = CaptionConfig::default();
+        cfg.switch_mode(CaptionMode::OnContent);
+        cfg.top_text = "TOP TEXT".to_string();
+        cfg.bottom_text = "BOTTOM TEXT".to_string();
+
+        let font = catalog.resolve_font(&cfg.font);
+        cfg.outline_enabled = false;
+        let no_outline = render_caption_image(&cfg, &font, 640, 360).expect("no outline");
+        cfg.outline_enabled = true;
+        let with_outline = render_caption_image(&cfg, &font, 640, 360).expect("with outline");
+
+        assert_eq!(with_outline.image.dimensions(), (640, 360));
+        let alpha_no: usize = no_outline.image.pixels().filter(|p| p[3] > 0).count();
+        let alpha_with: usize = with_outline.image.pixels().filter(|p| p[3] > 0).count();
+        assert!(alpha_no > 100);
+        assert!(
+            alpha_with > alpha_no,
+            "outline must expand opaque pixel coverage"
+        );
+    }
+}

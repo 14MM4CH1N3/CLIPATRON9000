@@ -10,6 +10,9 @@ use std::time::Duration;
 
 use eframe::egui;
 
+use crate::caption::{
+    load_font_choice, render_caption_image, BuiltinFont, CaptionConfig, CaptionMode, FontChoice,
+};
 use crate::media::MediaInfo;
 use crate::player::escape_ffmpeg_filter_path;
 
@@ -569,8 +572,45 @@ pub struct ExportRequest {
     pub custom_height: Option<u32>,
     pub audio_track: Option<usize>,
     pub subtitle_track: Option<usize>,
+    pub caption: CaptionConfig,
     pub web_optimize: bool,
     pub target_size_mb: Option<f64>,
+}
+
+/// Compute the exact even output dimensions of the video frame (before any AboveContent banner).
+pub fn compute_target_video_size(
+    src_w: u32,
+    src_h: u32,
+    preset: ResolutionPreset,
+    custom_w: Option<u32>,
+    custom_h: Option<u32>,
+) -> (u32, u32) {
+    let sw = src_w.max(2) as f64;
+    let sh = src_h.max(2) as f64;
+    let even = |v: f64| -> u32 { ((v.round() as u32).max(2)) & !1 };
+
+    match preset {
+        ResolutionPreset::Original => (even(sw), even(sh)),
+        ResolutionPreset::P1080 => (even(sw * (1080.0 / sh)), 1080),
+        ResolutionPreset::P720 => (even(sw * (720.0 / sh)), 720),
+        ResolutionPreset::P480 => (even(sw * (480.0 / sh)), 480),
+        ResolutionPreset::P360 => (even(sw * (360.0 / sh)), 360),
+        ResolutionPreset::Custom => match (
+            custom_w.filter(|&w| w >= 2),
+            custom_h.filter(|&h| h >= 2),
+        ) {
+            (Some(w), Some(h)) => (w & !1, h & !1),
+            (Some(w), None) => {
+                let ew = w & !1;
+                (ew, even(sh * (ew as f64 / sw)))
+            }
+            (None, Some(h)) => {
+                let eh = h & !1;
+                (even(sw * (eh as f64 / sh)), eh)
+            }
+            (None, None) => (even(sw), even(sh)),
+        },
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -751,6 +791,36 @@ fn run_export_sync(
 
     let supports_two_pass = matches!(video_encoder, "libx264" | "libvpx-vp9" | "libx265");
 
+    // Pre-render pure-Rust caption banner or transparent meme overlay PNG once if active
+    let caption_asset: Option<(PathBuf, CaptionMode, u32, u32)> = if req.caption.is_active() {
+        let _ = fs::create_dir_all(pass_log_dir);
+        let (out_w, out_h) = compute_target_video_size(
+            req.media.width,
+            req.media.height,
+            req.resolution,
+            req.custom_width,
+            req.custom_height,
+        );
+        let font = load_font_choice(&req.caption.font)
+            .or_else(|| load_font_choice(&FontChoice::Builtin(BuiltinFont::CondensedBold)))
+            .ok_or_else(|| ExportError::Message("Failed to load caption font.".to_string()))?;
+        if let Some(rendered) = render_caption_image(&req.caption, &font, out_w, out_h) {
+            let png_path = pass_log_dir.join("caption.png");
+            rendered
+                .image
+                .save(&png_path)
+                .map_err(|err| ExportError::Message(format!("Failed saving caption PNG: {err}")))?;
+            Some((png_path, rendered.mode, out_w, out_h))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let caption_ref = caption_asset
+        .as_ref()
+        .map(|(p, m, w, h)| (p.as_path(), *m, *w, *h));
+
     if let (Some(budget), true) = (budget, supports_two_pass) {
         let _ = fs::create_dir_all(pass_log_dir);
         let pass_prefix = pass_log_dir.join("ffmpeg2pass");
@@ -764,6 +834,7 @@ fn run_export_sync(
             speed,
             Some(budget),
             Some((1, &pass_prefix)),
+            caption_ref,
         );
         run_ffmpeg_with_progress(
             &mut pass1,
@@ -784,6 +855,7 @@ fn run_export_sync(
             speed,
             Some(budget),
             Some((2, &pass_prefix)),
+            caption_ref,
         );
         run_ffmpeg_with_progress(
             &mut pass2,
@@ -804,6 +876,7 @@ fn run_export_sync(
             speed,
             budget,
             None,
+            caption_ref,
         );
         run_ffmpeg_with_progress(
             &mut cmd,
@@ -824,6 +897,7 @@ fn run_export_sync(
     Ok((req.output_path.clone(), size_bytes))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_ffmpeg_command(
     req: &ExportRequest,
     avail: &AvailableEncoders,
@@ -832,6 +906,7 @@ fn build_ffmpeg_command(
     speed: f64,
     target_budget: Option<BitrateBudget>,
     two_pass: Option<(u8, &Path)>,
+    caption: Option<(&Path, CaptionMode, u32, u32)>,
 ) -> Command {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-y", "-v", "error", "-nostdin", "-nostats", "-progress", "pipe:1"]);
@@ -840,61 +915,136 @@ fn build_ffmpeg_command(
     cmd.args(["-t", &format!("{clip_duration:.6}")]);
     cmd.arg("-i").arg(&req.media.path);
 
+    if let Some((png_path, mode, _, _)) = caption {
+        if mode == CaptionMode::AboveContent {
+            cmd.args(["-loop", "1"]);
+        }
+        cmd.arg("-i").arg(png_path);
+    }
+
     let speed_changed = (speed - 1.0).abs() > 0.001;
-    let scale_opt = build_scale_filter(req.resolution, req.custom_width, req.custom_height);
+    let scale_opt = if let Some((_, _, ow, oh)) = caption {
+        Some(format!("scale={ow}:{oh}"))
+    } else {
+        build_scale_filter(req.resolution, req.custom_width, req.custom_height)
+    };
     let selected_sub = req
         .subtitle_track
         .and_then(|idx| req.media.subtitle_tracks.get(idx));
 
     let mut uses_filter_complex = false;
-    match selected_sub {
-        Some(track) if track.is_bitmap_subtitle() => {
-            uses_filter_complex = true;
-            let mut chain = format!("[0:v:0][0:s:{}]overlay=eof_action=pass", track.track_index);
-            if speed_changed {
-                chain.push_str(&format!(",setpts=(PTS-STARTPTS)/{speed:.6}"));
+
+    if let Some((_, cap_mode, _, _)) = caption {
+        uses_filter_complex = true;
+        // Build [vbase] with optional subtitles + speed + exact scale
+        let base_chain = match selected_sub {
+            Some(track) if track.is_bitmap_subtitle() => {
+                let mut c = format!("[0:v:0][0:s:{}]overlay=eof_action=pass", track.track_index);
+                if speed_changed {
+                    c.push_str(&format!(",setpts=(PTS-STARTPTS)/{speed:.6}"));
+                }
+                if let Some(scale) = &scale_opt {
+                    c.push_str(&format!(",{scale}"));
+                }
+                c.push_str("[vbase]");
+                c
             }
-            if let Some(scale) = &scale_opt {
-                chain.push_str(&format!(",{scale}"));
-            } else {
-                chain.push_str(",scale=trunc(iw/2)*2:trunc(ih/2)*2");
+            Some(track) => {
+                let escaped = escape_ffmpeg_filter_path(&req.media.path);
+                let sub_filter = format!("subtitles=filename={escaped}:si={}", track.track_index);
+                let mut f = Vec::new();
+                if req.start_secs > 0.0001 {
+                    f.push(format!("setpts=PTS+{:.6}/TB", req.start_secs));
+                }
+                f.push(sub_filter);
+                if speed_changed {
+                    f.push(format!("setpts=(PTS-STARTPTS)/{speed:.6}"));
+                } else if req.start_secs > 0.0001 {
+                    f.push("setpts=PTS-STARTPTS".to_string());
+                }
+                if let Some(scale) = &scale_opt {
+                    f.push(scale.clone());
+                }
+                format!("[0:v:0]{}[vbase]", f.join(","))
             }
-            chain.push_str("[vout]");
-            cmd.args(["-filter_complex", &chain, "-map", "[vout]"]);
-        }
-        Some(track) => {
-            let escaped = escape_ffmpeg_filter_path(&req.media.path);
-            let sub_filter = format!("subtitles=filename={escaped}:si={}", track.track_index);
-            let mut filters = Vec::new();
-            if req.start_secs > 0.0001 {
-                filters.push(format!("setpts=PTS+{:.6}/TB", req.start_secs));
+            None => {
+                let mut f = Vec::new();
+                if speed_changed {
+                    f.push(format!("setpts=(PTS-STARTPTS)/{speed:.6}"));
+                }
+                if let Some(scale) = &scale_opt {
+                    f.push(scale.clone());
+                }
+                if f.is_empty() {
+                    "[0:v:0]null[vbase]".to_string()
+                } else {
+                    format!("[0:v:0]{}[vbase]", f.join(","))
+                }
             }
-            filters.push(sub_filter);
-            if speed_changed {
-                filters.push(format!("setpts=(PTS-STARTPTS)/{speed:.6}"));
-            } else if req.start_secs > 0.0001 {
-                filters.push("setpts=PTS-STARTPTS".to_string());
+        };
+
+        let compose = match cap_mode {
+            CaptionMode::AboveContent => {
+                format!("{base_chain};[1:v]format=yuv420p[cap];[vbase]format=yuv420p[vb];[cap][vb]vstack=inputs=2:shortest=1[vout]")
             }
-            if let Some(scale) = &scale_opt {
-                filters.push(scale.clone());
-            } else {
-                filters.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string());
+            CaptionMode::OnContent => {
+                format!("{base_chain};[vbase][1:v]overlay=0:0:format=auto[vout]")
             }
-            cmd.args(["-map", "0:v:0", "-vf", &filters.join(",")]);
-        }
-        None => {
-            let mut filters = Vec::new();
-            if speed_changed {
-                filters.push(format!("setpts=(PTS-STARTPTS)/{speed:.6}"));
+            CaptionMode::Off => format!("{base_chain};[vbase]null[vout]"),
+        };
+
+        cmd.args(["-filter_complex", &compose, "-map", "[vout]"]);
+    } else {
+        match selected_sub {
+            Some(track) if track.is_bitmap_subtitle() => {
+                uses_filter_complex = true;
+                let mut chain =
+                    format!("[0:v:0][0:s:{}]overlay=eof_action=pass", track.track_index);
+                if speed_changed {
+                    chain.push_str(&format!(",setpts=(PTS-STARTPTS)/{speed:.6}"));
+                }
+                if let Some(scale) = &scale_opt {
+                    chain.push_str(&format!(",{scale}"));
+                } else {
+                    chain.push_str(",scale=trunc(iw/2)*2:trunc(ih/2)*2");
+                }
+                chain.push_str("[vout]");
+                cmd.args(["-filter_complex", &chain, "-map", "[vout]"]);
             }
-            if let Some(scale) = &scale_opt {
-                filters.push(scale.clone());
-            } else if req.web_optimize || matches!(video_encoder, "libopenh264" | "libx264") {
-                filters.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string());
+            Some(track) => {
+                let escaped = escape_ffmpeg_filter_path(&req.media.path);
+                let sub_filter = format!("subtitles=filename={escaped}:si={}", track.track_index);
+                let mut filters = Vec::new();
+                if req.start_secs > 0.0001 {
+                    filters.push(format!("setpts=PTS+{:.6}/TB", req.start_secs));
+                }
+                filters.push(sub_filter);
+                if speed_changed {
+                    filters.push(format!("setpts=(PTS-STARTPTS)/{speed:.6}"));
+                } else if req.start_secs > 0.0001 {
+                    filters.push("setpts=PTS-STARTPTS".to_string());
+                }
+                if let Some(scale) = &scale_opt {
+                    filters.push(scale.clone());
+                } else {
+                    filters.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string());
+                }
+                cmd.args(["-map", "0:v:0", "-vf", &filters.join(",")]);
             }
-            cmd.args(["-map", "0:v:0"]);
-            if !filters.is_empty() {
-                cmd.args(["-vf", &filters.join(",")]);
+            None => {
+                let mut filters = Vec::new();
+                if speed_changed {
+                    filters.push(format!("setpts=(PTS-STARTPTS)/{speed:.6}"));
+                }
+                if let Some(scale) = &scale_opt {
+                    filters.push(scale.clone());
+                } else if req.web_optimize || matches!(video_encoder, "libopenh264" | "libx264") {
+                    filters.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string());
+                }
+                cmd.args(["-map", "0:v:0"]);
+                if !filters.is_empty() {
+                    cmd.args(["-vf", &filters.join(",")]);
+                }
             }
         }
     }
@@ -1416,6 +1566,12 @@ mod tests {
             custom_height: None,
             audio_track: Some(1),
             subtitle_track: Some(0),
+            caption: {
+                let mut c = CaptionConfig::default();
+                c.switch_mode(CaptionMode::AboveContent);
+                c.caption_text = "WHEN THE BANNER EXPORT WORKS".to_string();
+                c
+            },
             web_optimize: false,
             target_size_mb: None,
         };
@@ -1423,11 +1579,15 @@ mod tests {
             run_export_sync(&req1, &avail, dir.path(), &cancel, &noop).expect("h264 export");
         assert!(bytes1 > 0);
         let probed1 = probe_media(&path1, None, None, false).expect("probe h264 out");
-        assert_eq!(probed1.height, 480);
+        assert!(
+            probed1.height > 480 && probed1.height % 2 == 0,
+            "AboveContent caption banner should increase total output height evenly, got {}",
+            probed1.height
+        );
         assert_eq!(probed1.audio_tracks.len(), 1);
         assert!((probed1.duration_secs - 1.0).abs() < 0.25);
 
-        // 2) VP9 2-pass Web-optimized with 0.5 MB target file size
+        // 2) VP9 2-pass Web-optimized with 0.5 MB target file size + OnContent outlined meme
         let out_vp9 = dir.path().join("out_web.webm");
         let req2 = ExportRequest {
             media: info.clone(),
@@ -1446,6 +1606,13 @@ mod tests {
             custom_height: None,
             audio_track: Some(0),
             subtitle_track: None,
+            caption: {
+                let mut c = CaptionConfig::default();
+                c.switch_mode(CaptionMode::OnContent);
+                c.top_text = "TOP MEME".to_string();
+                c.bottom_text = "BOTTOM MEME".to_string();
+                c
+            },
             web_optimize: true,
             target_size_mb: Some(0.5),
         };
@@ -1476,6 +1643,7 @@ mod tests {
                 custom_height: None,
                 audio_track: Some(0),
                 subtitle_track: Some(0),
+                caption: CaptionConfig::default(),
                 web_optimize: true,
                 target_size_mb: Some(0.5),
             };
@@ -1503,6 +1671,7 @@ mod tests {
                 custom_height: None,
                 audio_track: None,
                 subtitle_track: None,
+                caption: CaptionConfig::default(),
                 web_optimize: false,
                 target_size_mb: None,
             };

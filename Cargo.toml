@@ -5,7 +5,9 @@ edition = "2024"
 description = "Single-binary video trimmer and high-quality captioned GIF creator"
 
 [dependencies]
+ab_glyph = "0.2"
 eframe = "0.31"
+image = { version = "0.25", default-features = false, features = ["png"] }
 rfd = "0.15"
 rodio = { version = "0.20", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }

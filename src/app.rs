@@ -3,11 +3,16 @@ use std::sync::mpsc;
 use std::thread;
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, Frame, Id, Key, Layout, Margin, Modifiers,
-    ProgressBar, RichText, ScrollArea, Sense, Stroke, Vec2,
+    self, Align, Align2, Color32, ColorImage, CornerRadius, Frame, Id, Key, Layout, Margin,
+    Modifiers, ProgressBar, RichText, ScrollArea, Sense, Stroke, TextureHandle, TextureOptions,
+    Vec2,
 };
 use tempfile::TempDir;
 
+use crate::caption::{
+    compute_dynamic_font_px, render_caption_image, BuiltinFont, CaptionConfig, CaptionMode,
+    FontCatalog, FontChoice,
+};
 use crate::export::{
     compute_bitrate_budget, encoder_crf_max, encoder_supports_crf, encoder_supports_lossless,
     format_file_size, preset_choices_for_encoder, preset_short_label, start_export,
@@ -29,6 +34,12 @@ enum BannerState {
     Error(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SideTab {
+    Export,
+    Text,
+}
+
 struct ExportStatus {
     message: String,
     progress: f32,
@@ -46,6 +57,7 @@ pub struct ClipatronApp {
 
     file_dialog_rx: Option<mpsc::Receiver<Option<PathBuf>>>,
     save_dialog_rx: Option<mpsc::Receiver<Option<PathBuf>>>,
+    font_dialog_rx: Option<mpsc::Receiver<Option<PathBuf>>>,
     last_browse_dir: Option<PathBuf>,
     last_export_dir: Option<PathBuf>,
 
@@ -62,6 +74,18 @@ pub struct ClipatronApp {
     trim_end_input: String,
     trim_start_valid: bool,
     trim_end_valid: bool,
+
+    // Right panel tab
+    side_tab: SideTab,
+
+    // Caption / Meme text state & live preview cache
+    font_catalog: FontCatalog,
+    font_filter: String,
+    caption: CaptionConfig,
+    caption_preview_key: Option<u64>,
+    caption_preview_texture: Option<TextureHandle>,
+    caption_preview_mode: CaptionMode,
+    caption_preview_font_px: f32,
 
     // Export settings & state
     available_encoders: AvailableEncoders,
@@ -113,6 +137,7 @@ impl ClipatronApp {
             banner: BannerState::Hidden,
             file_dialog_rx: None,
             save_dialog_rx: None,
+            font_dialog_rx: None,
             last_browse_dir: home_dir.clone(),
             last_export_dir: home_dir,
             player: VideoPlayer::new(),
@@ -126,6 +151,14 @@ impl ClipatronApp {
             trim_end_input: "00:00.000".to_string(),
             trim_start_valid: true,
             trim_end_valid: true,
+            side_tab: SideTab::Export,
+            font_catalog: FontCatalog::discover(),
+            font_filter: String::new(),
+            caption: CaptionConfig::default(),
+            caption_preview_key: None,
+            caption_preview_texture: None,
+            caption_preview_mode: CaptionMode::Off,
+            caption_preview_font_px: 0.0,
             available_encoders,
             export_codec: default_codec,
             export_quality: default_quality,
@@ -434,6 +467,7 @@ impl ClipatronApp {
             custom_height,
             audio_track: self.player.selected_audio_track(),
             subtitle_track: self.player.selected_subtitle_track(),
+            caption: self.caption.clone(),
             web_optimize: self.export_web_optimize,
             target_size_mb,
         };
@@ -461,7 +495,90 @@ impl ClipatronApp {
         }
     }
 
+    fn open_custom_font_picker(&mut self, ctx: &egui::Context) {
+        if self.font_dialog_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .set_title("Choose Font File")
+                .add_filter("Font Files", &["ttf", "otf"])
+                .pick_file();
+            let _ = tx.send(picked);
+            ctx_clone.request_repaint();
+        });
+        self.font_dialog_rx = Some(rx);
+    }
+
+    fn refresh_caption_preview(&mut self, ctx: &egui::Context) {
+        if !self.caption.is_active() {
+            self.caption_preview_key = None;
+            self.caption_preview_texture = None;
+            self.caption_preview_mode = CaptionMode::Off;
+            return;
+        }
+
+        let (vw, vh) = if let Some(tex) = self.player.texture() {
+            let s = tex.size();
+            (s[0] as u32, s[1] as u32)
+        } else if let Some(info) = self.player.media_info() {
+            crate::player::compute_preview_size(info.width, info.height)
+        } else {
+            (640, 360)
+        };
+
+        let key = self.caption.render_key(vw, vh);
+        if self.caption_preview_key == Some(key) {
+            return;
+        }
+
+        let font = self.font_catalog.resolve_font(&self.caption.font);
+        if let Some(rendered) = render_caption_image(&self.caption, &font, vw, vh) {
+            let w = rendered.image.width() as usize;
+            let h = rendered.image.height() as usize;
+            let img = ColorImage::from_rgba_unmultiplied([w, h], rendered.image.as_raw());
+            match &mut self.caption_preview_texture {
+                Some(tex) => tex.set(img, TextureOptions::LINEAR),
+                None => {
+                    self.caption_preview_texture = Some(ctx.load_texture(
+                        "live_caption_preview",
+                        img,
+                        TextureOptions::LINEAR,
+                    ));
+                }
+            }
+            self.caption_preview_mode = rendered.mode;
+            self.caption_preview_font_px = rendered.font_px;
+            self.caption_preview_key = Some(key);
+        } else {
+            self.caption_preview_texture = None;
+            self.caption_preview_mode = CaptionMode::Off;
+            self.caption_preview_key = Some(key);
+        }
+    }
+
     fn poll_background_tasks(&mut self, ctx: &egui::Context) {
+        // Poll custom font picker
+        if let Some(rx) = &self.font_dialog_rx {
+            match rx.try_recv() {
+                Ok(Some(path)) => {
+                    self.font_dialog_rx = None;
+                    let name = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "Custom Font".to_string());
+                    self.caption.font = FontChoice::System { name, path };
+                    self.caption_preview_key = None;
+                }
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.font_dialog_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
         // Poll open file picker
         if let Some(rx) = &self.file_dialog_rx {
             match rx.try_recv() {
@@ -1022,8 +1139,72 @@ impl ClipatronApp {
 
                             ui.add_space(8.0);
                             ui.separator();
+                            ui.add_space(6.0);
+
+                            // ---- MODE TABS: EXPORT | TEXT / MEME ----
+                            ui.horizontal(|ui| {
+                                let tab_w = (ui.available_width() - 6.0) * 0.5;
+                                let export_selected = self.side_tab == SideTab::Export;
+                                let text_selected = self.side_tab == SideTab::Text;
+                                let text_label = if self.caption.is_active() {
+                                    "Text / Meme  •"
+                                } else {
+                                    "Text / Meme"
+                                };
+
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Export").strong().color(if export_selected {
+                                                Color32::WHITE
+                                            } else {
+                                                Color32::from_rgb(165, 174, 190)
+                                            }),
+                                        )
+                                        .fill(if export_selected {
+                                            Color32::from_rgb(47, 111, 235)
+                                        } else {
+                                            Color32::from_rgb(34, 38, 48)
+                                        })
+                                        .min_size(Vec2::new(tab_w, 28.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.side_tab = SideTab::Export;
+                                }
+
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(text_label).strong().color(if text_selected {
+                                                Color32::WHITE
+                                            } else {
+                                                Color32::from_rgb(165, 174, 190)
+                                            }),
+                                        )
+                                        .fill(if text_selected {
+                                            Color32::from_rgb(47, 111, 235)
+                                        } else {
+                                            Color32::from_rgb(34, 38, 48)
+                                        })
+                                        .min_size(Vec2::new(tab_w, 28.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.side_tab = SideTab::Text;
+                                }
+                            });
+
                             ui.add_space(8.0);
 
+                            if self.side_tab == SideTab::Text {
+                                self.render_text_editor_controls(ui, ctx, exporting);
+                                ui.add_space(10.0);
+                                ui.separator();
+                                ui.add_space(8.0);
+                            }
+
+                            if self.side_tab == SideTab::Export {
                             // ---- EXPORT SETTINGS ----
                             ui.label(
                                 RichText::new("EXPORT SETTINGS")
@@ -1550,6 +1731,29 @@ impl ClipatronApp {
                                     .size(12.0)
                                     .color(Color32::from_rgb(186, 194, 208)),
                             );
+                            let cap_desc = if self.caption.is_active() {
+                                format!(
+                                    "{} ({})",
+                                    self.caption.mode.label(),
+                                    if self.caption.outline_enabled {
+                                        "outlined"
+                                    } else {
+                                        "no outline"
+                                    }
+                                )
+                            } else {
+                                "Off".to_string()
+                            };
+                            ui.label(
+                                RichText::new(format!("Text:   {cap_desc}"))
+                                    .size(12.0)
+                                    .color(if self.caption.is_active() {
+                                        Color32::from_rgb(148, 194, 255)
+                                    } else {
+                                        Color32::from_rgb(186, 194, 208)
+                                    }),
+                            );
+                            } // end SideTab::Export
 
                             ui.add_space(12.0);
 
@@ -1603,6 +1807,268 @@ impl ClipatronApp {
                         });
                     });
             });
+    }
+
+    fn render_text_editor_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        exporting: bool,
+    ) {
+        ui.add_enabled_ui(!exporting, |ui| {
+            ui.label(
+                RichText::new("TEXT / MEME OVERLAY")
+                    .strong()
+                    .size(12.0)
+                    .color(Color32::from_rgb(154, 163, 178)),
+            );
+            ui.add_space(6.0);
+
+            // Mode selector: Off | Caption Above | Meme On Video
+            let mut desired_mode = self.caption.mode;
+            ui.horizontal(|ui| {
+                for mode in CaptionMode::ALL {
+                    let selected = desired_mode == mode;
+                    if ui
+                        .selectable_label(selected, RichText::new(mode.label()).size(12.0))
+                        .clicked()
+                    {
+                        desired_mode = mode;
+                    }
+                }
+            });
+            if desired_mode != self.caption.mode {
+                self.caption.switch_mode(desired_mode);
+            }
+
+            if self.caption.mode == CaptionMode::Off {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Pick 'Caption Above' for a classic white-bar meme caption or 'Meme On Video' for top/bottom text directly on the footage.",
+                    )
+                    .size(11.5)
+                    .color(Color32::from_rgb(138, 146, 162)),
+                );
+                return;
+            }
+
+            ui.add_space(6.0);
+
+            // Text entry fields
+            match self.caption.mode {
+                CaptionMode::AboveContent => {
+                    ui.label(RichText::new("Caption Text").size(12.0));
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.caption.caption_text)
+                            .desired_rows(3)
+                            .desired_width(ui.available_width())
+                            .hint_text("Type caption text above the video..."),
+                    );
+                }
+                CaptionMode::OnContent => {
+                    ui.label(RichText::new("Top Text").size(12.0));
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.caption.top_text)
+                            .desired_rows(2)
+                            .desired_width(ui.available_width())
+                            .hint_text("TOP TEXT"),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Bottom Text").size(12.0));
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.caption.bottom_text)
+                            .desired_rows(2)
+                            .desired_width(ui.available_width())
+                            .hint_text("BOTTOM TEXT (optional)"),
+                    );
+                }
+                CaptionMode::Off => {}
+            }
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.caption.uppercase, "ALL CAPS");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button("Clear Text").clicked() {
+                        self.caption.caption_text.clear();
+                        self.caption.top_text.clear();
+                        self.caption.bottom_text.clear();
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+
+            // Font selection (4 built-in + searchable system fonts + custom .ttf/.otf loader)
+            ui.horizontal(|ui| {
+                ui.add_sized([42.0, 22.0], egui::Label::new("Font"));
+                let selected_label = self.caption.font.label();
+                let filter_lower = self.font_filter.trim().to_ascii_lowercase();
+                egui::ComboBox::from_id_salt("caption_font_combo")
+                    .width((ui.available_width() - 62.0).max(110.0))
+                    .selected_text(selected_label)
+                    .show_ui(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.font_filter)
+                                .desired_width(210.0)
+                                .hint_text("Filter fonts..."),
+                        );
+                        ui.separator();
+                        for builtin in BuiltinFont::ALL {
+                            let choice = FontChoice::Builtin(builtin);
+                            if filter_lower.is_empty()
+                                || choice.label().to_ascii_lowercase().contains(&filter_lower)
+                            {
+                                ui.selectable_value(
+                                    &mut self.caption.font,
+                                    choice.clone(),
+                                    choice.label(),
+                                );
+                            }
+                        }
+                        let sys_fonts = self.font_catalog.system_fonts().to_vec();
+                        if !sys_fonts.is_empty() {
+                            ui.separator();
+                            for choice in sys_fonts {
+                                if filter_lower.is_empty()
+                                    || choice.label().to_ascii_lowercase().contains(&filter_lower)
+                                {
+                                    ui.selectable_value(
+                                        &mut self.caption.font,
+                                        choice.clone(),
+                                        choice.label(),
+                                    );
+                                }
+                            }
+                        }
+                    });
+
+                if ui
+                    .add_enabled(
+                        self.font_dialog_rx.is_none(),
+                        egui::Button::new("File...").small(),
+                    )
+                    .on_hover_text("Load a custom .ttf or .otf font file")
+                    .clicked()
+                {
+                    self.open_custom_font_picker(ctx);
+                }
+            });
+
+            ui.add_space(6.0);
+
+            // Dynamic Size Scale (auto-scales to video resolution)
+            let (ref_w, ref_h) = self
+                .player
+                .media_info()
+                .map(|m| (m.width, m.height))
+                .unwrap_or((1280, 720));
+            let est_px = if self.caption_preview_font_px > 0.0 && self.caption.is_active() {
+                // Show source-resolution equivalent size
+                compute_dynamic_font_px(ref_w, ref_h, self.caption.size_scale)
+            } else {
+                compute_dynamic_font_px(ref_w, ref_h, self.caption.size_scale)
+            };
+
+            ui.horizontal(|ui| {
+                ui.add_sized([42.0, 20.0], egui::Label::new("Size"));
+                ui.spacing_mut().slider_width = (ui.available_width() - 96.0).max(80.0);
+                ui.add(
+                    egui::Slider::new(&mut self.caption.size_scale, 0.4..=2.5)
+                        .show_value(false),
+                );
+                ui.monospace(format!("{:.2}x", self.caption.size_scale));
+                if (self.caption.size_scale - 1.0).abs() > 0.01 && ui.small_button("1x").clicked() {
+                    self.caption.size_scale = 1.0;
+                }
+            });
+            ui.label(
+                RichText::new(format!(
+                    "Auto-scales to video (~{:.0} px at {}×{})",
+                    est_px, ref_w, ref_h
+                ))
+                .size(11.0)
+                .color(Color32::from_rgb(132, 142, 160)),
+            );
+
+            ui.add_space(8.0);
+
+            // Text color + quick swatches
+            ui.horizontal(|ui| {
+                ui.add_sized([68.0, 20.0], egui::Label::new("Text Color"));
+                egui::color_picker::color_edit_button_srgb(ui, &mut self.caption.text_color);
+                for (name, rgb) in [
+                    ("White", [255u8, 255, 255]),
+                    ("Black", [16u8, 16, 16]),
+                    ("Yellow", [255u8, 232, 48]),
+                    ("Red", [235u8, 52, 52]),
+                ] {
+                    let swatch = ui.add(
+                        egui::Button::new("")
+                            .fill(Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+                            .min_size(Vec2::new(18.0, 18.0)),
+                    );
+                    if swatch.on_hover_text(name).clicked() {
+                        self.caption.text_color = rgb;
+                    }
+                }
+            });
+
+            // Banner background color (only in AboveContent mode)
+            if self.caption.mode == CaptionMode::AboveContent {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add_sized([68.0, 20.0], egui::Label::new("Banner BG"));
+                    egui::color_picker::color_edit_button_srgb(
+                        ui,
+                        &mut self.caption.banner_bg_color,
+                    );
+                    for (name, rgb) in [
+                        ("White", [255u8, 255, 255]),
+                        ("Black", [12u8, 12, 12]),
+                        ("Dark Slate", [28u8, 31, 38]),
+                    ] {
+                        let swatch = ui.add(
+                            egui::Button::new("")
+                                .fill(Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+                                .min_size(Vec2::new(18.0, 18.0)),
+                        );
+                        if swatch.on_hover_text(name).clicked() {
+                            self.caption.banner_bg_color = rgb;
+                        }
+                    }
+                });
+            }
+
+            ui.add_space(8.0);
+
+            // Outline toggle + thickness + color
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.caption.outline_enabled, "Text Outline");
+                if self.caption.outline_enabled {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        egui::color_picker::color_edit_button_srgb(
+                            ui,
+                            &mut self.caption.outline_color,
+                        );
+                        ui.label(RichText::new("Color").size(11.5));
+                    });
+                }
+            });
+
+            if self.caption.outline_enabled {
+                ui.horizontal(|ui| {
+                    ui.add_sized([68.0, 20.0], egui::Label::new("Thickness"));
+                    ui.spacing_mut().slider_width = (ui.available_width() - 48.0).max(80.0);
+                    ui.add(
+                        egui::Slider::new(&mut self.caption.outline_thickness, 0.3..=2.5)
+                            .show_value(false),
+                    );
+                    ui.monospace(format!("{:.1}x", self.caption.outline_thickness));
+                });
+            }
+        });
     }
 
     fn render_bottom_panel(&mut self, ctx: &egui::Context) {
@@ -2097,18 +2563,58 @@ impl ClipatronApp {
                 let inner_rect = outer_rect.shrink(6.0);
 
                 if let Some(texture) = self.player.texture() {
+                    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
                     let tex_size = texture.size_vec2();
-                    let scale = (inner_rect.width() / tex_size.x)
-                        .min(inner_rect.height() / tex_size.y);
-                    let display_size = tex_size * scale;
-                    let image_rect = egui::Rect::from_center_size(inner_rect.center(), display_size);
 
-                    painter.image(
-                        texture.id(),
-                        image_rect,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
+                    match (
+                        self.caption_preview_mode,
+                        self.caption_preview_texture.as_ref(),
+                    ) {
+                        (CaptionMode::AboveContent, Some(cap_tex)) => {
+                            let cap_size = cap_tex.size_vec2();
+                            let total_w = tex_size.x.max(1.0);
+                            let total_h = tex_size.y + cap_size.y;
+                            let scale =
+                                (inner_rect.width() / total_w).min(inner_rect.height() / total_h);
+
+                            let disp_w = total_w * scale;
+                            let disp_cap_h = cap_size.y * scale;
+                            let disp_vid_h = tex_size.y * scale;
+                            let combined = egui::Rect::from_center_size(
+                                inner_rect.center(),
+                                Vec2::new(disp_w, disp_cap_h + disp_vid_h),
+                            );
+                            let cap_rect = egui::Rect::from_min_size(
+                                combined.min,
+                                Vec2::new(disp_w, disp_cap_h),
+                            );
+                            let vid_rect = egui::Rect::from_min_size(
+                                egui::pos2(combined.min.x, combined.min.y + disp_cap_h),
+                                Vec2::new(disp_w, disp_vid_h),
+                            );
+
+                            painter.image(cap_tex.id(), cap_rect, uv, Color32::WHITE);
+                            painter.image(texture.id(), vid_rect, uv, Color32::WHITE);
+                        }
+                        (CaptionMode::OnContent, Some(cap_tex)) => {
+                            let scale = (inner_rect.width() / tex_size.x)
+                                .min(inner_rect.height() / tex_size.y);
+                            let display_size = tex_size * scale;
+                            let image_rect =
+                                egui::Rect::from_center_size(inner_rect.center(), display_size);
+
+                            painter.image(texture.id(), image_rect, uv, Color32::WHITE);
+                            painter.image(cap_tex.id(), image_rect, uv, Color32::WHITE);
+                        }
+                        _ => {
+                            let scale = (inner_rect.width() / tex_size.x)
+                                .min(inner_rect.height() / tex_size.y);
+                            let display_size = tex_size * scale;
+                            let image_rect =
+                                egui::Rect::from_center_size(inner_rect.center(), display_size);
+                            painter.image(texture.id(), image_rect, uv, Color32::WHITE);
+                        }
+                    }
 
                     let click_resp = ui.interact(
                         outer_rect,
@@ -2173,6 +2679,7 @@ impl eframe::App for ClipatronApp {
         self.render_top_panel(ctx);
         self.render_bottom_panel(ctx);
         self.render_export_panel(ctx);
+        self.refresh_caption_preview(ctx);
         self.render_viewport(ctx);
     }
 

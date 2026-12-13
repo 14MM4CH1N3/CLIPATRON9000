@@ -748,7 +748,9 @@ dependencies = [
 name = "clipatron9000"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "eframe",
+ "image",
  "reqwest",
  "rfd",
  "rodio",
