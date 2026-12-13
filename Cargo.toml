@@ -1,8 +1,8 @@
 [package]
 name = "clipatron9000"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
-description = "Single-binary video trimmer and high-quality captioned GIF creator"
+description = "Single-binary video and GIF clipper, editor, and animated exporter"
 
 [dependencies]
 ab_glyph = "0.2"

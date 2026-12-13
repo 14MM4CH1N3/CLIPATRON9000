@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag (e.g. v0.1.1)"
         required: true
-        default: "v0.1.0"
+        default: "v0.1.1"
 
 permissions:
   contents: write
@@ -51,18 +51,16 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
-      - name: Package Linux archive
+      - name: Prepare direct Linux binary
         run: |
-          mkdir -p dist
-          cp target/release/clipatron9000 dist/clipatron9000
-          chmod +x dist/clipatron9000
-          tar -C dist -czf CLIPATRON9000-linux-x86_64.tar.gz clipatron9000
+          cp target/release/clipatron9000 CLIPATRON9000-linux-x86_64
+          chmod +x CLIPATRON9000-linux-x86_64
 
-      - name: Upload Linux artifact
+      - name: Upload Linux binary
         uses: actions/upload-artifact@v4
         with:
           name: CLIPATRON9000-linux-x86_64
-          path: CLIPATRON9000-linux-x86_64.tar.gz
+          path: CLIPATRON9000-linux-x86_64
 
   build-macos:
     name: Build macOS (Universal arm64 + x86_64)
@@ -88,18 +86,26 @@ jobs:
       - name: Build macOS Intel (x86_64)
         run: cargo build --release --target x86_64-apple-darwin
 
-      - name: Create Universal binary & CLIPATRON9000.app bundle
+      - name: Create Universal binary & macOS DMG
         run: |
-          mkdir -p "dist/CLIPATRON9000.app/Contents/MacOS"
-          mkdir -p "dist/CLIPATRON9000.app/Contents/Resources"
+          TAG_NAME="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          APP_VER="${TAG_NAME#v}"
 
+          # 1) Direct standalone Universal binary
           lipo -create \
             target/aarch64-apple-darwin/release/clipatron9000 \
             target/x86_64-apple-darwin/release/clipatron9000 \
-            -output "dist/CLIPATRON9000.app/Contents/MacOS/clipatron9000"
-          chmod +x "dist/CLIPATRON9000.app/Contents/MacOS/clipatron9000"
+            -output CLIPATRON9000-macos-universal
+          chmod +x CLIPATRON9000-macos-universal
+          codesign --force --sign - CLIPATRON9000-macos-universal
 
-          cat > "dist/CLIPATRON9000.app/Contents/Info.plist" << 'EOF'
+          # 2) Direct drag-and-drop macOS .dmg containing CLIPATRON9000.app
+          mkdir -p "dmg_root/CLIPATRON9000.app/Contents/MacOS"
+          mkdir -p "dmg_root/CLIPATRON9000.app/Contents/Resources"
+          cp CLIPATRON9000-macos-universal "dmg_root/CLIPATRON9000.app/Contents/MacOS/clipatron9000"
+          chmod +x "dmg_root/CLIPATRON9000.app/Contents/MacOS/clipatron9000"
+
+          cat > "dmg_root/CLIPATRON9000.app/Contents/Info.plist" << EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -117,9 +123,9 @@ jobs:
               <key>CFBundlePackageType</key>
               <string>APPL</string>
               <key>CFBundleShortVersionString</key>
-              <string>0.1.0</string>
+              <string>${APP_VER}</string>
               <key>CFBundleVersion</key>
-              <string>0.1.0</string>
+              <string>${APP_VER}</string>
               <key>LSMinimumSystemVersion</key>
               <string>11.0</string>
               <key>NSHighResolutionCapable</key>
@@ -128,14 +134,17 @@ jobs:
           </plist>
           EOF
 
-          codesign --force --deep --sign - "dist/CLIPATRON9000.app"
-          ditto -c -k --sequesterRsrc --keepParent "dist/CLIPATRON9000.app" CLIPATRON9000-macos-universal.zip
+          codesign --force --deep --sign - "dmg_root/CLIPATRON9000.app"
+          ln -s /Applications dmg_root/Applications
+          hdiutil create -volname "CLIPATRON9000" -srcfolder dmg_root -ov -format UDZO CLIPATRON9000-macos-universal.dmg
 
-      - name: Upload macOS artifact
+      - name: Upload macOS DMG & binary
         uses: actions/upload-artifact@v4
         with:
           name: CLIPATRON9000-macos-universal
-          path: CLIPATRON9000-macos-universal.zip
+          path: |
+            CLIPATRON9000-macos-universal.dmg
+            CLIPATRON9000-macos-universal
 
   build-windows:
     name: Build Windows (x86_64)
@@ -158,18 +167,16 @@ jobs:
       - name: Build Windows release binary
         run: cargo build --release --target x86_64-pc-windows-msvc
 
-      - name: Package Windows archive
+      - name: Prepare direct Windows executable
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target/x86_64-pc-windows-msvc/release/clipatron9000.exe dist/clipatron9000.exe
-          Compress-Archive -Path dist/clipatron9000.exe -DestinationPath CLIPATRON9000-windows-x86_64.zip -Force
+          Copy-Item target/x86_64-pc-windows-msvc/release/clipatron9000.exe CLIPATRON9000-windows-x86_64.exe
 
-      - name: Upload Windows artifact
+      - name: Upload Windows executable
         uses: actions/upload-artifact@v4
         with:
           name: CLIPATRON9000-windows-x86_64
-          path: CLIPATRON9000-windows-x86_64.zip
+          path: CLIPATRON9000-windows-x86_64.exe
 
   publish-release:
     name: Publish GitHub Release
@@ -193,10 +200,10 @@ jobs:
           name: "CLIPATRON9000 ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
           generate_release_notes: true
           body: |
-            ## Downloads
-            - **Windows (x86_64)**: `CLIPATRON9000-windows-x86_64.zip` (extract and run `clipatron9000.exe`)
-            - **macOS (Universal — Apple Silicon & Intel)**: `CLIPATRON9000-macos-universal.zip` (unzip and drag `CLIPATRON9000.app` to Applications; right-click → Open on first launch if Gatekeeper prompts for unsigned apps)
-            - **Linux (x86_64)**: `CLIPATRON9000-linux-x86_64.tar.gz` (extract and run `./clipatron9000`)
+            ## Direct Downloads (No Zip Required)
+            - **Windows (`x86_64`)**: `CLIPATRON9000-windows-x86_64.exe` — download and double-click to run
+            - **macOS (Universal — Apple Silicon & Intel)**: `CLIPATRON9000-macos-universal.dmg` (drag `CLIPATRON9000.app` to Applications) or direct binary `CLIPATRON9000-macos-universal`
+            - **Linux (`x86_64`)**: `CLIPATRON9000-linux-x86_64` — download, `chmod +x CLIPATRON9000-linux-x86_64`, and run
 
             ### Runtime Requirements
             - **FFmpeg** (`ffmpeg` & `ffprobe`) on your `PATH` (or placed next to the executable):
@@ -204,7 +211,8 @@ jobs:
               - Windows: `winget install Gyan.FFmpeg` (and optionally `winget install yt-dlp.yt-dlp`)
               - Linux: install `ffmpeg` via your package manager
           files: |
-            release-artifacts/CLIPATRON9000-windows-x86_64.zip
-            release-artifacts/CLIPATRON9000-macos-universal.zip
-            release-artifacts/CLIPATRON9000-linux-x86_64.tar.gz
+            release-artifacts/CLIPATRON9000-windows-x86_64.exe
+            release-artifacts/CLIPATRON9000-macos-universal.dmg
+            release-artifacts/CLIPATRON9000-macos-universal
+            release-artifacts/CLIPATRON9000-linux-x86_64
             release-artifacts/SHA256SUMS.txt
