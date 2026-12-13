@@ -17,4 +17,16 @@ fn main() {
         println!("cargo:rustc-env=CLIPATRON_TOOLS_ZST_PATH={}", abs.display());
         let _ = PathBuf::from(abs);
     }
+
+    #[cfg(target_os = "windows")]
+    {
+        println!("cargo:rerun-if-changed=assets/icon.ico");
+        let mut res = winresource::WindowsResource::new();
+        res.set_icon("assets/icon.ico");
+        res.set("ProductName", "CLIPATRON9000");
+        res.set("FileDescription", "CLIPATRON9000 Video & GIF Editor");
+        if let Err(err) = res.compile() {
+            panic!("Failed to compile Windows icon resource: {err}");
+        }
+    }
 }

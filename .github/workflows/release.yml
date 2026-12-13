@@ -169,6 +169,19 @@ jobs:
             cp "$BIN_PATH" "$STAGE/CLIPATRON9000.app/Contents/MacOS/clipatron9000"
             chmod +x "$STAGE/CLIPATRON9000.app/Contents/MacOS/clipatron9000"
 
+            # Build macOS AppIcon.icns from assets/icon.png using native sips + iconutil
+            if [ -f "assets/icon.png" ]; then
+              rm -rf "$STAGE/AppIcon.iconset"
+              mkdir -p "$STAGE/AppIcon.iconset"
+              for sz in 16 32 128 256 512; do
+                sips -z "$sz" "$sz" assets/icon.png --out "$STAGE/AppIcon.iconset/icon_${sz}x${sz}.png" >/dev/null
+                sz2=$((sz * 2))
+                sips -z "$sz2" "$sz2" assets/icon.png --out "$STAGE/AppIcon.iconset/icon_${sz}x${sz}@2x.png" >/dev/null
+              done
+              iconutil -c icns "$STAGE/AppIcon.iconset" -o "$STAGE/CLIPATRON9000.app/Contents/Resources/AppIcon.icns"
+              rm -rf "$STAGE/AppIcon.iconset"
+            fi
+
             cat > "$STAGE/CLIPATRON9000.app/Contents/Info.plist" << EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -178,6 +191,8 @@ jobs:
               <string>en</string>
               <key>CFBundleExecutable</key>
               <string>clipatron9000</string>
+              <key>CFBundleIconFile</key>
+              <string>AppIcon</string>
               <key>CFBundleIdentifier</key>
               <string>com.14mm4ch1n3.clipatron9000</string>
               <key>CFBundleInfoDictionaryVersion</key>

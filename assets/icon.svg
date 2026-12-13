@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0D1320"/>
+      <stop offset="100%" stop-color="#070A11"/>
+    </linearGradient>
+    <linearGradient id="wire" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#8EF0FF"/>
+      <stop offset="55%" stop-color="#00D8FF"/>
+      <stop offset="100%" stop-color="#A66EFF"/>
+    </linearGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="4" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Obsidian rounded tile -->
+  <rect x="10" y="10" width="236" height="236" rx="46" fill="url(#bg)" stroke="#1C304E" stroke-width="4"/>
+
+  <!-- Clean inset HUD corner ticks -->
+  <g stroke="#00D8FF" stroke-opacity="0.42" stroke-width="2.6" fill="none" stroke-linecap="round">
+    <path d="M 48 34 L 34 34 L 34 48"/>
+    <path d="M 208 34 L 222 34 L 222 48"/>
+    <path d="M 48 222 L 34 222 L 34 208"/>
+    <path d="M 208 222 L 222 222 L 222 208"/>
+  </g>
+
+  <!-- Simple wireframe scissors -->
+  <g filter="url(#glow)" fill="none" stroke="url(#wire)" stroke-width="7.6" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="72" cy="84" r="24"/>
+    <circle cx="72" cy="172" r="24"/>
+    <line x1="91" y1="158" x2="208" y2="75"/>
+    <line x1="91" y1="98" x2="208" y2="181"/>
+  </g>
+
+  <!-- Crisp center pivot node -->
+  <circle cx="133" cy="128" r="7.5" fill="#070A11" stroke="#8EF0FF" stroke-width="3.2"/>
+  <circle cx="133" cy="128" r="2.4" fill="#00D8FF"/>
+</svg>

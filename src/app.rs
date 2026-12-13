@@ -2695,6 +2695,10 @@ impl ClipatronApp {
                     .show(ui, |ui| {
                         // Branded CLIPATRON9000 header strip + top mode menu
                         ui.horizontal(|ui| {
+                            let (icon_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                            theme::paint_wireframe_scissors_icon(ui.painter(), icon_rect);
+                            ui.add_space(2.0);
                             ui.label(
                                 RichText::new("CLIPATRON")
                                     .monospace()

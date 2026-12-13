@@ -232,3 +232,40 @@ pub fn paint_standby_hud(painter: &egui::Painter, rect: Rect) {
         TEXT_SECONDARY,
     );
 }
+
+/// Paint a crisp mini wireframe scissors emblem matching the app icon inside `rect`.
+pub fn paint_wireframe_scissors_icon(painter: &egui::Painter, rect: Rect) {
+    let s = rect.width().min(rect.height());
+    let o = rect.center() - Vec2::splat(s * 0.5);
+    let p = |nx: f32, ny: f32| Pos2::new(o.x + nx * s, o.y + ny * s);
+
+    painter.rect(
+        rect,
+        CornerRadius::same((s * 0.22).round().max(3.0) as u8),
+        BG_VOID,
+        Stroke::new(1.0_f32, BORDER_DECK),
+        egui::StrokeKind::Inside,
+    );
+
+    let wire = Stroke::new((s * 0.068).max(1.25), CYAN);
+    let wire_hi = Stroke::new((s * 0.068).max(1.25), CYAN_BRIGHT);
+    let wire_lo = Stroke::new((s * 0.068).max(1.25), VIOLET);
+
+    // Two open wireframe rings
+    let r = s * 0.11;
+    painter.circle_stroke(p(0.29, 0.33), r, wire_hi);
+    painter.circle_stroke(p(0.29, 0.67), r, wire);
+
+    // Crossing wireframe blades
+    painter.line_segment([p(0.37, 0.61), p(0.81, 0.29)], wire);
+    painter.line_segment([p(0.37, 0.39), p(0.81, 0.71)], wire_lo);
+
+    // Crisp center pivot ring
+    let piv = p(0.52, 0.50);
+    painter.circle(
+        piv,
+        (s * 0.055).max(1.8),
+        BG_VOID,
+        Stroke::new(1.1_f32, CYAN_BRIGHT),
+    );
+}
