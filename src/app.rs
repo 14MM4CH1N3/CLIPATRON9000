@@ -7028,6 +7028,25 @@ impl ClipatronApp {
                                 ui.color_edit_button_srgb(&mut fx.color);
                             });
                         }
+                        if fx.kind == EffectKind::FadeIn {
+                            ui.checkbox(
+                                &mut fx.hold_color_outside,
+                                "Black out video before fade starts",
+                            )
+                            .on_hover_text(
+                                "OFF (default): video plays normally until the fade-in start time, then fades in.\n\
+                                 ON: holds the fade color solid from clip start until the fade-in begins.",
+                            );
+                        } else if fx.kind == EffectKind::FadeOut {
+                            ui.checkbox(
+                                &mut fx.hold_color_outside,
+                                "Keep video blacked out after fade ends",
+                            )
+                            .on_hover_text(
+                                "OFF (default): video returns to normal after the fade-out end time.\n\
+                                 ON: holds the fade color solid from fade-out end through the rest of the clip.",
+                            );
+                        }
                         let clip_s = self.trim_start_secs.clamp(0.0, dur_max);
                         let clip_e = if self.trim_end_secs > clip_s + 0.05 {
                             self.trim_end_secs.min(dur_max)

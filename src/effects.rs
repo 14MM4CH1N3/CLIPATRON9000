@@ -90,6 +90,10 @@ pub struct VideoEffect {
     pub center_y: f32,
     /// Color used by Flash / Fade In / Fade Out
     pub color: [u8; 3],
+    /// For Fade In: hold solid fade color before `start_secs` (default `false` = normal video before fade).
+    /// For Fade Out: hold solid fade color after `end_secs` (default `false` = normal video after fade).
+    #[serde(default)]
+    pub hold_color_outside: bool,
 }
 
 impl VideoEffect {
@@ -107,6 +111,7 @@ impl VideoEffect {
             center_x: 0.5,
             center_y: 0.5,
             color: kind.default_color(),
+            hold_color_outside: false,
         }
     }
 
@@ -178,7 +183,21 @@ impl EvaluatedEffectsPreview {
 pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> EvaluatedEffectsPreview {
     let mut out = EvaluatedEffectsPreview::default();
     for fx in effects {
+        if !fx.enabled || fx.end_secs <= fx.start_secs + 0.005 {
+            continue;
+        }
         let Some(p) = fx.progress_at(time_secs) else {
+            if fx.hold_color_outside {
+                match fx.kind {
+                    EffectKind::FadeIn if time_secs < fx.start_secs - 1e-4 => {
+                        out.color_wash = Some((fx.color, 1.0));
+                    }
+                    EffectKind::FadeOut if time_secs > fx.end_secs + 1e-4 => {
+                        out.color_wash = Some((fx.color, 1.0));
+                    }
+                    _ => {}
+                }
+            }
             continue;
         };
         let inten = fx.intensity.clamp(0.01, 100.0);
@@ -403,7 +422,7 @@ pub fn compile_effects_ffmpeg_filters(
     let ow = out_w.max(2);
     let oh = out_h.max(2);
 
-    for fx in effects {
+    for (fx_idx, fx) in effects.iter().enumerate() {
         if !fx.enabled || fx.end_secs <= fx.start_secs + 0.005 {
             continue;
         }
@@ -485,14 +504,28 @@ pub fn compile_effects_ffmpeg_filters(
                 }
             }
             EffectKind::FadeIn => {
-                filters.push(format!(
-                    "fade=t=in:st={rs:.4}:d={dur:.4}:color={hex_color}"
-                ));
+                if fx.hold_color_outside {
+                    filters.push(format!(
+                        "fade=t=in:st={rs:.4}:d={dur:.4}:color={hex_color}"
+                    ));
+                } else {
+                    // Window the fade strictly to [rs, re] so frames before `rs` remain normal video.
+                    filters.push(format!(
+                        "split[fxfi{fx_idx}a][fxfi{fx_idx}b];[fxfi{fx_idx}b]fade=t=in:st={rs:.4}:d={dur:.4}:color={hex_color}[fxfi{fx_idx}c];[fxfi{fx_idx}a][fxfi{fx_idx}c]overlay=enable='between(t,{rs:.4},{re:.4})'"
+                    ));
+                }
             }
             EffectKind::FadeOut => {
-                filters.push(format!(
-                    "fade=t=out:st={rs:.4}:d={dur:.4}:color={hex_color}"
-                ));
+                if fx.hold_color_outside {
+                    filters.push(format!(
+                        "fade=t=out:st={rs:.4}:d={dur:.4}:color={hex_color}"
+                    ));
+                } else {
+                    // Window the fade strictly to [rs, re] so frames after `re` remain normal video.
+                    filters.push(format!(
+                        "split[fxfo{fx_idx}a][fxfo{fx_idx}b];[fxfo{fx_idx}b]fade=t=out:st={rs:.4}:d={dur:.4}:color={hex_color}[fxfo{fx_idx}c];[fxfo{fx_idx}a][fxfo{fx_idx}c]overlay=enable='between(t,{rs:.4},{re:.4})'"
+                    ));
+                }
             }
             EffectKind::Vignette => {
                 let angle = (std::f64::consts::FRAC_PI_3 * inten).clamp(0.10, 1.55);
@@ -642,5 +675,36 @@ mod tests {
             big_filters.len() >= 2 && big_filters.iter().all(|f| f.contains("pow(")),
             "Extreme zoom should cascade multiple bounded stages instead of allocating a giant buffer: {big_filters:?}"
         );
+
+        // FadeIn / FadeOut hold_color_outside toggle: default OFF leaves pre/post frames normal;
+        // ON holds solid fade color before FadeIn start / after FadeOut end in preview & FFmpeg.
+        let mut fi = VideoEffect::new(8, EffectKind::FadeIn, 1.5, 4.0);
+        fi.end_secs = 2.5;
+        assert!(!fi.hold_color_outside);
+        assert!(evaluate_effects_preview(&[fi.clone()], 0.5).color_wash.is_none());
+        let fi_win = compile_effects_ffmpeg_filters(&[fi.clone()], 0.0, 4.0, 1.0, 320, 180);
+        assert!(fi_win[0].contains("overlay=enable='between(t,"));
+
+        fi.hold_color_outside = true;
+        assert_eq!(
+            evaluate_effects_preview(&[fi.clone()], 0.5).color_wash,
+            Some(([0, 0, 0], 1.0))
+        );
+        let fi_hold = compile_effects_ffmpeg_filters(&[fi], 0.0, 4.0, 1.0, 320, 180);
+        assert!(fi_hold[0].starts_with("fade=t=in:"));
+
+        let mut fo = VideoEffect::new(9, EffectKind::FadeOut, 1.0, 4.0);
+        fo.end_secs = 2.0;
+        assert!(evaluate_effects_preview(&[fo.clone()], 3.0).color_wash.is_none());
+        let fo_win = compile_effects_ffmpeg_filters(&[fo.clone()], 0.0, 4.0, 1.0, 320, 180);
+        assert!(fo_win[0].contains("overlay=enable='between(t,"));
+
+        fo.hold_color_outside = true;
+        assert_eq!(
+            evaluate_effects_preview(&[fo.clone()], 3.0).color_wash,
+            Some(([0, 0, 0], 1.0))
+        );
+        let fo_hold = compile_effects_ffmpeg_filters(&[fo], 0.0, 4.0, 1.0, 320, 180);
+        assert!(fo_hold[0].starts_with("fade=t=out:"));
     }
 }
