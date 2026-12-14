@@ -885,7 +885,7 @@ impl ClipatronApp {
             .trim()
             .parse::<f64>()
             .ok()
-            .filter(|v| v.is_finite() && *v >= 0.25 && *v <= 16.0)
+            .filter(|v| v.is_finite() && *v >= 0.05 && *v <= 100.0)
     }
 
     fn parsed_target_mb(&self) -> Option<f64> {
@@ -6120,21 +6120,25 @@ impl ClipatronApp {
 
             ui.add_space(4.0);
 
-            // Source clip volume boost (0%..500% slider, editable up to 1000%)
+            // Source clip volume boost (0%..500% slider, editable up to 10000%)
             ui.horizontal(|ui| {
                 ui.add_sized([50.0, 18.0], egui::Label::new("Volume"));
                 let mut vol_pct = self.source_audio.volume * 100.0;
                 ui.spacing_mut().slider_width = (ui.available_width() - 68.0).max(60.0);
-                let sl = ui.add(egui::Slider::new(&mut vol_pct, 0.0..=500.0).show_value(false));
+                let sl = ui.add(
+                    egui::Slider::new(&mut vol_pct, 0.0..=500.0)
+                        .clamping(egui::SliderClamping::Never)
+                        .show_value(false),
+                );
                 let dv = ui.add(
                     egui::DragValue::new(&mut vol_pct)
-                        .range(0.0..=1000.0)
+                        .range(0.0..=10000.0)
                         .speed(2.0)
                         .suffix("%")
                         .max_decimals(0),
                 );
                 if sl.changed() || dv.changed() {
-                    self.source_audio.volume = (vol_pct / 100.0).clamp(0.0, 10.0);
+                    self.source_audio.volume = (vol_pct / 100.0).clamp(0.0, 100.0);
                 }
                 if sl.drag_stopped()
                     || dv.drag_stopped()
@@ -6147,25 +6151,26 @@ impl ClipatronApp {
 
             ui.add_space(3.0);
 
-            // Source clip pitch shift (-12..+12 semitones)
+            // Source clip pitch shift (-12..+12 slider, editable -48..+48 semitones)
             ui.horizontal(|ui| {
                 ui.add_sized([50.0, 18.0], egui::Label::new("Pitch"));
                 let mut pitch = self.source_audio.pitch_semitones;
                 ui.spacing_mut().slider_width = (ui.available_width() - 68.0).max(60.0);
                 let sl = ui.add(
                     egui::Slider::new(&mut pitch, -12.0..=12.0)
+                        .clamping(egui::SliderClamping::Never)
                         .step_by(0.5)
                         .show_value(false),
                 );
                 let dv = ui.add(
                     egui::DragValue::new(&mut pitch)
-                        .range(-12.0..=12.0)
+                        .range(-48.0..=48.0)
                         .speed(0.1)
                         .suffix(" st")
                         .max_decimals(1),
                 );
                 if sl.changed() || dv.changed() {
-                    self.source_audio.pitch_semitones = pitch.clamp(-12.0, 12.0);
+                    self.source_audio.pitch_semitones = pitch.clamp(-48.0, 48.0);
                 }
                 if sl.drag_stopped()
                     || dv.drag_stopped()
@@ -6478,23 +6483,25 @@ impl ClipatronApp {
                     ui.separator();
                     ui.add_space(4.0);
 
-                    // Volume (0%..500% slider, editable up to 1000%)
+                    // Volume (0%..500% slider, editable up to 10000%)
                     ui.horizontal(|ui| {
                         ui.add_sized([50.0, 18.0], egui::Label::new("Volume"));
                         let mut vol_pct = ext.volume * 100.0;
                         ui.spacing_mut().slider_width = (ui.available_width() - 68.0).max(60.0);
                         let resp = ui.add(
-                            egui::Slider::new(&mut vol_pct, 0.0..=500.0).show_value(false),
+                            egui::Slider::new(&mut vol_pct, 0.0..=500.0)
+                                .clamping(egui::SliderClamping::Never)
+                                .show_value(false),
                         );
                         let dv = ui.add(
                             egui::DragValue::new(&mut vol_pct)
-                                .range(0.0..=1000.0)
+                                .range(0.0..=10000.0)
                                 .speed(2.0)
                                 .suffix("%")
                                 .max_decimals(0),
                         );
                         if resp.changed() || dv.changed() {
-                            ext.volume = (vol_pct / 100.0).clamp(0.0, 10.0);
+                            ext.volume = (vol_pct / 100.0).clamp(0.0, 100.0);
                         }
                         if resp.drag_stopped()
                             || dv.drag_stopped()
@@ -6514,18 +6521,19 @@ impl ClipatronApp {
                         ui.spacing_mut().slider_width = (ui.available_width() - 68.0).max(60.0);
                         let sl = ui.add(
                             egui::Slider::new(&mut spd, 0.25..=4.0)
+                                .clamping(egui::SliderClamping::Never)
                                 .logarithmic(true)
                                 .show_value(false),
                         );
                         let dv = ui.add(
                             egui::DragValue::new(&mut spd)
-                                .range(0.25..=8.0)
+                                .range(0.05..=100.0)
                                 .speed(0.02)
                                 .suffix("x")
                                 .max_decimals(2),
                         );
                         if sl.changed() || dv.changed() {
-                            ext.playback_speed = (spd as f64).clamp(0.25, 8.0);
+                            ext.playback_speed = (spd as f64).clamp(0.05, 100.0);
                         }
                         if sl.drag_stopped()
                             || dv.drag_stopped()
@@ -6544,18 +6552,19 @@ impl ClipatronApp {
                         ui.spacing_mut().slider_width = (ui.available_width() - 68.0).max(60.0);
                         let sl = ui.add(
                             egui::Slider::new(&mut pitch, -12.0..=12.0)
+                                .clamping(egui::SliderClamping::Never)
                                 .step_by(0.5)
                                 .show_value(false),
                         );
                         let dv = ui.add(
                             egui::DragValue::new(&mut pitch)
-                                .range(-12.0..=12.0)
+                                .range(-48.0..=48.0)
                                 .speed(0.1)
                                 .suffix(" st")
                                 .max_decimals(1),
                         );
                         if sl.changed() || dv.changed() {
-                            ext.pitch_semitones = pitch.clamp(-12.0, 12.0);
+                            ext.pitch_semitones = pitch.clamp(-48.0, 48.0);
                         }
                         if sl.drag_stopped()
                             || dv.drag_stopped()
@@ -6974,9 +6983,25 @@ impl ClipatronApp {
                         ui.add_space(3.0);
                         ui.horizontal(|ui| {
                             ui.add_sized([58.0, 18.0], egui::Label::new("Strength"));
-                            ui.spacing_mut().slider_width = (ui.available_width() - 56.0).max(60.0);
-                            ui.add(egui::Slider::new(&mut fx.intensity, 0.1..=2.5).show_value(false));
-                            ui.monospace(format!("{:.0}%", fx.intensity * 100.0));
+                            let mut pct = fx.intensity * 100.0;
+                            ui.spacing_mut().slider_width = (ui.available_width() - 74.0).max(56.0);
+                            let sl = ui.add(
+                                egui::Slider::new(&mut pct, 10.0..=500.0)
+                                    .clamping(egui::SliderClamping::Never)
+                                    .show_value(false),
+                            );
+                            let dv = ui
+                                .add(
+                                    egui::DragValue::new(&mut pct)
+                                        .range(1.0..=10000.0)
+                                        .speed(2.0)
+                                        .fixed_decimals(0)
+                                        .suffix("%"),
+                                )
+                                .on_hover_text("Click to type any strength (1%–10000%)");
+                            if sl.changed() || dv.changed() {
+                                fx.intensity = (pct / 100.0).clamp(0.01, 100.0);
+                            }
                         });
                         if fx.kind.uses_focus_point() {
                             ui.horizontal(|ui| {
@@ -7149,7 +7174,7 @@ impl ClipatronApp {
                                     ui.checkbox(&mut sr.enabled, "");
                                     ui.add(
                                         egui::DragValue::new(&mut sr.speed)
-                                            .range(0.25..=8.0)
+                                            .range(0.05..=100.0)
                                             .speed(0.05)
                                             .fixed_decimals(2)
                                             .suffix("×"),
@@ -7574,7 +7599,7 @@ impl ClipatronApp {
 
                             ui.add_space(6.0);
 
-                            // Size (% of video width)
+                            // Size (% of video width; editable up to 5000%)
                             ui.horizontal(|ui| {
                                 ui.add_sized([50.0, 18.0], egui::Label::new("Size"));
                                 let mut size_pct = ov.scale * 100.0;
@@ -7582,26 +7607,26 @@ impl ClipatronApp {
                                     (ui.available_width() - 68.0).max(70.0);
                                 if ui
                                     .add(
-                                        egui::Slider::new(&mut size_pct, 5.0..=150.0)
+                                        egui::Slider::new(&mut size_pct, 5.0..=200.0)
                                             .clamping(egui::SliderClamping::Never)
                                             .show_value(false),
                                     )
                                     .changed()
                                 {
-                                    ov.scale = (size_pct / 100.0).clamp(0.05, 2.5);
+                                    ov.scale = (size_pct / 100.0).clamp(0.01, 50.0);
                                 }
                                 let mut dv_pct = ov.scale * 100.0;
                                 if ui
                                     .add(
                                         egui::DragValue::new(&mut dv_pct)
-                                            .range(5.0..=250.0)
+                                            .range(1.0..=5000.0)
                                             .speed(1.0)
                                             .fixed_decimals(0)
                                             .suffix("%"),
                                     )
                                     .changed()
                                 {
-                                    ov.scale = (dv_pct / 100.0).clamp(0.05, 2.5);
+                                    ov.scale = (dv_pct / 100.0).clamp(0.01, 50.0);
                                 }
                             });
 
@@ -7612,11 +7637,12 @@ impl ClipatronApp {
                                     (ui.available_width() - 68.0).max(70.0);
                                 ui.add(
                                     egui::Slider::new(&mut ov.rotation_deg, -180.0..=180.0)
+                                        .clamping(egui::SliderClamping::Never)
                                         .show_value(false),
                                 );
                                 ui.add(
                                     egui::DragValue::new(&mut ov.rotation_deg)
-                                        .range(-360.0..=360.0)
+                                        .range(-36000.0..=36000.0)
                                         .speed(1.0)
                                         .fixed_decimals(0)
                                         .suffix("°"),
@@ -7642,17 +7668,20 @@ impl ClipatronApp {
                                 ui.add_sized([50.0, 18.0], egui::Label::new("Opacity"));
                                 let mut op_pct = ov.opacity * 100.0;
                                 ui.spacing_mut().slider_width =
-                                    (ui.available_width() - 56.0).max(70.0);
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut op_pct, 0.0..=100.0)
-                                            .show_value(false),
-                                    )
-                                    .changed()
-                                {
+                                    (ui.available_width() - 68.0).max(60.0);
+                                let sl = ui.add(
+                                    egui::Slider::new(&mut op_pct, 0.0..=100.0).show_value(false),
+                                );
+                                let dv = ui.add(
+                                    egui::DragValue::new(&mut op_pct)
+                                        .range(0.0..=100.0)
+                                        .speed(1.0)
+                                        .fixed_decimals(0)
+                                        .suffix("%"),
+                                );
+                                if sl.changed() || dv.changed() {
                                     ov.opacity = (op_pct / 100.0).clamp(0.0, 1.0);
                                 }
-                                ui.monospace(format!("{:.0}%", op_pct));
                             });
 
                             // X position
@@ -7660,18 +7689,22 @@ impl ClipatronApp {
                                 ui.add_sized([50.0, 18.0], egui::Label::new("Pos X"));
                                 let mut x_pct = ov.pos_x * 100.0;
                                 ui.spacing_mut().slider_width =
-                                    (ui.available_width() - 56.0).max(70.0);
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut x_pct, 0.0..=100.0)
-                                            .clamping(egui::SliderClamping::Never)
-                                            .show_value(false),
-                                    )
-                                    .changed()
-                                {
-                                    ov.pos_x = (x_pct / 100.0).clamp(-0.25, 1.25);
+                                    (ui.available_width() - 68.0).max(60.0);
+                                let sl = ui.add(
+                                    egui::Slider::new(&mut x_pct, 0.0..=100.0)
+                                        .clamping(egui::SliderClamping::Never)
+                                        .show_value(false),
+                                );
+                                let dv = ui.add(
+                                    egui::DragValue::new(&mut x_pct)
+                                        .range(-500.0..=600.0)
+                                        .speed(1.0)
+                                        .fixed_decimals(0)
+                                        .suffix("%"),
+                                );
+                                if sl.changed() || dv.changed() {
+                                    ov.pos_x = (x_pct / 100.0).clamp(-5.0, 6.0);
                                 }
-                                ui.monospace(format!("{:.0}%", x_pct));
                             });
 
                             // Y position
@@ -7679,18 +7712,22 @@ impl ClipatronApp {
                                 ui.add_sized([50.0, 18.0], egui::Label::new("Pos Y"));
                                 let mut y_pct = ov.pos_y * 100.0;
                                 ui.spacing_mut().slider_width =
-                                    (ui.available_width() - 56.0).max(70.0);
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut y_pct, 0.0..=100.0)
-                                            .clamping(egui::SliderClamping::Never)
-                                            .show_value(false),
-                                    )
-                                    .changed()
-                                {
-                                    ov.pos_y = (y_pct / 100.0).clamp(-0.25, 1.25);
+                                    (ui.available_width() - 68.0).max(60.0);
+                                let sl = ui.add(
+                                    egui::Slider::new(&mut y_pct, 0.0..=100.0)
+                                        .clamping(egui::SliderClamping::Never)
+                                        .show_value(false),
+                                );
+                                let dv = ui.add(
+                                    egui::DragValue::new(&mut y_pct)
+                                        .range(-500.0..=600.0)
+                                        .speed(1.0)
+                                        .fixed_decimals(0)
+                                        .suffix("%"),
+                                );
+                                if sl.changed() || dv.changed() {
+                                    ov.pos_y = (y_pct / 100.0).clamp(-5.0, 6.0);
                                 }
-                                ui.monospace(format!("{:.0}%", y_pct));
                             });
 
                             ui.add_space(4.0);
@@ -7729,11 +7766,12 @@ impl ClipatronApp {
                                         (ui.available_width() - 62.0).max(60.0);
                                     let sl = ui.add(
                                         egui::Slider::new(&mut spd, 0.25..=4.0)
+                                            .clamping(egui::SliderClamping::Never)
                                             .logarithmic(true)
                                             .show_value(false),
                                     );
                                     if sl.changed() {
-                                        ov.playback_speed = (spd as f64).clamp(0.25, 8.0);
+                                        ov.playback_speed = (spd as f64).clamp(0.05, 100.0);
                                     }
                                     if sl.drag_stopped() {
                                         overlay_audio_dirty = true;
@@ -7741,13 +7779,13 @@ impl ClipatronApp {
                                     let mut spd_dv = ov.playback_speed;
                                     let dv = ui.add(
                                         egui::DragValue::new(&mut spd_dv)
-                                            .range(0.25..=8.0)
+                                            .range(0.05..=100.0)
                                             .speed(0.05)
                                             .fixed_decimals(2)
                                             .suffix("x"),
                                     );
                                     if dv.changed() {
-                                        ov.playback_speed = spd_dv.clamp(0.25, 8.0);
+                                        ov.playback_speed = spd_dv.clamp(0.05, 100.0);
                                         overlay_audio_dirty = true;
                                     }
                                 });
@@ -7800,18 +7838,19 @@ impl ClipatronApp {
                                                     (ui.available_width() - 68.0).max(60.0);
                                                 let vsl = ui.add(
                                                     egui::Slider::new(&mut vol_pct, 0.0..=500.0)
+                                                        .clamping(egui::SliderClamping::Never)
                                                         .show_value(false),
                                                 );
                                                 let vdv = ui.add(
                                                     egui::DragValue::new(&mut vol_pct)
-                                                        .range(0.0..=1000.0)
+                                                        .range(0.0..=10000.0)
                                                         .speed(2.0)
                                                         .suffix("%")
                                                         .max_decimals(0),
                                                 );
                                                 if vsl.changed() || vdv.changed() {
                                                     ov.audio_volume =
-                                                        (vol_pct / 100.0).clamp(0.0, 10.0);
+                                                        (vol_pct / 100.0).clamp(0.0, 100.0);
                                                 }
                                                 if vsl.drag_stopped()
                                                     || vdv.drag_stopped()
@@ -7835,13 +7874,14 @@ impl ClipatronApp {
                                                         &mut ov.audio_pitch_semitones,
                                                         -12.0..=12.0,
                                                     )
+                                                    .clamping(egui::SliderClamping::Never)
                                                     .show_value(false),
                                                 );
                                                 let pdv = ui.add(
                                                     egui::DragValue::new(
                                                         &mut ov.audio_pitch_semitones,
                                                     )
-                                                    .range(-12.0..=12.0)
+                                                    .range(-48.0..=48.0)
                                                     .speed(0.1)
                                                     .suffix(" st")
                                                     .max_decimals(1),
@@ -9589,35 +9629,43 @@ impl ClipatronApp {
                             ui.add_sized([44.0, 18.0], egui::Label::new("Pos X"));
                             let mut x_pct = self.caption.pos_x * 100.0;
                             ui.spacing_mut().slider_width =
-                                (ui.available_width() - 56.0).max(70.0);
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut x_pct, 0.0..=100.0)
-                                        .clamping(egui::SliderClamping::Never)
-                                        .show_value(false),
-                                )
-                                .changed()
-                            {
-                                self.caption.pos_x = (x_pct / 100.0).clamp(-0.25, 1.25);
+                                (ui.available_width() - 68.0).max(56.0);
+                            let sl = ui.add(
+                                egui::Slider::new(&mut x_pct, 0.0..=100.0)
+                                    .clamping(egui::SliderClamping::Never)
+                                    .show_value(false),
+                            );
+                            let dv = ui.add(
+                                egui::DragValue::new(&mut x_pct)
+                                    .range(-500.0..=600.0)
+                                    .speed(1.0)
+                                    .fixed_decimals(0)
+                                    .suffix("%"),
+                            );
+                            if sl.changed() || dv.changed() {
+                                self.caption.pos_x = (x_pct / 100.0).clamp(-5.0, 6.0);
                             }
-                            ui.monospace(format!("{:.0}%", x_pct));
                         });
                         ui.horizontal(|ui| {
                             ui.add_sized([44.0, 18.0], egui::Label::new("Pos Y"));
                             let mut y_pct = self.caption.pos_y * 100.0;
                             ui.spacing_mut().slider_width =
-                                (ui.available_width() - 56.0).max(70.0);
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut y_pct, 0.0..=100.0)
-                                        .clamping(egui::SliderClamping::Never)
-                                        .show_value(false),
-                                )
-                                .changed()
-                            {
-                                self.caption.pos_y = (y_pct / 100.0).clamp(-0.25, 1.25);
+                                (ui.available_width() - 68.0).max(56.0);
+                            let sl = ui.add(
+                                egui::Slider::new(&mut y_pct, 0.0..=100.0)
+                                    .clamping(egui::SliderClamping::Never)
+                                    .show_value(false),
+                            );
+                            let dv = ui.add(
+                                egui::DragValue::new(&mut y_pct)
+                                    .range(-500.0..=600.0)
+                                    .speed(1.0)
+                                    .fixed_decimals(0)
+                                    .suffix("%"),
+                            );
+                            if sl.changed() || dv.changed() {
+                                self.caption.pos_y = (y_pct / 100.0).clamp(-5.0, 6.0);
                             }
-                            ui.monospace(format!("{:.0}%", y_pct));
                         });
                         ui.horizontal(|ui| {
                             ui.add_sized([44.0, 18.0], egui::Label::new("Size"));
@@ -9630,12 +9678,12 @@ impl ClipatronApp {
                             );
                             ui.add(
                                 egui::DragValue::new(&mut self.caption.free_size_scale)
-                                    .range(0.1..=20.0)
+                                    .range(0.05..=100.0)
                                     .speed(0.05)
                                     .fixed_decimals(2)
                                     .suffix("x"),
                             )
-                            .on_hover_text("Independent size multiplier for this freeform text (does not affect captions)");
+                            .on_hover_text("Independent size multiplier for this freeform text (0.05x–100x; does not affect captions)");
                             if (self.caption.free_size_scale - 1.0).abs() > 0.01
                                 && ui.small_button("1x").clicked()
                             {
@@ -9651,11 +9699,12 @@ impl ClipatronApp {
                                     &mut self.caption.free_rotation_deg,
                                     -180.0..=180.0,
                                 )
+                                .clamping(egui::SliderClamping::Never)
                                 .show_value(false),
                             );
                             ui.add(
                                 egui::DragValue::new(&mut self.caption.free_rotation_deg)
-                                    .range(-360.0..=360.0)
+                                    .range(-36000.0..=36000.0)
                                     .speed(1.0)
                                     .fixed_decimals(0)
                                     .suffix("°"),
@@ -9690,14 +9739,26 @@ impl ClipatronApp {
                                 .on_hover_text("ON: automatically wrap long lines to fit video width.\nOFF: keep each line unwrapped.");
                             if ui
                                 .checkbox(&mut self.caption.free_primary_timed, "On Timeline")
-                                .on_hover_text("Toggle ON to place this text on the bottom timeline and set when it appears (OFF by default)")
+                                .on_hover_text("Show this text on the bottom timeline and control when it appears")
                                 .changed()
-                                && self.caption.free_primary_timed
-                                && self.caption.free_primary_start_secs.is_none()
                             {
-                                self.caption.free_primary_start_secs = Some(cur_pos);
-                                self.caption.free_primary_end_secs =
-                                    Some((cur_pos + 3.0).min(dur_max));
+                                if self.caption.free_primary_timed {
+                                    if self.caption.free_primary_start_secs.is_none()
+                                        || self.caption.free_primary_end_secs.is_none()
+                                    {
+                                        let def_s = if cur_pos >= dur_max - 0.15 {
+                                            (dur_max - 3.0).max(clip_s).max(0.0)
+                                        } else {
+                                            cur_pos
+                                        };
+                                        let def_e = (def_s + 3.0).min(dur_max).max((def_s + 0.1).min(dur_max));
+                                        self.caption.free_primary_start_secs = Some(def_s);
+                                        self.caption.free_primary_end_secs = Some(def_e);
+                                    }
+                                } else {
+                                    self.caption.free_primary_start_secs = None;
+                                    self.caption.free_primary_end_secs = None;
+                                }
                             }
                             if ui.small_button("Center").clicked() {
                                 self.caption.pos_x = 0.5;
@@ -9705,47 +9766,77 @@ impl ClipatronApp {
                                 self.caption.free_rotation_deg = 0.0;
                             }
                         });
-                        if self.caption.free_primary_timed {
-                            ui.horizontal_wrapped(|ui| {
-                                let mut s = self.caption.free_primary_start_secs.unwrap_or(0.0);
-                                let mut e = self
-                                    .caption
-                                    .free_primary_end_secs
-                                    .unwrap_or(self.trim_end_secs.max(s + 0.1));
-                                ui.label("Show");
-                                if ui
-                                    .add(
-                                        egui::DragValue::new(&mut s)
-                                            .range(0.0..=(e - 0.05).max(0.0))
-                                            .speed(0.05)
-                                            .suffix("s")
-                                            .max_decimals(2),
-                                    )
-                                    .changed()
-                                {
-                                    self.caption.free_primary_start_secs = Some(s);
-                                }
-                                if ui.small_button("Start").on_hover_text("Set to Clip Start").clicked() {
-                                    self.caption.free_primary_start_secs = Some(clip_s);
-                                }
-                                ui.label("to");
-                                if ui
-                                    .add(
-                                        egui::DragValue::new(&mut e)
-                                            .range((s + 0.05).min(dur_max)..=dur_max)
-                                            .speed(0.05)
-                                            .suffix("s")
-                                            .max_decimals(2),
-                                    )
-                                    .changed()
-                                {
+                        ui.horizontal_wrapped(|ui| {
+                            let mut s = self.caption.free_primary_start_secs.unwrap_or(clip_s);
+                            let mut e = self
+                                .caption
+                                .free_primary_end_secs
+                                .unwrap_or(clip_e.max(s + 0.1));
+                            ui.label("Show");
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut s)
+                                        .range(0.0..=(e - 0.05).max(0.0))
+                                        .speed(0.05)
+                                        .suffix("s")
+                                        .max_decimals(2),
+                                )
+                                .changed()
+                            {
+                                self.caption.free_primary_timed = true;
+                                self.caption.free_primary_start_secs = Some(s);
+                                if self.caption.free_primary_end_secs.is_none() {
                                     self.caption.free_primary_end_secs = Some(e);
                                 }
-                                if ui.small_button("End").on_hover_text("Set to Clip End").clicked() {
-                                    self.caption.free_primary_end_secs = Some(clip_e.max(s + 0.05));
+                            }
+                            if ui.small_button("Start").on_hover_text("Set to Clip Start & show on timeline").clicked() {
+                                self.caption.free_primary_timed = true;
+                                self.caption.free_primary_start_secs = Some(clip_s);
+                                if self.caption.free_primary_end_secs.is_none() {
+                                    self.caption.free_primary_end_secs = Some(clip_e.max(clip_s + 0.05));
                                 }
-                            });
-                        }
+                            }
+                            if ui.small_button("Now").on_hover_text("Set start to playhead & show on timeline").clicked() {
+                                let ns = cur_pos.min((e - 0.05).max(0.0));
+                                self.caption.free_primary_timed = true;
+                                self.caption.free_primary_start_secs = Some(ns);
+                                if self.caption.free_primary_end_secs.is_none() {
+                                    self.caption.free_primary_end_secs = Some(e.max(ns + 0.05));
+                                }
+                            }
+                            ui.label("→");
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut e)
+                                        .range((s + 0.05).min(dur_max)..=dur_max)
+                                        .speed(0.05)
+                                        .suffix("s")
+                                        .max_decimals(2),
+                                )
+                                .changed()
+                            {
+                                self.caption.free_primary_timed = true;
+                                self.caption.free_primary_end_secs = Some(e);
+                                if self.caption.free_primary_start_secs.is_none() {
+                                    self.caption.free_primary_start_secs = Some(s);
+                                }
+                            }
+                            if ui.small_button("Now").on_hover_text("Set end to playhead & show on timeline").clicked() {
+                                let ne = cur_pos.max(s + 0.05).min(dur_max);
+                                self.caption.free_primary_timed = true;
+                                self.caption.free_primary_end_secs = Some(ne);
+                                if self.caption.free_primary_start_secs.is_none() {
+                                    self.caption.free_primary_start_secs = Some(s);
+                                }
+                            }
+                            if ui.small_button("End").on_hover_text("Set to Clip End & show on timeline").clicked() {
+                                self.caption.free_primary_timed = true;
+                                self.caption.free_primary_end_secs = Some(clip_e.max(s + 0.05));
+                                if self.caption.free_primary_start_secs.is_none() {
+                                    self.caption.free_primary_start_secs = Some(s);
+                                }
+                            }
+                        });
                         render_text_visual_fx_controls(
                             ui,
                             "free_primary_vfx",
@@ -9814,35 +9905,43 @@ impl ClipatronApp {
                             ui.add_sized([44.0, 18.0], egui::Label::new("Pos X"));
                             let mut x_pct = it.pos_x * 100.0;
                             ui.spacing_mut().slider_width =
-                                (ui.available_width() - 56.0).max(70.0);
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut x_pct, 0.0..=100.0)
-                                        .clamping(egui::SliderClamping::Never)
-                                        .show_value(false),
-                                )
-                                .changed()
-                            {
-                                it.pos_x = (x_pct / 100.0).clamp(-0.25, 1.25);
+                                (ui.available_width() - 68.0).max(56.0);
+                            let sl = ui.add(
+                                egui::Slider::new(&mut x_pct, 0.0..=100.0)
+                                    .clamping(egui::SliderClamping::Never)
+                                    .show_value(false),
+                            );
+                            let dv = ui.add(
+                                egui::DragValue::new(&mut x_pct)
+                                    .range(-500.0..=600.0)
+                                    .speed(1.0)
+                                    .fixed_decimals(0)
+                                    .suffix("%"),
+                            );
+                            if sl.changed() || dv.changed() {
+                                it.pos_x = (x_pct / 100.0).clamp(-5.0, 6.0);
                             }
-                            ui.monospace(format!("{:.0}%", x_pct));
                         });
                         ui.horizontal(|ui| {
                             ui.add_sized([44.0, 18.0], egui::Label::new("Pos Y"));
                             let mut y_pct = it.pos_y * 100.0;
                             ui.spacing_mut().slider_width =
-                                (ui.available_width() - 56.0).max(70.0);
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut y_pct, 0.0..=100.0)
-                                        .clamping(egui::SliderClamping::Never)
-                                        .show_value(false),
-                                )
-                                .changed()
-                            {
-                                it.pos_y = (y_pct / 100.0).clamp(-0.25, 1.25);
+                                (ui.available_width() - 68.0).max(56.0);
+                            let sl = ui.add(
+                                egui::Slider::new(&mut y_pct, 0.0..=100.0)
+                                    .clamping(egui::SliderClamping::Never)
+                                    .show_value(false),
+                            );
+                            let dv = ui.add(
+                                egui::DragValue::new(&mut y_pct)
+                                    .range(-500.0..=600.0)
+                                    .speed(1.0)
+                                    .fixed_decimals(0)
+                                    .suffix("%"),
+                            );
+                            if sl.changed() || dv.changed() {
+                                it.pos_y = (y_pct / 100.0).clamp(-5.0, 6.0);
                             }
-                            ui.monospace(format!("{:.0}%", y_pct));
                         });
                         ui.horizontal(|ui| {
                             ui.add_sized([44.0, 18.0], egui::Label::new("Size"));
@@ -9855,7 +9954,7 @@ impl ClipatronApp {
                             );
                             ui.add(
                                 egui::DragValue::new(&mut it.size_scale)
-                                    .range(0.1..=20.0)
+                                    .range(0.05..=100.0)
                                     .speed(0.05)
                                     .fixed_decimals(2)
                                     .suffix("x"),
@@ -9867,11 +9966,12 @@ impl ClipatronApp {
                                 (ui.available_width() - 62.0).max(60.0);
                             ui.add(
                                 egui::Slider::new(&mut it.rotation_deg, -180.0..=180.0)
+                                    .clamping(egui::SliderClamping::Never)
                                     .show_value(false),
                             );
                             ui.add(
                                 egui::DragValue::new(&mut it.rotation_deg)
-                                    .range(-360.0..=360.0)
+                                    .range(-36000.0..=36000.0)
                                     .speed(1.0)
                                     .fixed_decimals(0)
                                     .suffix("°"),
@@ -9903,13 +10003,24 @@ impl ClipatronApp {
                                 .on_hover_text("ON: automatically wrap long lines to fit video width.\nOFF: keep each line unwrapped.");
                             if ui
                                 .checkbox(&mut it.timed, "On Timeline")
-                                .on_hover_text("Toggle ON to place this text on the bottom timeline and set when it appears (OFF by default)")
+                                .on_hover_text("Show this text on the bottom timeline and control when it appears")
                                 .changed()
-                                && it.timed
-                                && it.start_secs.is_none()
                             {
-                                it.start_secs = Some(cur_pos);
-                                it.end_secs = Some((cur_pos + 3.0).min(dur_max));
+                                if it.timed {
+                                    if it.start_secs.is_none() || it.end_secs.is_none() {
+                                        let def_s = if cur_pos >= dur_max - 0.15 {
+                                            (dur_max - 3.0).max(clip_s).max(0.0)
+                                        } else {
+                                            cur_pos
+                                        };
+                                        let def_e = (def_s + 3.0).min(dur_max).max((def_s + 0.1).min(dur_max));
+                                        it.start_secs = Some(def_s);
+                                        it.end_secs = Some(def_e);
+                                    }
+                                } else {
+                                    it.start_secs = None;
+                                    it.end_secs = None;
+                                }
                             }
                             if ui.small_button("Center").clicked() {
                                 it.pos_x = 0.5;
@@ -9917,44 +10028,74 @@ impl ClipatronApp {
                                 it.rotation_deg = 0.0;
                             }
                         });
-                        if it.timed {
-                            ui.horizontal_wrapped(|ui| {
-                                let mut s = it.start_secs.unwrap_or(0.0);
-                                let mut e = it.end_secs.unwrap_or(self.trim_end_secs.max(s + 0.1));
-                                ui.label("Show");
-                                if ui
-                                    .add(
-                                        egui::DragValue::new(&mut s)
-                                            .range(0.0..=(e - 0.05).max(0.0))
-                                            .speed(0.05)
-                                            .suffix("s")
-                                            .max_decimals(2),
-                                    )
-                                    .changed()
-                                {
-                                    it.start_secs = Some(s);
-                                }
-                                if ui.small_button("Start").on_hover_text("Set to Clip Start").clicked() {
-                                    it.start_secs = Some(clip_s);
-                                }
-                                ui.label("to");
-                                if ui
-                                    .add(
-                                        egui::DragValue::new(&mut e)
-                                            .range((s + 0.05).min(dur_max)..=dur_max)
-                                            .speed(0.05)
-                                            .suffix("s")
-                                            .max_decimals(2),
-                                    )
-                                    .changed()
-                                {
+                        ui.horizontal_wrapped(|ui| {
+                            let mut s = it.start_secs.unwrap_or(clip_s);
+                            let mut e = it.end_secs.unwrap_or(clip_e.max(s + 0.1));
+                            ui.label("Show");
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut s)
+                                        .range(0.0..=(e - 0.05).max(0.0))
+                                        .speed(0.05)
+                                        .suffix("s")
+                                        .max_decimals(2),
+                                )
+                                .changed()
+                            {
+                                it.timed = true;
+                                it.start_secs = Some(s);
+                                if it.end_secs.is_none() {
                                     it.end_secs = Some(e);
                                 }
-                                if ui.small_button("End").on_hover_text("Set to Clip End").clicked() {
-                                    it.end_secs = Some(clip_e.max(s + 0.05));
+                            }
+                            if ui.small_button("Start").on_hover_text("Set to Clip Start & show on timeline").clicked() {
+                                it.timed = true;
+                                it.start_secs = Some(clip_s);
+                                if it.end_secs.is_none() {
+                                    it.end_secs = Some(clip_e.max(clip_s + 0.05));
                                 }
-                            });
-                        }
+                            }
+                            if ui.small_button("Now").on_hover_text("Set start to playhead & show on timeline").clicked() {
+                                let ns = cur_pos.min((e - 0.05).max(0.0));
+                                it.timed = true;
+                                it.start_secs = Some(ns);
+                                if it.end_secs.is_none() {
+                                    it.end_secs = Some(e.max(ns + 0.05));
+                                }
+                            }
+                            ui.label("→");
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut e)
+                                        .range((s + 0.05).min(dur_max)..=dur_max)
+                                        .speed(0.05)
+                                        .suffix("s")
+                                        .max_decimals(2),
+                                )
+                                .changed()
+                            {
+                                it.timed = true;
+                                it.end_secs = Some(e);
+                                if it.start_secs.is_none() {
+                                    it.start_secs = Some(s);
+                                }
+                            }
+                            if ui.small_button("Now").on_hover_text("Set end to playhead & show on timeline").clicked() {
+                                let ne = cur_pos.max(s + 0.05).min(dur_max);
+                                it.timed = true;
+                                it.end_secs = Some(ne);
+                                if it.start_secs.is_none() {
+                                    it.start_secs = Some(s);
+                                }
+                            }
+                            if ui.small_button("End").on_hover_text("Set to Clip End & show on timeline").clicked() {
+                                it.timed = true;
+                                it.end_secs = Some(clip_e.max(s + 0.05));
+                                if it.start_secs.is_none() {
+                                    it.start_secs = Some(s);
+                                }
+                            }
+                        });
                         render_text_visual_fx_controls(
                             ui,
                             &format!("extra_free_vfx_{}", it.id),
@@ -10161,12 +10302,12 @@ impl ClipatronApp {
                 );
                 ui.add(
                     egui::DragValue::new(&mut self.caption.size_scale)
-                        .range(0.1..=20.0)
+                        .range(0.05..=100.0)
                         .speed(0.05)
                         .fixed_decimals(2)
                         .suffix("x"),
                 )
-                .on_hover_text("Caption font size multiplier for Top Banner & Top/Bottom text (0.1x–20.0x; freeform text sizes are set independently above)");
+                .on_hover_text("Caption font size multiplier for Top Banner & Top/Bottom text (0.05x–100x; freeform text sizes are set independently above)");
                 if (self.caption.size_scale - 1.0).abs() > 0.01 && ui.small_button("1x").clicked() {
                     self.caption.size_scale = 1.0;
                 }
@@ -10306,7 +10447,7 @@ impl ClipatronApp {
                                 if ui
                                     .add(
                                         egui::DragValue::new(&mut spd_val)
-                                            .range(0.1..=16.0)
+                                            .range(0.05..=100.0)
                                             .speed(0.05)
                                             .fixed_decimals(2)
                                             .suffix("×"),
@@ -10956,7 +11097,7 @@ impl ClipatronApp {
                             ui.add_space(4.0);
                             let lanes_area_resp = ScrollArea::vertical()
                                 .id_salt("timeline_tracks_scroll")
-                                .max_height(106.0)
+                                .max_height(142.0)
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| {
                                     let hover_pos = ctx.input(|i| i.pointer.hover_pos());
@@ -11755,7 +11896,10 @@ impl ClipatronApp {
                                         let mut timed_texts: Vec<(TimedTextTarget, String, f64, f64)> =
                                             Vec::new();
                                         if self.caption.is_top_bottom_enabled()
-                                            && self.caption.top_bottom_timed
+                                            && (self.caption.top_bottom_timed
+                                                || self.caption.top_bottom_start_secs.is_some()
+                                                || self.caption.top_bottom_end_secs.is_some()
+                                                || self.caption.has_top_bottom_motion())
                                         {
                                             let s = self
                                                 .caption
@@ -11775,7 +11919,10 @@ impl ClipatronApp {
                                             ));
                                         }
                                         if self.caption.is_free_enabled()
-                                            && self.caption.free_primary_timed
+                                            && (self.caption.free_primary_timed
+                                                || self.caption.free_primary_start_secs.is_some()
+                                                || self.caption.free_primary_end_secs.is_some()
+                                                || self.caption.has_free_primary_motion())
                                         {
                                             let s = self
                                                 .caption
@@ -11800,7 +11947,12 @@ impl ClipatronApp {
                                             ));
                                         }
                                         for it in &self.caption.extra_free_texts {
-                                            if it.enabled && it.timed {
+                                            if it.enabled
+                                                && (it.timed
+                                                    || it.start_secs.is_some()
+                                                    || it.end_secs.is_some()
+                                                    || it.has_motion_animation())
+                                            {
                                                 let s = it
                                                     .start_secs
                                                     .unwrap_or(self.trim_start_secs)
@@ -18579,8 +18731,17 @@ impl ClipatronApp {
                                     ui.add_space(4.0);
                                     ui.horizontal(|ui| {
                                         ui.add_sized([74.0, 20.0], egui::Label::new("Gap"));
+                                        ui.spacing_mut().slider_width =
+                                            (ui.available_width() - 72.0).max(60.0);
                                         ui.add(
                                             egui::Slider::new(&mut self.combine_gap_px, 0..=40)
+                                                .clamping(egui::SliderClamping::Never)
+                                                .show_value(false),
+                                        );
+                                        ui.add(
+                                            egui::DragValue::new(&mut self.combine_gap_px)
+                                                .range(0..=2000)
+                                                .speed(1.0)
                                                 .suffix(" px"),
                                         );
                                     });
@@ -20739,21 +20900,50 @@ fn render_text_visual_fx_controls(ui: &mut egui::Ui, id_salt: &str, fx: &mut Tex
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.add_sized([54.0, 18.0], egui::Label::new(RichText::new("Blur").size(10.5)));
-            ui.spacing_mut().slider_width = (ui.available_width() - 52.0).max(60.0);
-            ui.add(egui::Slider::new(&mut fx.blur, 0.0..=12.0).show_value(false));
-            ui.monospace(format!("{:.1}", fx.blur));
+            ui.spacing_mut().slider_width = (ui.available_width() - 68.0).max(52.0);
+            ui.add(
+                egui::Slider::new(&mut fx.blur, 0.0..=12.0)
+                    .clamping(egui::SliderClamping::Never)
+                    .show_value(false),
+            );
+            ui.add(
+                egui::DragValue::new(&mut fx.blur)
+                    .range(0.0..=80.0)
+                    .speed(0.1)
+                    .fixed_decimals(1),
+            );
         });
         ui.horizontal(|ui| {
             ui.add_sized([54.0, 18.0], egui::Label::new(RichText::new("RGB Split").size(10.5)));
-            ui.spacing_mut().slider_width = (ui.available_width() - 52.0).max(60.0);
-            ui.add(egui::Slider::new(&mut fx.rgb_split, 0.0..=20.0).show_value(false));
-            ui.monospace(format!("{:.0}px", fx.rgb_split));
+            ui.spacing_mut().slider_width = (ui.available_width() - 68.0).max(52.0);
+            ui.add(
+                egui::Slider::new(&mut fx.rgb_split, 0.0..=20.0)
+                    .clamping(egui::SliderClamping::Never)
+                    .show_value(false),
+            );
+            ui.add(
+                egui::DragValue::new(&mut fx.rgb_split)
+                    .range(0.0..=160.0)
+                    .speed(0.5)
+                    .fixed_decimals(0)
+                    .suffix("px"),
+            );
         });
         ui.horizontal(|ui| {
             ui.add_sized([54.0, 18.0], egui::Label::new(RichText::new("Shake").size(10.5)));
-            ui.spacing_mut().slider_width = (ui.available_width() - 52.0).max(60.0);
-            ui.add(egui::Slider::new(&mut fx.shake, 0.0..=2.5).show_value(false));
-            ui.monospace(format!("{:.1}x", fx.shake));
+            ui.spacing_mut().slider_width = (ui.available_width() - 68.0).max(52.0);
+            ui.add(
+                egui::Slider::new(&mut fx.shake, 0.0..=2.5)
+                    .clamping(egui::SliderClamping::Never)
+                    .show_value(false),
+            );
+            ui.add(
+                egui::DragValue::new(&mut fx.shake)
+                    .range(0.0..=50.0)
+                    .speed(0.05)
+                    .fixed_decimals(2)
+                    .suffix("x"),
+            );
         });
     });
 }

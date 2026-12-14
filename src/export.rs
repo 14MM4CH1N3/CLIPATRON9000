@@ -283,7 +283,7 @@ pub fn build_speed_segments(
     base_speed: f64,
     regions: &[SpeedRegion],
 ) -> Vec<(f64, f64, f64)> {
-    let base = base_speed.clamp(0.0625, 32.0);
+    let base = base_speed.clamp(0.05, 100.0);
     if clip_end <= clip_start + 0.005 {
         return vec![(clip_start, clip_end, base)];
     }
@@ -313,10 +313,10 @@ pub fn build_speed_segments(
         let mut mul = 1.0_f64;
         for r in regions {
             if r.enabled && r.end_secs > r.start_secs + 0.005 && mid >= r.start_secs && mid <= r.end_secs {
-                mul = r.speed.clamp(0.25, 8.0);
+                mul = r.speed.clamp(0.05, 100.0);
             }
         }
-        let eff = (base * mul).clamp(0.0625, 32.0);
+        let eff = (base * mul).clamp(0.05, 100.0);
         if let Some(last) = out.last_mut() {
             if (last.2 - eff).abs() < 1e-4 {
                 last.1 = b;
@@ -389,7 +389,7 @@ pub fn map_output_elapsed_to_src_time(
 
 /// Instantaneous effective playback speed multiplier at timeline timestamp `t_src`.
 pub fn effective_speed_at(t_src: f64, base_speed: f64, regions: &[SpeedRegion]) -> f64 {
-    let base = base_speed.clamp(0.0625, 32.0);
+    let base = base_speed.clamp(0.05, 100.0);
     let mut mul = 1.0_f64;
     for r in regions {
         if r.enabled
@@ -397,10 +397,10 @@ pub fn effective_speed_at(t_src: f64, base_speed: f64, regions: &[SpeedRegion]) 
             && t_src >= r.start_secs
             && t_src <= r.end_secs
         {
-            mul = r.speed.clamp(0.25, 8.0);
+            mul = r.speed.clamp(0.05, 100.0);
         }
     }
-    (base * mul).clamp(0.0625, 32.0)
+    (base * mul).clamp(0.05, 100.0)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1725,7 +1725,7 @@ pub fn compute_bitrate_budget(
 }
 
 pub fn build_atempo_chain(speed: f64) -> String {
-    let mut remaining = speed.clamp(0.0625, 32.0);
+    let mut remaining = speed.clamp(0.05, 100.0);
     let mut parts = Vec::new();
     while remaining > 2.0 + 1e-6 {
         parts.push("atempo=2.0".to_string());
@@ -1747,8 +1747,8 @@ pub fn build_pitch_and_speed_audio_filter(
     pitch_semitones: f32,
     sample_rate: u32,
 ) -> Option<String> {
-    let spd = speed.clamp(0.0625, 32.0);
-    let pitch = pitch_semitones.clamp(-12.0, 12.0);
+    let spd = speed.clamp(0.05, 100.0);
+    let pitch = pitch_semitones.clamp(-48.0, 48.0);
     let speed_changed = (spd - 1.0).abs() > 0.001;
     let pitch_changed = pitch.abs() > 0.01;
     if !speed_changed && !pitch_changed {
@@ -1758,8 +1758,8 @@ pub fn build_pitch_and_speed_audio_filter(
         return Some(build_atempo_chain(spd));
     }
     let pitch_factor = 2.0_f64.powf(pitch as f64 / 12.0);
-    let new_rate = (sample_rate as f64 * pitch_factor).clamp(4000.0, 384_000.0);
-    let rem_tempo = (spd / pitch_factor).clamp(0.0625, 32.0);
+    let new_rate = (sample_rate as f64 * pitch_factor).clamp(2000.0, 384_000.0);
+    let rem_tempo = (spd / pitch_factor).clamp(0.05, 100.0);
     let mut parts = vec![format!("asetrate={new_rate:.2},aresample={sample_rate}")];
     if (rem_tempo - 1.0).abs() > 0.001 {
         parts.push(build_atempo_chain(rem_tempo));
@@ -1811,7 +1811,7 @@ pub fn build_source_audio_filters(
     {
         parts.push(mutes);
     }
-    let vol = settings.volume.clamp(0.0, 10.0);
+    let vol = settings.volume.clamp(0.0, 100.0);
     if (vol - 1.0).abs() > 0.005 {
         parts.push(format!("volume={vol:.3}"));
     }
@@ -1925,7 +1925,7 @@ fn run_export_sync(
         ));
     }
 
-    let speed = req.speed.clamp(0.25, 16.0);
+    let speed = req.speed.clamp(0.05, 100.0);
     let output_duration = compute_output_duration_with_speed_regions(
         req.start_secs,
         req.end_secs,
@@ -2237,11 +2237,11 @@ fn build_ffmpeg_command(
                 continue;
             }
             let ext_spd = if ext.playback_speed.is_finite() && ext.playback_speed > 0.01 {
-                ext.playback_speed.clamp(0.25, 8.0)
+                ext.playback_speed.clamp(0.05, 100.0)
             } else {
                 1.0
             };
-            let effective_speed = (speed * ext_spd).clamp(0.0625, 32.0);
+            let effective_speed = (speed * ext_spd).clamp(0.05, 100.0);
             let (src_start, src_end) = ext.resolved_source_window();
             let pre_elapsed = (ov_start - track_start).max(0.0) * ext_spd;
             let ext_seek = (src_start + pre_elapsed).max(0.0);
@@ -2272,10 +2272,10 @@ fn build_ffmpeg_command(
             next_input += 1;
             attached_exts.push(AttachedExtAudio {
                 input_idx: idx,
-                volume: ext.volume.clamp(0.0, 10.0),
+                volume: ext.volume.clamp(0.0, 100.0),
                 delay_ms,
                 effective_speed,
-                pitch_semitones: ext.pitch_semitones.clamp(-12.0, 12.0),
+                pitch_semitones: ext.pitch_semitones.clamp(-48.0, 48.0),
                 atrim_dur: None,
             });
         }
@@ -2300,8 +2300,8 @@ fn build_ffmpeg_command(
             if ov_end <= ov_start + 0.005 {
                 continue;
             }
-            let ov_speed = ov.playback_speed.clamp(0.25, 8.0);
-            let effective_speed = (speed * ov_speed).clamp(0.0625, 32.0);
+            let ov_speed = ov.playback_speed.clamp(0.05, 100.0);
+            let effective_speed = (speed * ov_speed).clamp(0.05, 100.0);
             let raw_seek = (ov_start - track_start).max(0.0) * ov_speed;
             let src_read_dur = (ov_end - ov_start).max(0.05) * ov_speed;
             let delay_ms = (map_src_time_to_output_secs(
@@ -2345,10 +2345,10 @@ fn build_ffmpeg_command(
             next_input += 1;
             attached_exts.push(AttachedExtAudio {
                 input_idx: idx,
-                volume: ov.audio_volume.clamp(0.0, 10.0),
+                volume: ov.audio_volume.clamp(0.0, 100.0),
                 delay_ms,
                 effective_speed,
-                pitch_semitones: ov.audio_pitch_semitones.clamp(-12.0, 12.0),
+                pitch_semitones: ov.audio_pitch_semitones.clamp(-48.0, 48.0),
                 atrim_dur: needs_loop.then_some(src_read_dur),
             });
         }
@@ -2654,7 +2654,7 @@ fn build_ffmpeg_command(
             ) {
                 src_audio_pre.push(mutes);
             }
-            let vol = req.source_audio.volume.clamp(0.0, 10.0);
+            let vol = req.source_audio.volume.clamp(0.0, 100.0);
             if (vol - 1.0).abs() > 0.005 {
                 src_audio_pre.push(format!("volume={vol:.3}"));
             }

@@ -513,9 +513,9 @@ impl FloatingTextItem {
             clip_start_secs,
             clip_end_secs,
         );
-        apply_transform_effects_to_pose(&mut pose, &self.applied_transforms, t_secs, 0.1, 20.0);
+        apply_transform_effects_to_pose(&mut pose, &self.applied_transforms, t_secs, 0.05, 100.0);
         if self.visual_fx.shake > 0.01 {
-            let amp = 0.018 * self.visual_fx.shake.clamp(0.0, 2.5);
+            let amp = (0.018 * self.visual_fx.shake.clamp(0.0, 50.0)).min(0.45);
             pose.pos_x += (t_secs as f32 * 53.0).sin() * amp;
             pose.pos_y += (t_secs as f32 * 67.0).cos() * amp;
         }
@@ -781,9 +781,23 @@ impl CaptionConfig {
         if self.mode == CaptionMode::Off {
             return false;
         }
-        (self.is_top_bottom_enabled() && self.top_bottom_timed)
-            || (self.is_free_enabled() && self.free_primary_timed)
-            || self.extra_free_texts.iter().any(|it| it.enabled && it.timed)
+        (self.is_top_bottom_enabled()
+            && (self.top_bottom_timed
+                || self.top_bottom_start_secs.is_some()
+                || self.top_bottom_end_secs.is_some()
+                || self.has_top_bottom_motion()))
+            || (self.is_free_enabled()
+                && (self.free_primary_timed
+                    || self.free_primary_start_secs.is_some()
+                    || self.free_primary_end_secs.is_some()
+                    || self.has_free_primary_motion()))
+            || self.extra_free_texts.iter().any(|it| {
+                it.enabled
+                    && (it.timed
+                        || it.start_secs.is_some()
+                        || it.end_secs.is_some()
+                        || it.has_motion_animation())
+            })
     }
 
     pub fn has_top_bottom_motion(&self) -> bool {
@@ -897,11 +911,11 @@ impl CaptionConfig {
             &mut pose,
             &self.free_primary_applied_transforms,
             t_secs,
-            0.1,
-            20.0,
+            0.05,
+            100.0,
         );
         if self.free_primary_fx.shake > 0.01 {
-            let amp = 0.018 * self.free_primary_fx.shake.clamp(0.0, 2.5);
+            let amp = (0.018 * self.free_primary_fx.shake.clamp(0.0, 50.0)).min(0.45);
             pose.pos_x += (t_secs as f32 * 53.0).sin() * amp;
             pose.pos_y += (t_secs as f32 * 67.0).cos() * amp;
         }
@@ -1371,7 +1385,7 @@ pub fn compute_dynamic_font_px(video_w: u32, video_h: u32, size_scale: f32) -> f
     let w = video_w.max(64) as f32;
     let h = video_h.max(64) as f32;
     let base = (w * 0.082).min(h * 0.125).max(18.0);
-    (base * size_scale.clamp(0.1, 20.0)).clamp(10.0, 1200.0)
+    (base * size_scale.clamp(0.05, 100.0)).clamp(8.0, 4000.0)
 }
 
 fn render_above_banner_only(
@@ -2313,8 +2327,8 @@ fn rasterize_floating_text_image(
 
     let italic_pad = if style.italic { (font_px * 0.25).ceil() } else { 0.0 };
     let fx_pad = if visual_fx.blur > 0.01 || visual_fx.rgb_split > 0.01 {
-        let blur_r = (visual_fx.blur.clamp(0.0, 12.0) * 1.5).ceil();
-        let split_r = visual_fx.rgb_split.clamp(0.0, 20.0).ceil();
+        let blur_r = (visual_fx.blur.clamp(0.0, 80.0) * 1.5).ceil();
+        let split_r = visual_fx.rgb_split.clamp(0.0, 160.0).ceil();
         blur_r * 2.0 + split_r + 2.0
     } else {
         0.0
@@ -2397,7 +2411,7 @@ fn apply_text_visual_fx_to_image(img: &mut RgbaImage, fx: TextVisualFx) {
     }
 
     if fx.rgb_split > 0.01 {
-        let shift = fx.rgb_split.clamp(0.0, 20.0).round().max(1.0) as isize;
+        let shift = fx.rgb_split.clamp(0.0, 160.0).round().max(1.0) as isize;
         let src = img.as_raw().clone();
         let dst = img.as_mut();
         for y in 0..h {
@@ -2430,7 +2444,7 @@ fn apply_text_visual_fx_to_image(img: &mut RgbaImage, fx: TextVisualFx) {
     }
 
     if fx.blur > 0.01 {
-        let r = (fx.blur.clamp(0.0, 12.0) * 1.5).round().max(1.0) as isize;
+        let r = (fx.blur.clamp(0.0, 80.0) * 1.5).round().max(1.0) as isize;
         let raw = img.as_raw();
         let mut premul = vec![0.0_f32; w * h * 4];
         for i in 0..(w * h) {
@@ -3861,6 +3875,19 @@ mod tests {
             (cap_grown.floating_boxes[0].w_norm - free_w_before_cap).abs() < 1e-4
                 && (cap_grown.floating_boxes[0].h_norm - free_h_before_cap).abs() < 1e-4,
             "Changing caption size_scale must not resize freeform text"
+        );
+
+        // Setting start/end timestamps on freeform text immediately exposes it on the timeline
+        let mut timed_cfg = CaptionConfig::default();
+        timed_cfg.switch_mode(CaptionMode::OnContent);
+        timed_cfg.free_enabled = true;
+        timed_cfg.free_text = "Timed Freeform".to_string();
+        assert!(!timed_cfg.has_any_timed_text());
+        timed_cfg.free_primary_start_secs = Some(1.0);
+        timed_cfg.free_primary_end_secs = Some(3.0);
+        assert!(
+            timed_cfg.has_any_timed_text(),
+            "Freeform text with start/end bounds must appear on the timeline"
         );
     }
 }

@@ -317,7 +317,7 @@ impl PlaybackSession {
                 continue;
             }
             let spd = if ext.playback_speed.is_finite() && ext.playback_speed > 0.01 {
-                ext.playback_speed.clamp(0.25, 8.0)
+                ext.playback_speed.clamp(0.05, 100.0)
             } else {
                 1.0
             };
@@ -462,7 +462,7 @@ impl PlaybackSession {
                                 a_cmd.arg("-i").arg(&le.ext.path);
                             }
 
-                            let vol = le.ext.volume.clamp(0.0, 10.0);
+                            let vol = le.ext.volume.clamp(0.0, 100.0);
                             let mut chain = format!(
                                 "[{next_in}:a:0]aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=stereo"
                             );
@@ -1369,7 +1369,7 @@ impl VideoPlayer {
         ctx: &egui::Context,
     ) {
         let clamped = if base_speed.is_finite() {
-            base_speed.clamp(0.1, 16.0)
+            base_speed.clamp(0.05, 100.0)
         } else {
             1.0
         };

@@ -181,22 +181,22 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
         let Some(p) = fx.progress_at(time_secs) else {
             continue;
         };
-        let inten = fx.intensity.clamp(0.1, 2.5);
+        let inten = fx.intensity.clamp(0.01, 100.0);
         match fx.kind {
             EffectKind::ZoomIn => {
                 // Smooth ease-out curve
                 let ease = 1.0 - (1.0 - p) * (1.0 - p);
                 let z = 1.0 + 0.75 * inten * ease;
                 out.zoom_factor *= z;
-                out.focus_x = fx.center_x.clamp(0.0, 1.0);
-                out.focus_y = fx.center_y.clamp(0.0, 1.0);
+                out.focus_x = fx.center_x.clamp(-2.0, 3.0);
+                out.focus_y = fx.center_y.clamp(-2.0, 3.0);
             }
             EffectKind::ZoomOut => {
                 let ease = 1.0 - p * p;
                 let z = 1.0 + 0.75 * inten * ease;
                 out.zoom_factor *= z;
-                out.focus_x = fx.center_x.clamp(0.0, 1.0);
-                out.focus_y = fx.center_y.clamp(0.0, 1.0);
+                out.focus_x = fx.center_x.clamp(-2.0, 3.0);
+                out.focus_y = fx.center_y.clamp(-2.0, 3.0);
             }
             EffectKind::Flash => {
                 // Sharp peak near start, smooth decay
@@ -218,15 +218,15 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
                 }
             }
             EffectKind::Shake => {
-                let amp = 0.022 * inten;
+                let amp = (0.022 * inten).min(0.45);
                 let sx = (time_secs as f32 * 53.0).sin() * amp;
                 let sy = (time_secs as f32 * 67.0).cos() * amp;
-                out.zoom_factor *= 1.08;
+                out.zoom_factor *= (1.08 + 0.045 * inten).clamp(1.08, 2.5);
                 out.shake_offset_norm.0 += sx;
                 out.shake_offset_norm.1 += sy;
             }
             EffectKind::Vignette => {
-                out.vignette_alpha = (out.vignette_alpha + 0.45 * inten).clamp(0.0, 0.85);
+                out.vignette_alpha = (out.vignette_alpha + 0.45 * inten).clamp(0.0, 0.95);
             }
             EffectKind::Grayscale => {
                 out.grayscale = (out.grayscale + inten).clamp(0.0, 1.0);
@@ -235,11 +235,11 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
                 out.invert = !out.invert;
             }
             EffectKind::Blur => {
-                let r = (6.0 * inten).round().clamp(1.0, 20.0) as u32;
+                let r = (6.0 * inten).round().clamp(1.0, 120.0) as u32;
                 out.blur_radius = out.blur_radius.max(r);
             }
             EffectKind::RgbSplit => {
-                let s = (10.0 * inten).round().clamp(3.0, 32.0) as i32;
+                let s = (10.0 * inten).round().clamp(2.0, 300.0) as i32;
                 out.rgb_split_px = out.rgb_split_px.max(s);
             }
         }
@@ -286,10 +286,11 @@ pub fn apply_pixel_effects_preview(
 
     // 3) RGB Split (chromatic aberration shift matching FFmpeg rgbashift, scaled to preview width)
     if fx.rgb_split_px > 0 {
-        let width_scale = (width as f32 / 640.0).clamp(0.5, 2.0);
+        let width_scale = (width as f32 / 640.0).clamp(0.5, 4.0);
+        let max_shift = ((width / 2).saturating_sub(1) as f32).max(2.0);
         let shift = ((fx.rgb_split_px as f32) * width_scale)
             .round()
-            .clamp(2.0, 48.0) as i32;
+            .clamp(2.0, max_shift) as i32;
         let vshift = (shift / 2).max(1);
         let src = buf.clone();
         let wi = width as i32;
@@ -314,8 +315,8 @@ pub fn apply_pixel_effects_preview(
 
     // 4) Fast O(W*H) 2-iteration separable box blur (matching FFmpeg boxblur luma_power=2)
     if fx.blur_radius > 0 {
-        let width_scale = (width as f32 / 640.0).clamp(0.5, 2.0);
-        let max_safe = ((width.min(height) / 4).max(1)).min(24) as i32;
+        let width_scale = (width as f32 / 640.0).clamp(0.5, 4.0);
+        let max_safe = ((width.min(height) / 3).max(1)).min(160) as i32;
         let r = (((fx.blur_radius as f32) * width_scale).round() as i32).clamp(1, max_safe);
         let win = (2 * r + 1) as u32;
         let mut tmp = vec![0u8; expected];
@@ -397,7 +398,7 @@ pub fn compile_effects_ffmpeg_filters(
     out_w: u32,
     out_h: u32,
 ) -> Vec<String> {
-    let spd = speed.clamp(0.0625, 32.0);
+    let spd = speed.clamp(0.05, 100.0);
     let mut filters = Vec::new();
     let ow = out_w.max(2);
     let oh = out_h.max(2);
@@ -414,45 +415,53 @@ pub fn compile_effects_ffmpeg_filters(
         let rs = ((s - clip_start).max(0.0)) / spd;
         let re = ((e - clip_start).max(0.005)) / spd;
         let dur = (re - rs).max(0.01);
-        let inten = fx.intensity.clamp(0.1, 2.5) as f64;
+        let inten = fx.intensity.clamp(0.01, 100.0) as f64;
         let hex_color = format!(
             "0x{:02X}{:02X}{:02X}",
             fx.color[0], fx.color[1], fx.color[2]
         );
 
         match fx.kind {
-            EffectKind::ZoomIn => {
-                // Match preview's quadratic ease-out curve `1 - (1 - p)^2` with per-frame `scale(..., eval=frame)` + `crop`
+            EffectKind::ZoomIn | EffectKind::ZoomOut => {
+                // Match preview's quadratic ease curve with per-frame `scale(..., eval=frame)` + `crop`.
+                // For extreme zoom (>3x), cascade N equal stages of `z^(1/N)` so intermediate frames
+                // stay small and fast even at 1000%+ zoom while preserving exact focus `(cx, cy)`.
                 let extra = 0.75 * inten;
+                let max_z = 1.0 + extra;
                 let cx = fx.center_x.clamp(0.0, 1.0) as f64;
                 let cy = fx.center_y.clamp(0.0, 1.0) as f64;
                 let p_expr = format!("((t-{rs:.4})/{dur:.4})");
-                let ease = format!("(1-(1-{p_expr})*(1-{p_expr}))");
+                let ease = if fx.kind == EffectKind::ZoomIn {
+                    format!("(1-(1-{p_expr})*(1-{p_expr}))")
+                } else {
+                    format!("(1-{p_expr}*{p_expr})")
+                };
                 let z = format!("(1+{extra:.4}*if(between(t\\,{rs:.4}\\,{re:.4})\\,{ease}\\,0))");
-                filters.push(format!(
-                    "scale=w='trunc({ow}*{z}/2)*2':h='trunc({oh}*{z}/2)*2':eval=frame:flags=bilinear,crop=w={ow}:h={oh}:x='(iw-{ow})*{cx:.4}':y='(ih-{oh})*{cy:.4}':exact=1,setsar=1"
-                ));
-            }
-            EffectKind::ZoomOut => {
-                // Match preview's `1 - p^2` curve with per-frame `scale(..., eval=frame)` + `crop`
-                let extra = 0.75 * inten;
-                let cx = fx.center_x.clamp(0.0, 1.0) as f64;
-                let cy = fx.center_y.clamp(0.0, 1.0) as f64;
-                let p_expr = format!("((t-{rs:.4})/{dur:.4})");
-                let ease = format!("(1-{p_expr}*{p_expr})");
-                let z = format!("(1+{extra:.4}*if(between(t\\,{rs:.4}\\,{re:.4})\\,{ease}\\,0))");
-                filters.push(format!(
-                    "scale=w='trunc({ow}*{z}/2)*2':h='trunc({oh}*{z}/2)*2':eval=frame:flags=bilinear,crop=w={ow}:h={oh}:x='(iw-{ow})*{cx:.4}':y='(ih-{oh})*{cy:.4}':exact=1,setsar=1"
-                ));
+                let stages = if max_z <= 3.0 {
+                    1
+                } else {
+                    (max_z.ln() / 2.8_f64.ln()).ceil().clamp(2.0, 6.0) as usize
+                };
+                let z_stage = if stages == 1 {
+                    z
+                } else {
+                    let inv_n = 1.0 / (stages as f64);
+                    format!("pow({z}\\,{inv_n:.6})")
+                };
+                for _ in 0..stages {
+                    filters.push(format!(
+                        "scale=w='trunc({ow}*{z_stage}/2)*2':h='trunc({oh}*{z_stage}/2)*2':eval=frame:flags=bilinear,crop=w={ow}:h={oh}:x='(iw-{ow})*{cx:.4}':y='(ih-{oh})*{cy:.4}':exact=1,setsar=1"
+                    ));
+                }
             }
             EffectKind::Shake => {
-                // Scale up by 1.12x during active window using `eval=frame` so crop always has enough
-                // margin to pan smoothly by `amp_x/amp_y` even when `rs > 0`.
-                let zoom_pad = (1.08 + 0.045 * inten).clamp(1.08, 1.24);
+                // Scale up during active window using `eval=frame` so crop always has enough
+                // margin to pan smoothly by `amp_x/amp_y` even at very high intensity.
+                let zoom_pad = (1.08 + 0.045 * inten).clamp(1.08, 2.5);
                 let max_pad_x = ((ow as f64) * (zoom_pad - 1.0) * 0.48).max(2.0);
                 let max_pad_y = ((oh as f64) * (zoom_pad - 1.0) * 0.48).max(2.0);
-                let amp_x = (ow as f64 * 0.022 * inten).clamp(2.0, max_pad_x);
-                let amp_y = (oh as f64 * 0.022 * inten).clamp(2.0, max_pad_y);
+                let amp_x = (ow as f64 * (0.022 * inten).min(0.45)).clamp(2.0, max_pad_x);
+                let amp_y = (oh as f64 * (0.022 * inten).min(0.45)).clamp(2.0, max_pad_y);
                 let sw = format!("if(between(t\\,{rs:.4}\\,{re:.4})\\,trunc({ow}*{zoom_pad:.4}/2)*2\\,{ow})");
                 let sh = format!("if(between(t\\,{rs:.4}\\,{re:.4})\\,trunc({oh}*{zoom_pad:.4}/2)*2\\,{oh})");
                 filters.push(format!(
@@ -486,7 +495,7 @@ pub fn compile_effects_ffmpeg_filters(
                 ));
             }
             EffectKind::Vignette => {
-                let angle = (std::f64::consts::FRAC_PI_3 * inten).clamp(0.20, 1.50);
+                let angle = (std::f64::consts::FRAC_PI_3 * inten).clamp(0.10, 1.55);
                 filters.push(format!(
                     "vignette=angle={angle:.4}:enable='between(t,{rs:.4},{re:.4})'"
                 ));
@@ -508,8 +517,8 @@ pub fn compile_effects_ffmpeg_filters(
                 // Scale blur radius proportionally to output width (matching preview's width/640 scale)
                 // and run in RGBA so both luma & chroma blur identically without YUV420p chroma limits.
                 let width_scale = (ow as f64 / 640.0).clamp(0.5, 4.0);
-                let max_safe = ((ow.min(oh) / 4).max(1)).min(48);
-                let radius = (((6.0 * inten).round().clamp(1.0, 20.0) * width_scale).round() as u32)
+                let max_safe = ((ow.min(oh) / 3).max(1)).min(160);
+                let radius = (((6.0 * inten).round().clamp(1.0, 120.0) * width_scale).round() as u32)
                     .clamp(1, max_safe);
                 filters.push(format!(
                     "format=rgba,boxblur=luma_radius={radius}:luma_power=2:chroma_radius={radius}:chroma_power=2:enable='between(t,{rs:.4},{re:.4})'"
@@ -518,8 +527,9 @@ pub fn compile_effects_ffmpeg_filters(
             EffectKind::RgbSplit => {
                 // Scale chromatic shift proportionally to output width (matching preview's width/640 scale).
                 let width_scale = (ow as f64 / 640.0).clamp(0.5, 4.0);
-                let shift = (((10.0 * inten).round().clamp(3.0, 32.0) * width_scale).round() as i32)
-                    .clamp(2, 96);
+                let max_shift = ((ow / 2).saturating_sub(1) as i32).max(2);
+                let shift = (((10.0 * inten).round().clamp(2.0, 300.0) * width_scale).round() as i32)
+                    .clamp(2, max_shift);
                 let vshift = (shift / 2).max(1);
                 filters.push(format!(
                     "format=rgba,rgbashift=rh={shift}:bh=-{shift}:rv={vshift}:bv=-{vshift}:enable='between(t,{rs:.4},{re:.4})'"
@@ -615,6 +625,22 @@ mod tests {
             out_rgb[seam_right] > 200 && out_rgb[seam_right + 2] > 200,
             "rgb split should bleed red into blue side near seam, got {:?}",
             &out_rgb[seam_right..seam_right + 4]
+        );
+
+        // Extreme ZoomIn (1000% strength = 10.0) previews at 8.5x and cascades FFmpeg zoom stages
+        let mut big_zoom = VideoEffect::new(7, EffectKind::ZoomIn, 0.0, 4.0);
+        big_zoom.end_secs = 2.0;
+        big_zoom.intensity = 10.0;
+        let eval_big = evaluate_effects_preview(&[big_zoom.clone()], 2.0);
+        assert!(
+            (eval_big.zoom_factor - 8.5).abs() < 1e-3,
+            "1000% ZoomIn should reach 8.5x zoom (got {})",
+            eval_big.zoom_factor
+        );
+        let big_filters = compile_effects_ffmpeg_filters(&[big_zoom], 0.0, 4.0, 1.0, 640, 360);
+        assert!(
+            big_filters.len() >= 2 && big_filters.iter().all(|f| f.contains("pow(")),
+            "Extreme zoom should cascade multiple bounded stages instead of allocating a giant buffer: {big_filters:?}"
         );
     }
 }

@@ -146,10 +146,10 @@ pub fn apply_transform_effects_to_pose(
         };
 
         match kind {
-            OverlayTransformKind::Rotate => pose.rotation_deg = val_a.clamp(-1440.0, 1440.0),
+            OverlayTransformKind::Rotate => pose.rotation_deg = val_a.clamp(-36000.0, 36000.0),
             OverlayTransformKind::Move => {
-                pose.pos_x = val_a.clamp(-0.5, 1.5);
-                pose.pos_y = val_b.clamp(-0.5, 1.5);
+                pose.pos_x = val_a.clamp(-5.0, 6.0);
+                pose.pos_y = val_b.clamp(-5.0, 6.0);
             }
             OverlayTransformKind::Scale => pose.scale = val_a.clamp(min_scale, max_scale),
             OverlayTransformKind::Fade => pose.opacity = val_a.clamp(0.0, 1.0),
@@ -302,10 +302,10 @@ pub fn apply_timed_transform_to_keyframes(
     );
 
     let set_channel = |p: &mut EvaluatedOverlayPose, a: f32, b: f32| match kind {
-        OverlayTransformKind::Rotate => p.rotation_deg = a.clamp(-1440.0, 1440.0),
+        OverlayTransformKind::Rotate => p.rotation_deg = a.clamp(-36000.0, 36000.0),
         OverlayTransformKind::Move => {
-            p.pos_x = a.clamp(-0.25, 1.25);
-            p.pos_y = b.clamp(-0.25, 1.25);
+            p.pos_x = a.clamp(-5.0, 6.0);
+            p.pos_y = b.clamp(-5.0, 6.0);
         }
         OverlayTransformKind::Scale => p.scale = a.clamp(min_scale, max_scale),
         OverlayTransformKind::Fade => p.opacity = a.clamp(0.0, 1.0),
@@ -676,7 +676,7 @@ impl ImageOverlay {
     /// Compute `(left, top, width, height)` inside a canvas of `(canvas_w, canvas_h)`.
     /// Shared by both the live egui viewport and the export compositor for exact 1:1 parity.
     pub fn rect_in_canvas(&self, canvas_w: f32, canvas_h: f32) -> (f32, f32, f32, f32) {
-        let draw_w = (canvas_w * self.scale.clamp(0.05, 4.0)).max(8.0);
+        let draw_w = (canvas_w * self.scale.clamp(0.01, 50.0)).max(8.0);
         let draw_h = (draw_w / self.aspect().max(0.05)).max(8.0);
         let cx = self.pos_x * canvas_w;
         let cy = self.pos_y * canvas_h;
@@ -689,7 +689,7 @@ impl ImageOverlay {
         canvas_h: f32,
         pose: EvaluatedOverlayPose,
     ) -> (f32, f32, f32, f32) {
-        let draw_w = (canvas_w * pose.scale.clamp(0.05, 4.0)).max(8.0);
+        let draw_w = (canvas_w * pose.scale.clamp(0.01, 50.0)).max(8.0);
         let draw_h = (draw_w / self.aspect().max(0.05)).max(8.0);
         let cx = pose.pos_x * canvas_w;
         let cy = pose.pos_y * canvas_h;
