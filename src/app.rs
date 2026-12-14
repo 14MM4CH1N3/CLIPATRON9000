@@ -3827,7 +3827,7 @@ impl ClipatronApp {
                         text: self.caption.free_text.clone(),
                         pos_x: self.caption.pos_x,
                         pos_y: self.caption.pos_y,
-                        size_scale: self.caption.size_scale,
+                        size_scale: self.caption.free_size_scale,
                         rotation_deg: self.caption.free_rotation_deg,
                         opacity: self.caption.free_primary_opacity,
                         text_color: self.caption.free_text_color,
@@ -9479,7 +9479,7 @@ impl ClipatronApp {
                                     text: format!("Text {}", n + 2),
                                     pos_x: 0.5,
                                     pos_y: (0.20 + y_off).clamp(0.15, 0.85),
-                                    size_scale: self.caption.size_scale,
+                                    size_scale: self.caption.free_size_scale,
                                     rotation_deg: 0.0,
                                     opacity: 1.0,
                                     text_color: self.caption.free_text_color,
@@ -9620,6 +9620,29 @@ impl ClipatronApp {
                             ui.monospace(format!("{:.0}%", y_pct));
                         });
                         ui.horizontal(|ui| {
+                            ui.add_sized([44.0, 18.0], egui::Label::new("Size"));
+                            ui.spacing_mut().slider_width =
+                                (ui.available_width() - 92.0).max(50.0);
+                            ui.add(
+                                egui::Slider::new(&mut self.caption.free_size_scale, 0.3..=3.0)
+                                    .clamping(egui::SliderClamping::Never)
+                                    .show_value(false),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut self.caption.free_size_scale)
+                                    .range(0.1..=20.0)
+                                    .speed(0.05)
+                                    .fixed_decimals(2)
+                                    .suffix("x"),
+                            )
+                            .on_hover_text("Independent size multiplier for this freeform text (does not affect captions)");
+                            if (self.caption.free_size_scale - 1.0).abs() > 0.01
+                                && ui.small_button("1x").clicked()
+                            {
+                                self.caption.free_size_scale = 1.0;
+                            }
+                        });
+                        ui.horizontal(|ui| {
                             ui.add_sized([44.0, 18.0], egui::Label::new("Rotate"));
                             ui.spacing_mut().slider_width =
                                 (ui.available_width() - 62.0).max(60.0);
@@ -9739,7 +9762,7 @@ impl ClipatronApp {
                             EvaluatedOverlayPose {
                                 pos_x: self.caption.pos_x,
                                 pos_y: self.caption.pos_y,
-                                scale: self.caption.size_scale,
+                                scale: self.caption.free_size_scale,
                                 rotation_deg: self.caption.free_rotation_deg,
                                 opacity: self.caption.free_primary_opacity,
                             },
@@ -9826,7 +9849,9 @@ impl ClipatronApp {
                             ui.spacing_mut().slider_width =
                                 (ui.available_width() - 62.0).max(60.0);
                             ui.add(
-                                egui::Slider::new(&mut it.size_scale, 0.3..=3.0).show_value(false),
+                                egui::Slider::new(&mut it.size_scale, 0.3..=3.0)
+                                    .clamping(egui::SliderClamping::Never)
+                                    .show_value(false),
                             );
                             ui.add(
                                 egui::DragValue::new(&mut it.size_scale)
@@ -10127,8 +10152,8 @@ impl ClipatronApp {
             };
 
             ui.horizontal(|ui| {
-                ui.add_sized([42.0, 20.0], egui::Label::new("Size"));
-                ui.spacing_mut().slider_width = (ui.available_width() - 108.0).max(70.0);
+                ui.add_sized([74.0, 20.0], egui::Label::new("Caption Size"));
+                ui.spacing_mut().slider_width = (ui.available_width() - 108.0).max(60.0);
                 ui.add(
                     egui::Slider::new(&mut self.caption.size_scale, 0.3..=3.0)
                         .clamping(egui::SliderClamping::Never)
@@ -10141,7 +10166,7 @@ impl ClipatronApp {
                         .fixed_decimals(2)
                         .suffix("x"),
                 )
-                .on_hover_text("Click to type any size multiplier (0.1x–20.0x)");
+                .on_hover_text("Caption font size multiplier for Top Banner & Top/Bottom text (0.1x–20.0x; freeform text sizes are set independently above)");
                 if (self.caption.size_scale - 1.0).abs() > 0.01 && ui.small_button("1x").clicked() {
                     self.caption.size_scale = 1.0;
                 }
@@ -14883,7 +14908,7 @@ impl ClipatronApp {
                                             Some((
                                                 &mut self.caption.pos_x,
                                                 &mut self.caption.pos_y,
-                                                &mut self.caption.size_scale,
+                                                &mut self.caption.free_size_scale,
                                                 &mut self.caption.free_rotation_deg,
                                                 self.caption.free_primary_timed,
                                                 &mut self.caption.free_primary_keyframes,
@@ -15016,7 +15041,7 @@ impl ClipatronApp {
                                     }
                                 } else if let Some(ft_id) = hovered_free_text_id {
                                     if ft_id == 0 {
-                                        self.caption.size_scale = (self.caption.size_scale * factor).clamp(0.2, 12.0);
+                                        self.caption.free_size_scale = (self.caption.free_size_scale * factor).clamp(0.2, 12.0);
                                     } else if let Some(it) = self.caption.extra_free_texts.iter_mut().find(|t| t.id == ft_id) {
                                         it.size_scale = (it.size_scale * factor).clamp(0.2, 12.0);
                                     }

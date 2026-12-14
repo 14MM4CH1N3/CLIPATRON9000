@@ -446,6 +446,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_one() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FloatingTextItem {
     pub id: u64,
@@ -593,7 +597,12 @@ pub struct CaptionConfig {
     pub free_primary_fx: TextVisualFx,
     pub font: FontChoice,
     pub emoji_style: EmojiStyle,
+    /// Font size scale multiplier for Top Banner (`AboveContent`) and Top/Bottom (`OnContent`) captions.
     pub size_scale: f32,
+    /// Independent font size scale multiplier for primary freeform text (`free_text`),
+    /// kept separate from `size_scale` so resizing freeform text never alters caption size.
+    #[serde(default = "default_one")]
+    pub free_size_scale: f32,
     /// Independent font colors & outline settings per text type.
     pub above_text_color: [u8; 3],
     pub top_bottom_text_color: [u8; 3],
@@ -644,6 +653,7 @@ impl Default for CaptionConfig {
             font: FontChoice::Builtin(BuiltinFont::CondensedBold),
             emoji_style: EmojiStyle::Color3D,
             size_scale: 1.0,
+            free_size_scale: 1.0,
             above_text_color: [16, 16, 16],
             top_bottom_text_color: [255, 255, 255],
             free_text_color: [255, 255, 255],
@@ -868,7 +878,7 @@ impl CaptionConfig {
         let base = EvaluatedOverlayPose {
             pos_x: self.pos_x,
             pos_y: self.pos_y,
-            scale: self.size_scale,
+            scale: self.free_size_scale,
             rotation_deg: self.free_rotation_deg,
             opacity: self.free_primary_opacity,
         };
@@ -938,7 +948,7 @@ impl CaptionConfig {
         let base = EvaluatedOverlayPose {
             pos_x: self.pos_x,
             pos_y: self.pos_y,
-            scale: self.size_scale,
+            scale: self.free_size_scale,
             rotation_deg: self.free_rotation_deg,
             opacity: self.free_primary_opacity,
         };
@@ -1110,6 +1120,7 @@ impl CaptionConfig {
         self.font.hash(&mut h);
         self.emoji_style.hash(&mut h);
         self.size_scale.to_bits().hash(&mut h);
+        self.free_size_scale.to_bits().hash(&mut h);
         self.above_text_color.hash(&mut h);
         self.top_bottom_text_color.hash(&mut h);
         self.free_text_color.hash(&mut h);
@@ -1652,7 +1663,7 @@ pub fn render_caption_layers(
                     .free_primary_keyframes
                     .iter()
                     .map(|k| k.scale)
-                    .fold(config.size_scale, f32::max);
+                    .fold(config.free_size_scale, f32::max);
                 for tr in &config.free_primary_applied_transforms {
                     if tr.enabled && tr.kind == OverlayTransformKind::Scale {
                         ref_scale = ref_scale.max(tr.start_a).max(tr.end_a);
@@ -1679,7 +1690,7 @@ pub fn render_caption_layers(
                         base_pose: EvaluatedOverlayPose {
                             pos_x: config.pos_x,
                             pos_y: config.pos_y,
-                            scale: config.size_scale,
+                            scale: config.free_size_scale,
                             rotation_deg: config.free_rotation_deg,
                             opacity: config.free_primary_opacity,
                         },
@@ -1710,7 +1721,7 @@ pub fn render_caption_layers(
                     &apply_case(&config.free_text, config.uppercase),
                     config.pos_x,
                     config.pos_y,
-                    config.size_scale,
+                    config.free_size_scale,
                     config.free_rotation_deg,
                     config.free_primary_opacity,
                     config.free_text_color,
@@ -1738,7 +1749,7 @@ pub fn render_caption_layers(
                     &apply_case(&config.free_text, config.uppercase),
                     config.pos_x,
                     config.pos_y,
-                    config.size_scale,
+                    config.free_size_scale,
                     config.free_rotation_deg,
                     config.free_primary_opacity,
                     config.free_text_color,
@@ -2119,7 +2130,7 @@ pub fn render_caption_preview_at(
                 EvaluatedOverlayPose {
                     pos_x: config.pos_x,
                     pos_y: config.pos_y,
-                    scale: config.size_scale,
+                    scale: config.free_size_scale,
                     rotation_deg: config.free_rotation_deg,
                     opacity: config.free_primary_opacity,
                 }
@@ -3795,5 +3806,61 @@ mod tests {
                 ch as u32
             );
         }
+    }
+
+    #[test]
+    fn resizing_freeform_text_never_changes_caption_size() {
+        let mut catalog = FontCatalog::discover();
+        let font = catalog.resolve_font(&FontChoice::Builtin(BuiltinFont::ModernBold));
+
+        let mut cfg = CaptionConfig::default();
+        cfg.switch_mode(CaptionMode::AboveContent);
+        cfg.above_enabled = true;
+        cfg.caption_text = "Top Banner Caption".to_string();
+        cfg.top_bottom_enabled = true;
+        cfg.top_text = "Top Meme Line".to_string();
+        cfg.free_enabled = true;
+        cfg.free_text = "Floating Label".to_string();
+        cfg.size_scale = 1.0;
+        cfg.free_size_scale = 1.0;
+
+        let base = render_caption_preview_at(&cfg, &font, 480, 270, None, 0.0).expect("base");
+        let base_banner = base.banner.as_ref().expect("banner").clone();
+        let base_free_area = base.floating_boxes[0].w_norm * base.floating_boxes[0].h_norm;
+
+        // Increase primary freeform text size 2.5x — banner pixels must remain byte-for-byte identical,
+        // while freeform text box grows substantially!
+        cfg.free_size_scale = 2.5;
+        let grown = render_caption_preview_at(&cfg, &font, 480, 270, None, 0.0).expect("grown");
+        let grown_banner = grown.banner.as_ref().expect("banner");
+        assert_eq!(
+            base_banner.dimensions(),
+            grown_banner.dimensions(),
+            "Banner caption dimensions must not change when resizing freeform text"
+        );
+        assert_eq!(
+            base_banner.as_raw(),
+            grown_banner.as_raw(),
+            "Banner caption pixels must stay identical when resizing freeform text"
+        );
+        let grown_free_area = grown.floating_boxes[0].w_norm * grown.floating_boxes[0].h_norm;
+        assert!(
+            grown_free_area > base_free_area * 3.0,
+            "Freeform text area should grow independently ({} -> {})",
+            base_free_area,
+            grown_free_area
+        );
+
+        // And changing Caption Size (size_scale) must not resize freeform text!
+        let free_w_before_cap = grown.floating_boxes[0].w_norm;
+        let free_h_before_cap = grown.floating_boxes[0].h_norm;
+        cfg.size_scale = 2.0;
+        let cap_grown =
+            render_caption_preview_at(&cfg, &font, 480, 270, None, 0.0).expect("cap_grown");
+        assert!(
+            (cap_grown.floating_boxes[0].w_norm - free_w_before_cap).abs() < 1e-4
+                && (cap_grown.floating_boxes[0].h_norm - free_h_before_cap).abs() < 1e-4,
+            "Changing caption size_scale must not resize freeform text"
+        );
     }
 }
