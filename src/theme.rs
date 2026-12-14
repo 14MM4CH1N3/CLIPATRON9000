@@ -66,31 +66,52 @@ pub fn section_heading(title: &str) -> egui::RichText {
         .color(CYAN)
 }
 
-const UI_SYMBOLS_FALLBACK_FONT: &[u8] =
+const UI_SYMBOLS_FONT: &[u8] = include_bytes!("../assets/fonts/NotoSansSymbols-Regular.ttf");
+const UI_SYMBOLS2_FALLBACK_FONT: &[u8] =
     include_bytes!("../assets/fonts/NotoSansSymbols2-Regular.ttf");
 const UI_EMOJI_FALLBACK_FONT: &[u8] = include_bytes!("../assets/fonts/NotoEmoji-Regular.ttf");
 
-/// Install embedded Unicode Symbol & Emoji fallback fonts into egui so UI glyphs and emojis
-/// never render as empty square boxes on any OS.
-pub fn install_ui_fallback_fonts(ctx: &egui::Context) {
+/// Build egui `FontDefinitions` with full embedded Unicode Symbol (1 + 2) & Emoji fallback fonts
+/// placed right after the primary Latin fonts so arrows (`←`/`→`), music notes (`♪`), geometric
+/// shapes, checkmarks, and emojis never render as missing-glyph squares on any OS.
+pub fn build_ui_font_definitions() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
+        "noto_symbols".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(UI_SYMBOLS_FONT)),
+    );
+    fonts.font_data.insert(
         "noto_symbols2".to_owned(),
-        std::sync::Arc::new(egui::FontData::from_static(UI_SYMBOLS_FALLBACK_FONT)),
+        std::sync::Arc::new(egui::FontData::from_static(UI_SYMBOLS2_FALLBACK_FONT)),
     );
     fonts.font_data.insert(
         "noto_emoji".to_owned(),
         std::sync::Arc::new(egui::FontData::from_static(UI_EMOJI_FALLBACK_FONT)),
     );
+    let insert_fallbacks = |fam: &mut Vec<String>| {
+        // Insert right before egui's subsetted NotoEmoji-Regular / emoji-icon-font so our complete
+        // Noto Symbols 1 + Symbols 2 + full Noto Emoji fonts take precedence over partial subsets.
+        let pos = fam
+            .iter()
+            .position(|name| name == "NotoEmoji-Regular" || name == "emoji-icon-font")
+            .unwrap_or(fam.len());
+        fam.insert(pos, "noto_emoji".to_owned());
+        fam.insert(pos, "noto_symbols2".to_owned());
+        fam.insert(pos, "noto_symbols".to_owned());
+    };
     if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-        fam.push("noto_symbols2".to_owned());
-        fam.push("noto_emoji".to_owned());
+        insert_fallbacks(fam);
     }
     if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-        fam.push("noto_symbols2".to_owned());
-        fam.push("noto_emoji".to_owned());
+        insert_fallbacks(fam);
     }
-    ctx.set_fonts(fonts);
+    fonts
+}
+
+/// Install embedded Unicode Symbol & Emoji fallback fonts into egui so UI glyphs and emojis
+/// never render as empty square boxes on any OS.
+pub fn install_ui_fallback_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(build_ui_font_definitions());
 }
 
 /// Apply the CLIPATRON9000 cyber-deck visuals to the egui context.
@@ -296,4 +317,51 @@ pub fn paint_wireframe_scissors_icon(painter: &egui::Painter, rect: Rect) {
         BG_VOID,
         Stroke::new(1.1_f32, CYAN_BRIGHT),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ab_glyph::{Font, FontRef};
+
+    #[test]
+    fn all_ui_unicode_glyphs_resolve_with_outlines_in_proportional_and_monospace() {
+        let defs = build_ui_font_definitions();
+        let required_ui_chars = [
+            '←', '→', '↔', '−', '▣', '▲', '▶', '▼', '◀', '♪', '✓', '✗', '✦', '°', '±', '²', '×',
+            '–', '—', '•', '…', '🔥', '😂',
+        ];
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            let names = defs
+                .families
+                .get(&family)
+                .expect("font family must exist");
+            let parsed_fonts: Vec<(&str, FontRef<'_>)> = names
+                .iter()
+                .filter_map(|name| {
+                    let data = defs.font_data.get(name)?;
+                    let f = FontRef::try_from_slice(&data.font).ok()?;
+                    Some((name.as_str(), f))
+                })
+                .collect();
+            for ch in required_ui_chars {
+                let resolved = parsed_fonts.iter().find_map(|(name, f)| {
+                    let gid = f.glyph_id(ch);
+                    if gid.0 != 0 {
+                        Some((*name, f.outline_glyph(gid.with_scale(20.0)).is_some()))
+                    } else {
+                        None
+                    }
+                });
+                assert!(
+                    matches!(resolved, Some((_, true))),
+                    "UI glyph {:?} (U+{:04X}) failed to resolve with a real outline in {:?}: {:?}",
+                    ch,
+                    ch as u32,
+                    family,
+                    resolved
+                );
+            }
+        }
+    }
 }

@@ -4,8 +4,9 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use ab_glyph::{point, Font, FontVec, GlyphId, PxScale, ScaleFont};
+use ab_glyph::{point, Font, FontRef, FontVec, GlyphId, PxScale, ScaleFont};
 use image::{ImageFormat, Rgba, RgbaImage};
+use serde::{Deserialize, Serialize};
 
 use crate::overlay::{
     apply_transform_effects_to_pose, evaluate_keyframes_pose, EvaluatedOverlayPose,
@@ -19,14 +20,17 @@ const FONT_IMPACT_BLACK: &[u8] = include_bytes!("../assets/fonts/NotoSans-Conden
 const FONT_MODERN_BOLD: &[u8] = include_bytes!("../assets/fonts/NotoSans-Bold.ttf");
 const FONT_CLASSIC_SERIF: &[u8] = include_bytes!("../assets/fonts/Caladea-Bold.ttf");
 const FONT_EMOJI_FALLBACK: &[u8] = include_bytes!("../assets/fonts/NotoEmoji-Regular.ttf");
+const FONT_SYMBOLS1_FALLBACK: &[u8] = include_bytes!("../assets/fonts/NotoSansSymbols-Regular.ttf");
 const FONT_SYMBOLS_FALLBACK: &[u8] = include_bytes!("../assets/fonts/NotoSansSymbols2-Regular.ttf");
 const NOTO_3D_EMOJI_PACK: &[u8] = include_bytes!("../assets/fonts/noto-3d-emoji.pack");
 
+static LATIN_FALLBACK_FONT_VEC: OnceLock<FontVec> = OnceLock::new();
 static EMOJI_FONT_VEC: OnceLock<FontVec> = OnceLock::new();
+static SYMBOLS1_FONT_VEC: OnceLock<FontVec> = OnceLock::new();
 static SYMBOLS_FONT_VEC: OnceLock<FontVec> = OnceLock::new();
 static NOTO_3D_ATLAS: OnceLock<Noto3dEmojiAtlas> = OnceLock::new();
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EmojiStyle {
     Color3D,
     Monochrome,
@@ -239,10 +243,24 @@ fn emoji_advance_px(font_px: f32) -> f32 {
     emoji_display_px(font_px) * 1.08
 }
 
+fn latin_fallback_font() -> &'static FontVec {
+    LATIN_FALLBACK_FONT_VEC.get_or_init(|| {
+        FontVec::try_from_vec(FONT_MODERN_BOLD.to_vec())
+            .expect("embedded NotoSans-Bold fallback font must be valid")
+    })
+}
+
 fn emoji_fallback_font() -> &'static FontVec {
     EMOJI_FONT_VEC.get_or_init(|| {
         FontVec::try_from_vec(FONT_EMOJI_FALLBACK.to_vec())
             .expect("embedded NotoEmoji fallback font must be valid")
+    })
+}
+
+fn symbols1_fallback_font() -> &'static FontVec {
+    SYMBOLS1_FONT_VEC.get_or_init(|| {
+        FontVec::try_from_vec(FONT_SYMBOLS1_FALLBACK.to_vec())
+            .expect("embedded NotoSansSymbols fallback font must be valid")
     })
 }
 
@@ -262,20 +280,32 @@ fn resolve_glyph_for_char<'a>(primary: &'a FontVec, ch: char) -> (&'a FontVec, G
     if gid != GlyphId(0) {
         return (primary, gid);
     }
-    let emoji = emoji_fallback_font();
-    let egid = emoji.glyph_id(ch);
-    if egid != GlyphId(0) {
-        return (emoji, egid);
+    // Fall back to full Latin/Cyrillic/Greek NotoSans-Bold first so system fonts lacking Latin
+    // glyphs never render ASCII characters as `.notdef` square boxes.
+    let latin = latin_fallback_font();
+    let lgid = latin.glyph_id(ch);
+    if lgid != GlyphId(0) {
+        return (latin, lgid);
+    }
+    let sym1 = symbols1_fallback_font();
+    let s1gid = sym1.glyph_id(ch);
+    if s1gid != GlyphId(0) {
+        return (sym1, s1gid);
     }
     let sym = symbols_fallback_font();
     let sgid = sym.glyph_id(ch);
     if sgid != GlyphId(0) {
         return (sym, sgid);
     }
+    let emoji = emoji_fallback_font();
+    let egid = emoji.glyph_id(ch);
+    if egid != GlyphId(0) {
+        return (emoji, egid);
+    }
     (primary, GlyphId(0))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CaptionMode {
     Off,
     AboveContent,
@@ -292,7 +322,7 @@ impl CaptionMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BuiltinFont {
     CondensedBold,
     ImpactBlack,
@@ -327,7 +357,7 @@ impl BuiltinFont {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FontChoice {
     Builtin(BuiltinFont),
     System { name: String, path: PathBuf },
@@ -342,7 +372,7 @@ impl FontChoice {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TextStyleFlags {
     pub bold: bool,
     pub italic: bool,
@@ -350,7 +380,7 @@ pub struct TextStyleFlags {
     pub strikethrough: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct TextOutlineSettings {
     pub enabled: bool,
     pub thickness: f32,
@@ -387,7 +417,7 @@ impl Default for TextOutlineSettings {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct TextVisualFx {
     pub blur: f32,      // 0.0..=2.0 (0 = off)
     pub rgb_split: f32, // 0.0..=2.0 (0 = off)
@@ -450,18 +480,24 @@ impl TextVisualFx {
     }
 }
 
-#[derive(Debug, Clone)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FloatingTextItem {
     pub id: u64,
     pub text: String,
-    pub pos_x: f32,        // 0.0..=1.0 normalized center X (clamped -0.25..=1.25)
-    pub pos_y: f32,        // 0.0..=1.0 normalized center Y (clamped -0.25..=1.25)
+    pub pos_x: f32,        // 0.0..=1.0 normalized center X (clamped -0.5..=1.5)
+    pub pos_y: f32,        // 0.0..=1.0 normalized center Y (clamped -0.5..=1.5)
     pub size_scale: f32,   // font size scale multiplier
     pub rotation_deg: f32, // clockwise degrees (-180..=180)
     pub opacity: f32,      // 0.0..=1.0
     pub text_color: [u8; 3],
     pub outline: TextOutlineSettings,
     pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub wrap: bool,
     pub style: TextStyleFlags,
     /// Optional per-text timeline visibility (OFF by default -> visible for entire clip).
     pub timed: bool,
@@ -555,7 +591,7 @@ pub struct FloatingTextBox {
     pub rotation_deg: f32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaptionConfig {
     pub mode: CaptionMode,
     pub last_active_mode: CaptionMode,
@@ -569,6 +605,8 @@ pub struct CaptionConfig {
     pub free_text: String,
     pub banner_grow_height: bool,
     pub free_position: bool,
+    #[serde(default = "default_true")]
+    pub free_wrap: bool,
     pub pos_x: f32, // 0.0..=1.0 normalized center X on video
     pub pos_y: f32, // 0.0..=1.0 normalized center Y on video
     pub free_rotation_deg: f32,
@@ -618,6 +656,7 @@ impl Default for CaptionConfig {
             free_text: String::new(),
             banner_grow_height: true,
             free_position: false,
+            free_wrap: true,
             pos_x: 0.5,
             pos_y: 0.5,
             free_rotation_deg: 0.0,
@@ -696,7 +735,6 @@ impl CaptionConfig {
                     }
                 }
                 self.font = FontChoice::Builtin(BuiltinFont::ImpactBlack);
-                self.uppercase = true;
             }
             CaptionMode::Off => {}
         }
@@ -998,6 +1036,7 @@ impl CaptionConfig {
         self.free_text.hash(&mut h);
         self.banner_grow_height.hash(&mut h);
         self.free_position.hash(&mut h);
+        self.free_wrap.hash(&mut h);
         self.pos_x.to_bits().hash(&mut h);
         self.pos_y.to_bits().hash(&mut h);
         self.free_rotation_deg.to_bits().hash(&mut h);
@@ -1076,6 +1115,7 @@ impl CaptionConfig {
         for it in &self.extra_free_texts {
             it.id.hash(&mut h);
             it.enabled.hash(&mut h);
+            it.wrap.hash(&mut h);
             it.text.hash(&mut h);
             it.pos_x.to_bits().hash(&mut h);
             it.pos_y.to_bits().hash(&mut h);
@@ -1264,7 +1304,35 @@ fn collect_fonts_recursive(
         };
         // Skip bitmap/color emoji & symbol-only fallback fonts that don't render Latin text cleanly
         let lower = stem.to_ascii_lowercase();
-        if lower.contains("emoji") || lower.contains("colrv1") || lower.contains("symbola") {
+        if lower.contains("emoji")
+            || lower.contains("colrv1")
+            || lower.contains("symbola")
+            || lower.contains("dingbat")
+            || lower.contains("webdings")
+            || lower.contains("wingdings")
+            || lower.contains("marlett")
+        {
+            continue;
+        }
+        // Validate that this system font actually parses and contains real outlined Latin glyphs
+        // ('A', 'a', '0') so non-Latin script-only / icon-only fonts don't render ASCII as squares.
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() == 0 || meta.len() > 16 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(font_ref) = FontRef::try_from_slice(&bytes) else {
+            continue;
+        };
+        let has_latin = ['A', 'a', '0'].iter().all(|&ch| {
+            let gid = font_ref.glyph_id(ch);
+            gid != GlyphId(0) && font_ref.outline_glyph(gid.with_scale(24.0)).is_some()
+        });
+        if !has_latin {
             continue;
         }
         let nice_name = stem.replace('_', " ");
@@ -1640,6 +1708,7 @@ pub fn render_caption_layers(
                     config.style,
                     config.emoji_style,
                     config.free_primary_fx,
+                    config.free_wrap,
                 ) {
                     font_px = px;
                     animated_text_layers.push(AnimatedCaptionLayer {
@@ -1687,6 +1756,7 @@ pub fn render_caption_layers(
                     config.style,
                     config.emoji_style,
                     config.free_primary_fx,
+                    config.free_wrap,
                 ) {
                     font_px = px;
                     timed_layers.push(TimedCaptionLayer {
@@ -1714,6 +1784,7 @@ pub fn render_caption_layers(
                     config.style,
                     config.emoji_style,
                     config.free_primary_fx,
+                    config.free_wrap,
                 ) {
                     font_px = px;
                 }
@@ -1748,6 +1819,7 @@ pub fn render_caption_layers(
                     item.style,
                     config.emoji_style,
                     item.visual_fx,
+                    item.wrap,
                 ) {
                     animated_text_layers.push(AnimatedCaptionLayer {
                         base_image: block_img,
@@ -1780,6 +1852,7 @@ pub fn render_caption_layers(
                     item.style,
                     config.emoji_style,
                     item.visual_fx,
+                    item.wrap,
                 )
                 .is_some()
                 {
@@ -1808,6 +1881,7 @@ pub fn render_caption_layers(
                     item.style,
                     config.emoji_style,
                     item.visual_fx,
+                    item.wrap,
                 );
             }
         }
@@ -2107,6 +2181,7 @@ pub fn render_caption_preview_at(
                     config.style,
                     config.emoji_style,
                     config.free_primary_fx,
+                    config.free_wrap,
                 ) {
                     font_px = px;
                     floating_boxes.push(fbox);
@@ -2152,6 +2227,7 @@ pub fn render_caption_preview_at(
                 item.style,
                 config.emoji_style,
                 item.visual_fx,
+                item.wrap,
             ) {
                 floating_boxes.push(fbox);
             }
@@ -2211,20 +2287,37 @@ fn rasterize_floating_text_image(
     style: TextStyleFlags,
     emoji_style: EmojiStyle,
     visual_fx: TextVisualFx,
+    wrap: bool,
 ) -> Option<(RgbaImage, f32)> {
     if text.trim().is_empty() {
         return None;
     }
-    let max_text_w = (video_w as f32 * 0.92).max(24.0);
+    let max_text_w = (video_w as f32 * 0.90).max(24.0);
     let desired_px = compute_dynamic_font_px(video_w, video_h, size_scale);
-    let (font_px, lines) = fit_wrapped_lines(
-        font,
-        text,
-        desired_px,
-        max_text_w,
-        Some(video_h as f32 * 0.92),
-        emoji_style,
-    );
+    let (font_px, lines) = if wrap {
+        let wrapped = wrap_text_break_long_words(font, desired_px, text, max_text_w, emoji_style);
+        if wrapped.is_empty() {
+            fit_wrapped_lines(
+                font,
+                text,
+                desired_px,
+                max_text_w,
+                Some(video_h as f32 * 0.92),
+                emoji_style,
+            )
+        } else {
+            (desired_px, wrapped)
+        }
+    } else {
+        let mut raw_lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+        while raw_lines.first().is_some_and(|l| l.trim().is_empty()) {
+            raw_lines.remove(0);
+        }
+        while raw_lines.last().is_some_and(|l| l.trim().is_empty()) {
+            raw_lines.pop();
+        }
+        (desired_px, raw_lines)
+    };
     if lines.is_empty() {
         return None;
     }
@@ -2471,6 +2564,7 @@ fn render_floating_text_block(
     style: TextStyleFlags,
     emoji_style: EmojiStyle,
     visual_fx: TextVisualFx,
+    wrap: bool,
 ) -> Option<(FloatingTextBox, f32)> {
     let video_w = canvas.width().max(1);
     let video_h = canvas.height().max(1);
@@ -2485,14 +2579,15 @@ fn render_floating_text_block(
         style,
         emoji_style,
         visual_fx,
+        wrap,
     )?;
     let box_w = block_img.width();
     let box_h = block_img.height();
     let op = opacity.clamp(0.0, 1.0);
 
     // True anywhere placement: map (pos_x, pos_y) directly onto canvas center coordinates
-    let cx = pos_x.clamp(-0.25, 1.25) * video_w as f32;
-    let cy = pos_y.clamp(-0.25, 1.25) * video_h as f32;
+    let cx = pos_x.clamp(-0.5, 1.5) * video_w as f32;
+    let cy = pos_y.clamp(-0.5, 1.5) * video_h as f32;
     let norm_rot = rotation_deg.rem_euclid(360.0);
     if norm_rot.abs() < 0.05 || (360.0 - norm_rot).abs() < 0.05 {
         let dst_x = (cx - box_w as f32 * 0.5).round() as i32;
@@ -3266,6 +3361,7 @@ mod tests {
             text_color: [255, 220, 40],
             outline: TextOutlineSettings::on_default(),
             enabled: true,
+            wrap: true,
             style: TextStyleFlags::default(),
             timed: false,
             start_secs: None,
@@ -3545,6 +3641,7 @@ mod tests {
             text_color: [255, 255, 255],
             outline: TextOutlineSettings::off(),
             enabled: true,
+            wrap: true,
             style: TextStyleFlags::default(),
             timed: false,
             start_secs: None,
@@ -3677,5 +3774,45 @@ mod tests {
         )
         .expect("render freeform fx apng");
         assert!(fs::metadata(&apng_path).expect("meta").len() > 200);
+    }
+
+    #[test]
+    fn freeform_wrap_toggle_mixed_case_default_and_latin_fallback_work() {
+        let mut catalog = FontCatalog::discover();
+        let font = catalog.resolve_font(&FontChoice::Builtin(BuiltinFont::ModernBold));
+
+        // 1) Switching to OnContent (Top/Bottom) keeps mixed case (uppercase == false) by default
+        let mut cfg = CaptionConfig::default();
+        cfg.switch_mode(CaptionMode::OnContent);
+        assert!(!cfg.uppercase, "Top/Bottom text should not force CAPS LOCK by default");
+
+        // 2) Freeform text wrap ON produces taller multi-line box than wrap OFF
+        cfg.free_enabled = true;
+        cfg.free_text = "This is a long freeform caption sentence that should wrap nicely across multiple lines when wrapping is enabled".to_string();
+        cfg.size_scale = 1.0;
+
+        cfg.free_wrap = true;
+        let wrapped = render_caption_preview_at(&cfg, &font, 480, 270, None, 0.0).expect("wrapped");
+        cfg.free_wrap = false;
+        let unwrapped =
+            render_caption_preview_at(&cfg, &font, 480, 270, None, 0.0).expect("unwrapped");
+        assert!(
+            wrapped.floating_boxes[0].h_norm > unwrapped.floating_boxes[0].h_norm * 1.4,
+            "wrapped freeform text should be taller than unwrapped ({} vs {})",
+            wrapped.floating_boxes[0].h_norm,
+            unwrapped.floating_boxes[0].h_norm
+        );
+        assert!(
+            unwrapped.floating_boxes[0].w_norm > wrapped.floating_boxes[0].w_norm,
+            "unwrapped freeform text should be wider than wrapped"
+        );
+
+        // 3) Even if a symbol-only font without Latin letters is passed, resolve_glyph_for_char
+        //    falls back to embedded NotoSans-Bold instead of rendering .notdef squares!
+        let sym_only = FontVec::try_from_vec(FONT_SYMBOLS_FALLBACK.to_vec()).expect("sym font");
+        assert_eq!(sym_only.glyph_id('A'), GlyphId(0));
+        let (resolved_font, gid) = resolve_glyph_for_char(&sym_only, 'A');
+        assert_ne!(gid, GlyphId(0), "Latin fallback must supply a real glyph for 'A'");
+        assert!(resolved_font.outline_glyph(gid.with_scale(24.0)).is_some());
     }
 }

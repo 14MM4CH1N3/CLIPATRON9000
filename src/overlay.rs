@@ -7,6 +7,7 @@ use std::sync::Arc;
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;
 use image::{AnimationDecoder, ColorType, ImageEncoder, Rgba, RgbaImage};
+use serde::{Deserialize, Serialize};
 
 pub const OVERLAY_VIDEO_EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "ts", "mpeg", "mpg", "m2ts", "ogv",
@@ -20,7 +21,7 @@ pub struct AnimatedOverlayFrame {
     pub duration_secs: f64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OverlayTransformKind {
     Rotate,
     Move,
@@ -56,7 +57,7 @@ impl OverlayTransformKind {
 }
 
 /// A tracked, individually toggleable/editable/removable timed transform applied to an overlay.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OverlayTransformEffect {
     pub id: u64,
     pub kind: OverlayTransformKind,
@@ -147,8 +148,8 @@ pub fn apply_transform_effects_to_pose(
         match kind {
             OverlayTransformKind::Rotate => pose.rotation_deg = val_a.clamp(-1440.0, 1440.0),
             OverlayTransformKind::Move => {
-                pose.pos_x = val_a.clamp(-0.25, 1.25);
-                pose.pos_y = val_b.clamp(-0.25, 1.25);
+                pose.pos_x = val_a.clamp(-0.5, 1.5);
+                pose.pos_y = val_b.clamp(-0.5, 1.5);
             }
             OverlayTransformKind::Scale => pose.scale = val_a.clamp(min_scale, max_scale),
             OverlayTransformKind::Fade => pose.opacity = val_a.clamp(0.0, 1.0),
@@ -156,7 +157,7 @@ pub fn apply_transform_effects_to_pose(
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OverlayKeyframe {
     pub time_secs: f64,
     pub pos_x: f32,
@@ -394,6 +395,8 @@ pub struct ImageOverlay {
     pub anim_frames: Vec<AnimatedOverlayFrame>,
     pub anim_duration_secs: f64,
     pub is_video: bool,
+    /// When `false` on a video overlay, its visual frames are hidden while its audio track can still play/export.
+    pub video_enabled: bool,
     pub src_width: u32,
     pub src_height: u32,
     pub src_fps: f64,
@@ -430,6 +433,7 @@ impl ImageOverlay {
             anim_frames: Vec::new(),
             anim_duration_secs: 0.0,
             is_video: false,
+            video_enabled: true,
             src_width: w,
             src_height: h,
             src_fps: 0.0,
@@ -486,6 +490,7 @@ impl ImageOverlay {
                     anim_frames: frames,
                     anim_duration_secs: total_dur,
                     is_video: false,
+                    video_enabled: true,
                     src_width: w,
                     src_height: h,
                     src_fps: fps,
@@ -528,6 +533,7 @@ impl ImageOverlay {
             anim_frames: Vec::new(),
             anim_duration_secs: 0.0,
             is_video: false,
+            video_enabled: true,
             src_width: w,
             src_height: h,
             src_fps: 0.0,
@@ -628,7 +634,7 @@ impl ImageOverlay {
     }
 
     pub fn is_visible_at_in_clip(&self, t_secs: f64, clip_end_secs: f64) -> bool {
-        if !self.enabled || !self.has_any_visible_opacity() {
+        if !self.enabled || !self.video_enabled || !self.has_any_visible_opacity() {
             return false;
         }
         if let Some(s) = self.start_secs {
@@ -825,14 +831,20 @@ pub fn render_keyframed_overlay_apng(
     let active_src_dur = (ov_e - ov_s).max(0.05);
     let active_out_dur = (active_src_dur / spd).max(0.05);
 
-    // Choose smooth sample rate (24 fps, capped at 360 frames so memory & export time stay snappy)
-    let mut fps = 24.0_f64;
+    // Choose smooth sample rate (preserve animated/video overlay native FPS up to 60fps; 24fps for static images)
+    let raw_fps = overlay.anim_fps();
+    let target_fps = if raw_fps > 0.5 {
+        (raw_fps * spd).clamp(12.0, 60.0)
+    } else {
+        24.0
+    };
+    let mut fps = target_fps;
     let mut n_frames = (active_out_dur * fps).ceil().max(2.0) as usize;
-    if n_frames > 360 {
-        n_frames = 360;
-        fps = (n_frames as f64 / active_out_dur).clamp(4.0, 24.0);
+    if n_frames > 900 {
+        n_frames = 900;
+        fps = (n_frames as f64 / active_out_dur).clamp(4.0, 60.0);
     }
-    let delay_ms = ((1000.0 / fps).round() as u16).clamp(16, 500);
+    let delay_ms = ((1000.0 / fps).round() as u16).clamp(10, 500);
 
     // 1) Pre-evaluate poses and compute union tight bounding box on canvas
     let mut poses = Vec::with_capacity(n_frames);
@@ -938,13 +950,15 @@ pub fn render_keyframed_video_overlay_apng(
     let active_src_dur = (ov_e - ov_s).max(0.05);
     let active_out_dur = (active_src_dur / spd).max(0.05);
 
-    let mut fps = 24.0_f64;
+    // Preserve the overlayed video's native effective FPS (up to 60fps) instead of dropping to 24fps.
+    let target_fps = (overlay.anim_fps() * spd).clamp(12.0, 60.0);
+    let mut fps = target_fps;
     let mut n_frames = (active_out_dur * fps).ceil().max(2.0) as usize;
-    if n_frames > 360 {
-        n_frames = 360;
-        fps = (n_frames as f64 / active_out_dur).clamp(4.0, 24.0);
+    if n_frames > 900 {
+        n_frames = 900;
+        fps = (n_frames as f64 / active_out_dur).clamp(4.0, 60.0);
     }
-    let delay_ms = ((1000.0 / fps).round() as u16).clamp(16, 500);
+    let delay_ms = ((1000.0 / fps).round() as u16).clamp(10, 500);
 
     // 1) Pre-evaluate poses, union bounding box, and max decode dimensions
     let mut poses = Vec::with_capacity(n_frames);
@@ -1686,6 +1700,7 @@ fn load_video_overlay(id: u64, name: String, path: PathBuf) -> Result<ImageOverl
         anim_frames: frames,
         anim_duration_secs: duration_secs,
         is_video: true,
+        video_enabled: true,
         src_width: src_w,
         src_height: src_h,
         src_fps,

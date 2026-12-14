@@ -1394,6 +1394,25 @@ impl VideoPlayer {
         }
     }
 
+    /// Pause cleanly at a specific timeline timestamp (e.g. Clip Finish) while keeping the
+    /// already-displayed final frame on screen without firing a redundant EOF seek.
+    pub fn pause_at(&mut self, pos_secs: f64) {
+        let dur = self.duration_secs();
+        let clamped = if dur > 0.0 {
+            pos_secs.clamp(0.0, dur)
+        } else {
+            pos_secs.max(0.0)
+        };
+        if let Some(session) = &self.session {
+            session.set_paused(true);
+        }
+        self.playing = false;
+        self.clock_origin = None;
+        self.current_pos_secs = clamped;
+        self.clock_base_secs = clamped;
+        self.session_desynced_by_step = true;
+    }
+
     pub fn step_frames(&mut self, delta_frames: i64, ctx: &egui::Context) {
         if !self.has_media() || delta_frames == 0 {
             return;
@@ -2026,19 +2045,21 @@ fn read_exact_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> Result<(), ()> {
     Ok(())
 }
 
-fn extract_single_frame(
+fn run_ffmpeg_single_frame_attempt(
     info: &MediaInfo,
     ts_secs: f64,
+    sseof_secs: Option<f64>,
     preview_w: u32,
     preview_h: u32,
     subtitle_track: Option<usize>,
-) -> Result<DecodedFrame, String> {
-    if is_still_image_codec(&info.video_codec) {
-        return decode_still_image_frame(&info.path, preview_w, preview_h, ts_secs);
-    }
+) -> Result<Option<DecodedFrame>, String> {
     let mut cmd = crate::platform::tool_command("ffmpeg");
     cmd.args(["-v", "error", "-nostdin"]);
-    if crate::media::is_animated_image_codec(&info.video_codec) {
+    if let Some(eof_back) = sseof_secs {
+        cmd.args(["-sseof", &format!("-{:.3}", eof_back.abs().max(0.1))])
+            .arg("-i")
+            .arg(&info.path);
+    } else if crate::media::is_animated_image_codec(&info.video_codec) {
         cmd.arg("-i").arg(&info.path);
         if ts_secs > 0.001 {
             cmd.args(["-ss", &format!("{ts_secs:.6}")]);
@@ -2057,29 +2078,100 @@ fn extract_single_frame(
         preview_h,
         None,
     );
+    if sseof_secs.is_none() {
+        cmd.args(["-frames:v", "1"]);
+    }
     let output = cmd
-        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+        .args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
         .output()
         .map_err(|err| format!("Failed to launch ffmpeg for frame decode: {err}"))?;
 
     let expected = (preview_w as usize) * (preview_h as usize) * 4;
     if output.status.success() && output.stdout.len() >= expected {
-        let mut rgba = output.stdout;
-        rgba.truncate(expected);
-        Ok(DecodedFrame {
+        // When using `-sseof`, take the LAST complete RGBA frame decoded near EOF.
+        let frame_count = output.stdout.len() / expected;
+        let offset = if sseof_secs.is_some() && frame_count > 1 {
+            (frame_count - 1) * expected
+        } else {
+            0
+        };
+        let rgba = output.stdout[offset..offset + expected].to_vec();
+        Ok(Some(DecodedFrame {
             pts_secs: ts_secs,
             width: preview_w as usize,
             height: preview_h as usize,
             rgba,
-        })
+        }))
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        if stderr.is_empty() {
-            Err("Could not decode frame at this timestamp.".to_string())
-        } else {
+        if !output.status.success() && !stderr.is_empty() {
             Err(format!("Frame decode error: {stderr}"))
+        } else {
+            Ok(None)
         }
     }
+}
+
+fn extract_single_frame(
+    info: &MediaInfo,
+    ts_secs: f64,
+    preview_w: u32,
+    preview_h: u32,
+    subtitle_track: Option<usize>,
+) -> Result<DecodedFrame, String> {
+    if is_still_image_codec(&info.video_codec) {
+        return decode_still_image_frame(&info.path, preview_w, preview_h, ts_secs);
+    }
+    let fps = effective_fps(info.fps);
+    let safe_margin = (1.0 / fps).max(0.035);
+    let req_ts = if info.duration_secs > 0.0 {
+        ts_secs.clamp(0.0, (info.duration_secs - safe_margin).max(0.0))
+    } else {
+        ts_secs.max(0.0)
+    };
+
+    if let Some(frame) =
+        run_ffmpeg_single_frame_attempt(info, req_ts, None, preview_w, preview_h, subtitle_track)?
+    {
+        return Ok(frame);
+    }
+
+    // Near-EOF fallback: containers whose audio outlasts the final video packet return 0 frames
+    // right near `duration`. Step back cleanly and grab the true final decodable video frame.
+    if req_ts > 0.05 {
+        let stepped_back = (req_ts - 0.25).max(0.0);
+        if let Some(frame) = run_ffmpeg_single_frame_attempt(
+            info,
+            stepped_back,
+            None,
+            preview_w,
+            preview_h,
+            subtitle_track,
+        )? {
+            return Ok(frame);
+        }
+    }
+    if !crate::media::is_animated_image_codec(&info.video_codec) {
+        if let Some(frame) = run_ffmpeg_single_frame_attempt(
+            info,
+            req_ts,
+            Some(1.5),
+            preview_w,
+            preview_h,
+            subtitle_track,
+        )? {
+            return Ok(frame);
+        }
+    }
+    if req_ts > 0.0 {
+        if let Some(frame) =
+            run_ffmpeg_single_frame_attempt(info, 0.0, None, preview_w, preview_h, subtitle_track)?
+        {
+            return Ok(frame);
+        }
+    }
+
+    Err("Could not decode frame at this timestamp.".to_string())
 }
 
 #[cfg(test)]
@@ -2201,5 +2293,13 @@ mod tests {
             f_no_sub.rgba, f_with_sub.rgba,
             "enabling subtitle track should render visible subtitle pixels even with quotes/brackets in filename"
         );
+
+        // Seeking right to exact EOF duration (or slightly past) must decode the final frame cleanly
+        let f_at_end = extract_single_frame(&info, info.duration_secs, pw, ph, None)
+            .expect("frame at exact clip duration must succeed without EOF decode error");
+        assert_eq!(f_at_end.rgba.len(), (pw as usize) * (ph as usize) * 4);
+        let f_past_end = extract_single_frame(&info, info.duration_secs + 0.5, pw, ph, None)
+            .expect("frame slightly past duration must fall back cleanly to final frame");
+        assert_eq!(f_past_end.rgba.len(), (pw as usize) * (ph as usize) * 4);
     }
 }

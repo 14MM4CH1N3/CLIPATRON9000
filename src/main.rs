@@ -12,6 +12,7 @@ mod media;
 mod overlay;
 mod platform;
 mod player;
+mod project;
 mod theme;
 
 use std::sync::Arc;

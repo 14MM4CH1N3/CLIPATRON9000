@@ -1,4 +1,6 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EffectKind {
     ZoomIn,
     ZoomOut,
@@ -74,7 +76,7 @@ impl EffectKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoEffect {
     pub id: u64,
     pub kind: EffectKind,
@@ -420,46 +422,57 @@ pub fn compile_effects_ffmpeg_filters(
 
         match fx.kind {
             EffectKind::ZoomIn => {
+                // Match preview's quadratic ease-out curve `1 - (1 - p)^2` with per-frame `scale(..., eval=frame)` + `crop`
                 let extra = 0.75 * inten;
                 let cx = fx.center_x.clamp(0.0, 1.0) as f64;
                 let cy = fx.center_y.clamp(0.0, 1.0) as f64;
-                let z = format!(
-                    "if(between(t\\,{rs:.4}\\,{re:.4})\\,1+{extra:.4}*((t-{rs:.4})/{dur:.4})\\,1)"
-                );
+                let p_expr = format!("((t-{rs:.4})/{dur:.4})");
+                let ease = format!("(1-(1-{p_expr})*(1-{p_expr}))");
+                let z = format!("(1+{extra:.4}*if(between(t\\,{rs:.4}\\,{re:.4})\\,{ease}\\,0))");
                 filters.push(format!(
-                    "crop=w='iw/({z})':h='ih/({z})':x='(iw-out_w)*{cx:.4}':y='(ih-out_h)*{cy:.4}':exact=1,scale={ow}:{oh}:flags=bilinear,setsar=1"
+                    "scale=w='trunc({ow}*{z}/2)*2':h='trunc({oh}*{z}/2)*2':eval=frame:flags=bilinear,crop=w={ow}:h={oh}:x='(iw-{ow})*{cx:.4}':y='(ih-{oh})*{cy:.4}':exact=1,setsar=1"
                 ));
             }
             EffectKind::ZoomOut => {
+                // Match preview's `1 - p^2` curve with per-frame `scale(..., eval=frame)` + `crop`
                 let extra = 0.75 * inten;
                 let cx = fx.center_x.clamp(0.0, 1.0) as f64;
                 let cy = fx.center_y.clamp(0.0, 1.0) as f64;
-                let z = format!(
-                    "if(between(t\\,{rs:.4}\\,{re:.4})\\,1+{extra:.4}*(1-(t-{rs:.4})/{dur:.4})\\,1)"
-                );
+                let p_expr = format!("((t-{rs:.4})/{dur:.4})");
+                let ease = format!("(1-{p_expr}*{p_expr})");
+                let z = format!("(1+{extra:.4}*if(between(t\\,{rs:.4}\\,{re:.4})\\,{ease}\\,0))");
                 filters.push(format!(
-                    "crop=w='iw/({z})':h='ih/({z})':x='(iw-out_w)*{cx:.4}':y='(ih-out_h)*{cy:.4}':exact=1,scale={ow}:{oh}:flags=bilinear,setsar=1"
+                    "scale=w='trunc({ow}*{z}/2)*2':h='trunc({oh}*{z}/2)*2':eval=frame:flags=bilinear,crop=w={ow}:h={oh}:x='(iw-{ow})*{cx:.4}':y='(ih-{oh})*{cy:.4}':exact=1,setsar=1"
                 ));
             }
             EffectKind::Shake => {
-                let amp_x = (ow as f64 * 0.025 * inten).clamp(2.0, ow as f64 * 0.08);
-                let amp_y = (oh as f64 * 0.025 * inten).clamp(2.0, oh as f64 * 0.08);
+                // Scale up by 1.12x during active window using `eval=frame` so crop always has enough
+                // margin to pan smoothly by `amp_x/amp_y` even when `rs > 0`.
+                let zoom_pad = (1.08 + 0.045 * inten).clamp(1.08, 1.24);
+                let max_pad_x = ((ow as f64) * (zoom_pad - 1.0) * 0.48).max(2.0);
+                let max_pad_y = ((oh as f64) * (zoom_pad - 1.0) * 0.48).max(2.0);
+                let amp_x = (ow as f64 * 0.022 * inten).clamp(2.0, max_pad_x);
+                let amp_y = (oh as f64 * 0.022 * inten).clamp(2.0, max_pad_y);
+                let sw = format!("if(between(t\\,{rs:.4}\\,{re:.4})\\,trunc({ow}*{zoom_pad:.4}/2)*2\\,{ow})");
+                let sh = format!("if(between(t\\,{rs:.4}\\,{re:.4})\\,trunc({oh}*{zoom_pad:.4}/2)*2\\,{oh})");
                 filters.push(format!(
-                    "crop=w='if(between(t\\,{rs:.4}\\,{re:.4})\\,iw*0.90\\,iw)':h='if(between(t\\,{rs:.4}\\,{re:.4})\\,ih*0.90\\,ih)':x='if(between(t\\,{rs:.4}\\,{re:.4})\\,(iw-out_w)/2+sin(t*53)*{amp_x:.2}\\,0)':y='if(between(t\\,{rs:.4}\\,{re:.4})\\,(ih-out_h)/2+cos(t*67)*{amp_y:.2}\\,0)':exact=1,scale={ow}:{oh}:flags=bilinear,setsar=1"
+                    "scale=w='{sw}':h='{sh}':eval=frame:flags=bilinear,crop=w={ow}:h={oh}:x='if(between(t\\,{rs:.4}\\,{re:.4})\\,(iw-{ow})/2+sin(t*53)*{amp_x:.2}\\,0)':y='if(between(t\\,{rs:.4}\\,{re:.4})\\,(ih-{oh})/2+cos(t*67)*{amp_y:.2}\\,0)':exact=1,setsar=1"
                 ));
             }
             EffectKind::Flash => {
-                // 4-step smooth decaying flash envelope
-                let steps = 4;
+                // 10-step smooth decaying flash envelope matching preview's `(1 - p)^1.8 * 0.92 * inten`
+                let steps = 10;
                 let step_d = dur / steps as f64;
                 for k in 0..steps {
                     let s0 = rs + k as f64 * step_d;
                     let s1 = rs + (k + 1) as f64 * step_d;
-                    let frac = 1.0 - (k as f64 / steps as f64);
-                    let alpha = (frac.powf(1.6) * 0.88 * inten).clamp(0.05, 0.95);
-                    filters.push(format!(
-                        "drawbox=x=0:y=0:w=iw:h=ih:color={hex_color}@{alpha:.3}:t=fill:enable='between(t,{s0:.4},{s1:.4})'"
-                    ));
+                    let p = (k as f64 + 0.25) / steps as f64;
+                    let alpha = ((1.0 - p).max(0.0).powf(1.8) * 0.92 * inten).clamp(0.0, 1.0);
+                    if alpha > 0.01 {
+                        filters.push(format!(
+                            "drawbox=x=0:y=0:w=iw:h=ih:color={hex_color}@{alpha:.3}:t=fill:enable='between(t,{s0:.4},{s1:.4})'"
+                        ));
+                    }
                 }
             }
             EffectKind::FadeIn => {
@@ -473,7 +486,7 @@ pub fn compile_effects_ffmpeg_filters(
                 ));
             }
             EffectKind::Vignette => {
-                let angle = (std::f64::consts::FRAC_PI_3 * inten).clamp(0.25, 1.45);
+                let angle = (std::f64::consts::FRAC_PI_3 * inten).clamp(0.20, 1.50);
                 filters.push(format!(
                     "vignette=angle={angle:.4}:enable='between(t,{rs:.4},{re:.4})'"
                 ));
@@ -492,14 +505,21 @@ pub fn compile_effects_ffmpeg_filters(
                 ));
             }
             EffectKind::Blur => {
-                let max_safe = ((ow.min(oh) / 4).max(1)).min(20);
-                let radius = ((6.0 * inten).round().clamp(1.0, 20.0) as u32).min(max_safe);
+                // Scale blur radius proportionally to output width (matching preview's width/640 scale)
+                // and run in RGBA so both luma & chroma blur identically without YUV420p chroma limits.
+                let width_scale = (ow as f64 / 640.0).clamp(0.5, 4.0);
+                let max_safe = ((ow.min(oh) / 4).max(1)).min(48);
+                let radius = (((6.0 * inten).round().clamp(1.0, 20.0) * width_scale).round() as u32)
+                    .clamp(1, max_safe);
                 filters.push(format!(
-                    "boxblur=luma_radius={radius}:luma_power=2:enable='between(t,{rs:.4},{re:.4})'"
+                    "format=rgba,boxblur=luma_radius={radius}:luma_power=2:chroma_radius={radius}:chroma_power=2:enable='between(t,{rs:.4},{re:.4})'"
                 ));
             }
             EffectKind::RgbSplit => {
-                let shift = (10.0 * inten).round().clamp(3.0, 36.0) as i32;
+                // Scale chromatic shift proportionally to output width (matching preview's width/640 scale).
+                let width_scale = (ow as f64 / 640.0).clamp(0.5, 4.0);
+                let shift = (((10.0 * inten).round().clamp(3.0, 32.0) * width_scale).round() as i32)
+                    .clamp(2, 96);
                 let vshift = (shift / 2).max(1);
                 filters.push(format!(
                     "format=rgba,rgbashift=rh={shift}:bh=-{shift}:rv={vshift}:bv=-{vshift}:enable='between(t,{rs:.4},{re:.4})'"
@@ -530,8 +550,8 @@ mod tests {
         assert!(during.color_wash.is_some());
 
         let filters = compile_effects_ffmpeg_filters(&[zoom, flash], 0.5, 4.0, 1.0, 640, 360);
-        assert!(filters.len() >= 5);
-        assert!(filters[0].contains("crop="));
+        assert!(filters.len() >= 10);
+        assert!(filters[0].contains("eval=frame") && filters[0].contains("crop="));
         assert!(filters[1].contains("drawbox="));
 
         // Invert Colors live preview pixel shader + FFmpeg filter

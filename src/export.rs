@@ -9,6 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use eframe::egui;
+use serde::{Deserialize, Serialize};
 
 use crate::caption::{
     load_font_choice, BuiltinFont, CaptionConfig, FontChoice,
@@ -19,7 +20,7 @@ use crate::overlay::{
 };
 use crate::player::escape_ffmpeg_filter_path;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CodecPreset {
     H264,
     Vp9,
@@ -108,7 +109,7 @@ impl CodecPreset {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QualityPreset {
     Lossless,
     High,
@@ -134,7 +135,7 @@ impl QualityPreset {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResolutionPreset {
     Original,
     P2160,
@@ -184,7 +185,7 @@ impl ResolutionPreset {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum AspectRatioMode {
     Original,
     Ratio16x9,
@@ -250,13 +251,13 @@ pub fn parse_aspect_ratio(raw: &str) -> Result<f64, String> {
     Ok(ratio)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExternalAudioMode {
     Replace,
     Mix,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioMuteRegion {
     pub id: u64,
     pub start_secs: f64,
@@ -264,7 +265,107 @@ pub struct AudioMuteRegion {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpeedRegion {
+    pub id: u64,
+    pub start_secs: f64,
+    pub end_secs: f64,
+    /// Relative speed multiplier during `[start_secs, end_secs]` (e.g. 0.5 = half speed, 2.0 = 2x speed).
+    pub speed: f64,
+    pub enabled: bool,
+}
+
+/// Partition `[clip_start, clip_end]` into contiguous `(src_start, src_end, effective_speed)`
+/// pieces applying `base_speed` and all enabled `SpeedRegion`s.
+pub fn build_speed_segments(
+    clip_start: f64,
+    clip_end: f64,
+    base_speed: f64,
+    regions: &[SpeedRegion],
+) -> Vec<(f64, f64, f64)> {
+    let base = base_speed.clamp(0.0625, 32.0);
+    if clip_end <= clip_start + 0.005 {
+        return vec![(clip_start, clip_end, base)];
+    }
+    let mut cuts = vec![clip_start, clip_end];
+    for r in regions {
+        if !r.enabled || r.end_secs <= r.start_secs + 0.005 {
+            continue;
+        }
+        let s = r.start_secs.clamp(clip_start, clip_end);
+        let e = r.end_secs.clamp(clip_start, clip_end);
+        if e > s + 0.005 {
+            cuts.push(s);
+            cuts.push(e);
+        }
+    }
+    cuts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+
+    let mut out: Vec<(f64, f64, f64)> = Vec::new();
+    for pair in cuts.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        if b - a <= 0.005 {
+            continue;
+        }
+        let mid = 0.5 * (a + b);
+        let mut mul = 1.0_f64;
+        for r in regions {
+            if r.enabled && r.end_secs > r.start_secs + 0.005 && mid >= r.start_secs && mid <= r.end_secs {
+                mul = r.speed.clamp(0.25, 8.0);
+            }
+        }
+        let eff = (base * mul).clamp(0.0625, 32.0);
+        if let Some(last) = out.last_mut() {
+            if (last.2 - eff).abs() < 1e-4 {
+                last.1 = b;
+                continue;
+            }
+        }
+        out.push((a, b, eff));
+    }
+    if out.is_empty() {
+        out.push((clip_start, clip_end, base));
+    }
+    out
+}
+
+pub fn compute_output_duration_with_speed_regions(
+    clip_start: f64,
+    clip_end: f64,
+    base_speed: f64,
+    regions: &[SpeedRegion],
+) -> f64 {
+    build_speed_segments(clip_start, clip_end, base_speed, regions)
+        .into_iter()
+        .map(|(a, b, spd)| (b - a).max(0.0) / spd)
+        .sum::<f64>()
+        .max(0.05)
+}
+
+pub fn map_src_time_to_output_secs(
+    t_src: f64,
+    clip_start: f64,
+    clip_end: f64,
+    base_speed: f64,
+    regions: &[SpeedRegion],
+) -> f64 {
+    let t = t_src.clamp(clip_start, clip_end);
+    let mut acc = 0.0_f64;
+    for (a, b, spd) in build_speed_segments(clip_start, clip_end, base_speed, regions) {
+        if t <= a {
+            break;
+        }
+        let end = t.min(b);
+        if end > a {
+            acc += (end - a) / spd;
+        }
+    }
+    acc
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SourceAudioSettings {
     /// Gain multiplier for the source clip's embedded audio (1.0 = 100%, up to 10.0 = 1000%).
     pub volume: f32,
@@ -295,7 +396,7 @@ impl SourceAudioSettings {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExternalAudioConfig {
     pub id: u64,
     pub path: PathBuf,
@@ -375,7 +476,7 @@ impl ExternalAudioConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AspectFitMode {
     Crop,
     Pad,
@@ -390,7 +491,7 @@ impl AspectFitMode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdvancedExportSettings {
     pub lossless: bool,
     pub crf: Option<u32>,
@@ -809,8 +910,14 @@ pub struct ExportRequest {
     pub caption: CaptionConfig,
     pub overlays: Vec<ImageOverlay>,
     pub effects: Vec<crate::effects::VideoEffect>,
+    pub speed_regions: Vec<SpeedRegion>,
+    /// When `false`, exports audio only (no video stream) from the active audio tracks.
+    pub include_video: bool,
     pub web_optimize: bool,
     pub target_size_mb: Option<f64>,
+    /// When `true` (default), target-filesize mode may also step down resolution on extreme budgets;
+    /// when `false`, resolution is preserved and only bitrate is crushed to hit target size.
+    pub allow_resolution_resize: bool,
 }
 
 /// One active clip slice overlapping `[start_secs, end_secs]` of a sequence export.
@@ -1104,7 +1211,7 @@ pub(crate) fn prepare_visual_layers(
 
     let mut specs: Vec<LayerSpec> = Vec::new();
     for ov in overlays {
-        if !ov.enabled || !ov.has_any_visible_opacity() {
+        if !ov.enabled || !ov.video_enabled || !ov.has_any_visible_opacity() {
             continue;
         }
         let window = if ov.has_custom_timing() {
@@ -1781,11 +1888,19 @@ fn run_export_sync(
     }
 
     let speed = req.speed.clamp(0.25, 16.0);
-    let output_duration = clip_duration / speed;
-    let video_encoder = req
-        .codec
-        .resolve_video_encoder(avail)
-        .map_err(ExportError::Message)?;
+    let output_duration = compute_output_duration_with_speed_regions(
+        req.start_secs,
+        req.end_secs,
+        speed,
+        &req.speed_regions,
+    );
+    let video_encoder = if req.include_video {
+        req.codec
+            .resolve_video_encoder(avail)
+            .map_err(ExportError::Message)?
+    } else {
+        "none"
+    };
 
     let slices = resolve_active_clip_slices(
         &req.segments,
@@ -1809,7 +1924,14 @@ fn run_export_sync(
         .any(|o| o.enabled && o.is_video && o.has_audio && o.audio_enabled && o.audio_volume > 0.001);
     let has_audio = any_slice_audio || enabled_ext_audios || enabled_video_ov_audios;
 
-    let use_target_size = req.web_optimize
+    if !req.include_video && !has_audio {
+        return Err(ExportError::Message(
+            "Video is turned off and no audio track is enabled to export.".to_string(),
+        ));
+    }
+
+    let use_target_size = req.include_video
+        && req.web_optimize
         && req.target_size_mb.is_some_and(|mb| mb > 0.0)
         && req.codec != CodecPreset::Ffv1;
 
@@ -1823,9 +1945,10 @@ fn run_export_sync(
         None
     };
 
-    let supports_two_pass = matches!(video_encoder, "libx264" | "libvpx-vp9" | "libx265");
+    let supports_two_pass =
+        req.include_video && matches!(video_encoder, "libx264" | "libvpx-vp9" | "libx265");
 
-    let (out_w, out_h) = compute_target_video_size(
+    let (mut out_w, mut out_h) = compute_target_video_size(
         req.media.width,
         req.media.height,
         req.resolution,
@@ -1834,17 +1957,46 @@ fn run_export_sync(
         req.custom_width,
         req.custom_height,
     );
+    // When target filesize is active AND user allows resolution resizing, step down overly-large
+    // dimensions for very tight bitrate budgets; when unchecked, preserve exact dimensions and
+    // crush bitrate directly.
+    if let (Some(b), true) = (budget, req.allow_resolution_resize) {
+        let max_h_for_bitrate = if b.video_kbps < 220 {
+            360
+        } else if b.video_kbps < 420 {
+            480
+        } else if b.video_kbps < 850 {
+            720
+        } else {
+            out_h
+        };
+        if out_h > max_h_for_bitrate {
+            let scale = max_h_for_bitrate as f64 / out_h as f64;
+            out_w = (((out_w as f64 * scale).round() as u32).max(2)) & !1;
+            out_h = max_h_for_bitrate & !1;
+        }
+    }
 
-    let layers = prepare_visual_layers(
-        &req.caption,
-        &req.overlays,
-        out_w,
-        out_h,
-        req.start_secs,
-        req.end_secs,
-        speed,
-        pass_log_dir,
-    )?;
+    let layers = if req.include_video {
+        prepare_visual_layers(
+            &req.caption,
+            &req.overlays,
+            out_w,
+            out_h,
+            req.start_secs,
+            req.end_secs,
+            speed,
+            pass_log_dir,
+        )?
+    } else {
+        PreparedVisualLayers {
+            out_w,
+            out_h,
+            final_h: out_h,
+            banner_png: None,
+            overlay_layers: Vec::new(),
+        }
+    };
 
     if let (Some(budget), true) = (budget, supports_two_pass) {
         let _ = fs::create_dir_all(pass_log_dir);
@@ -1927,7 +2079,7 @@ fn build_ffmpeg_command(
     req: &ExportRequest,
     avail: &AvailableEncoders,
     video_encoder: &str,
-    clip_duration: f64,
+    _clip_duration: f64,
     speed: f64,
     target_budget: Option<BitrateBudget>,
     two_pass: Option<(u8, &Path)>,
@@ -2011,7 +2163,15 @@ fn build_ffmpeg_command(
     }
 
     let is_pass1 = matches!(two_pass, Some((1, _)));
-    let output_duration = (clip_duration / speed).max(0.05);
+    let speed_segs = build_speed_segments(req.start_secs, req.end_secs, speed, &req.speed_regions);
+    let has_speed_regions = speed_segs.len() > 1
+        || (speed_segs.len() == 1 && (speed_segs[0].2 - speed).abs() > 0.001);
+    let output_duration = compute_output_duration_with_speed_regions(
+        req.start_secs,
+        req.end_secs,
+        speed,
+        &req.speed_regions,
+    );
 
     // Attach all enabled external audio tracks and video-overlay audio tracks that overlap [req.start_secs, req.end_secs].
     let enabled_exts: Vec<&ExternalAudioConfig> =
@@ -2056,7 +2216,13 @@ fn build_ffmpeg_command(
                     ext_read_dur = ext_read_dur.min((se - ext_seek).max(0.05));
                 }
             }
-            let delay_ms = (((ov_start - req.start_secs).max(0.0) / speed) * 1000.0)
+            let delay_ms = (map_src_time_to_output_secs(
+                ov_start,
+                req.start_secs,
+                req.end_secs,
+                speed,
+                &req.speed_regions,
+            ) * 1000.0)
                 .round()
                 .max(0.0) as u64;
 
@@ -2100,7 +2266,13 @@ fn build_ffmpeg_command(
             let effective_speed = (speed * ov_speed).clamp(0.0625, 32.0);
             let raw_seek = (ov_start - track_start).max(0.0) * ov_speed;
             let src_read_dur = (ov_end - ov_start).max(0.05) * ov_speed;
-            let delay_ms = (((ov_start - req.start_secs).max(0.0) / speed) * 1000.0)
+            let delay_ms = (map_src_time_to_output_secs(
+                ov_start,
+                req.start_secs,
+                req.end_secs,
+                speed,
+                &req.speed_regions,
+            ) * 1000.0)
                 .round()
                 .max(0.0) as u64;
 
@@ -2197,9 +2369,17 @@ fn build_ffmpeg_command(
         || has_visual_layers
         || has_bitmap_sub
         || needs_complex_audio
-        || has_effects;
+        || has_effects
+        || has_speed_regions
+        || !req.include_video;
 
-    let scale_opt = if has_visual_layers || req.aspect_ratio != AspectRatioMode::Original {
+    let resized_by_budget = target_budget.is_some()
+        && req.allow_resolution_resize
+        && (layers.out_w != req.media.width || layers.out_h != req.media.height);
+    let scale_opt = if has_visual_layers
+        || req.aspect_ratio != AspectRatioMode::Original
+        || resized_by_budget
+    {
         Some(build_resize_filter(
             layers.out_w,
             layers.out_h,
@@ -2213,183 +2393,233 @@ fn build_ffmpeg_command(
 
     if use_filter_complex {
         let mut fc_parts: Vec<String> = Vec::new();
+        let mut current_v = String::new();
 
-        // 1) Video base chain -> [vbase]
-        if is_multi_or_still {
-            let slice_resize = if req.aspect_ratio == AspectRatioMode::Original {
-                format!(
-                    "scale={0}:{1}:force_original_aspect_ratio=decrease:flags=lanczos,pad={0}:{1}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1",
-                    layers.out_w, layers.out_h
-                )
+        // 1) Video base chain -> [vbase] (skipped when video is turned off for audio-only export)
+        if req.include_video {
+            let uniform_v_speed = speed_changed && !has_speed_regions;
+            if is_multi_or_still {
+                let slice_resize = if req.aspect_ratio == AspectRatioMode::Original {
+                    format!(
+                        "scale={0}:{1}:force_original_aspect_ratio=decrease:flags=lanczos,pad={0}:{1}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1",
+                        layers.out_w, layers.out_h
+                    )
+                } else {
+                    build_resize_filter(
+                        layers.out_w,
+                        layers.out_h,
+                        req.aspect_ratio,
+                        req.aspect_fit,
+                        false,
+                    )
+                };
+                let mut seg_v_labels = Vec::with_capacity(slices.len());
+                for (si, sl) in slices.iter().enumerate() {
+                    let lbl = format!("[sv{si}]");
+                    let sub = sl
+                        .seg
+                        .subtitle_track
+                        .and_then(|idx| sl.seg.media.subtitle_tracks.get(idx));
+                    let chain = match sub {
+                        Some(track) if track.is_bitmap_subtitle() => {
+                            format!(
+                                "[{si}:v:0][{si}:s:{}]overlay=eof_action=pass,{slice_resize},fps={seq_fps_str},format=yuv420p,setpts=PTS-STARTPTS{lbl}",
+                                track.track_index
+                            )
+                        }
+                        Some(track) => {
+                            let escaped = escape_ffmpeg_filter_path(&sl.seg.media.path);
+                            let sub_f =
+                                format!("subtitles=filename={escaped}:si={}", track.track_index);
+                            let mut f = Vec::new();
+                            if sl.local_start > 0.0001 {
+                                f.push(format!("setpts=PTS+{:.6}/TB", sl.local_start));
+                            }
+                            f.push(sub_f);
+                            f.push("setpts=PTS-STARTPTS".to_string());
+                            f.push(slice_resize.clone());
+                            f.push(format!("fps={seq_fps_str}"));
+                            f.push("format=yuv420p".to_string());
+                            format!("[{si}:v:0]{}{lbl}", f.join(","))
+                        }
+                        None => {
+                            let mut f = Vec::new();
+                            if !sl.seg.is_still_image
+                                && crate::media::is_animated_image_codec(&sl.seg.media.video_codec)
+                            {
+                                f.push(format!(
+                                    "trim=start={:.6}:duration={:.6},setpts=PTS-STARTPTS",
+                                    sl.local_start, sl.local_dur
+                                ));
+                            }
+                            f.push(slice_resize.clone());
+                            f.push(format!("fps={seq_fps_str}"));
+                            f.push("format=yuv420p".to_string());
+                            f.push("setpts=PTS-STARTPTS".to_string());
+                            format!("[{si}:v:0]{}{lbl}", f.join(","))
+                        }
+                    };
+                    fc_parts.push(chain);
+                    seg_v_labels.push(lbl);
+                }
+                if seg_v_labels.len() == 1 {
+                    if uniform_v_speed {
+                        fc_parts.push(format!(
+                            "{}setpts=(PTS-STARTPTS)/{speed:.6}[vbase]",
+                            seg_v_labels[0]
+                        ));
+                    } else {
+                        fc_parts.push(format!("{}null[vbase]", seg_v_labels[0]));
+                    }
+                } else {
+                    let mut cat = format!(
+                        "{}concat=n={}:v=1:a=0",
+                        seg_v_labels.join(""),
+                        seg_v_labels.len()
+                    );
+                    if uniform_v_speed {
+                        cat.push_str(&format!(",setpts=(PTS-STARTPTS)/{speed:.6}"));
+                    }
+                    cat.push_str("[vbase]");
+                    fc_parts.push(cat);
+                }
             } else {
-                build_resize_filter(
-                    layers.out_w,
-                    layers.out_h,
-                    req.aspect_ratio,
-                    req.aspect_fit,
-                    false,
-                )
-            };
-            let mut seg_v_labels = Vec::with_capacity(slices.len());
-            for (si, sl) in slices.iter().enumerate() {
-                let lbl = format!("[sv{si}]");
-                let sub = sl
-                    .seg
-                    .subtitle_track
-                    .and_then(|idx| sl.seg.media.subtitle_tracks.get(idx));
-                let chain = match sub {
+                let base_chain = match selected_sub {
                     Some(track) if track.is_bitmap_subtitle() => {
-                        format!(
-                            "[{si}:v:0][{si}:s:{}]overlay=eof_action=pass,{slice_resize},fps={seq_fps_str},format=yuv420p,setpts=PTS-STARTPTS{lbl}",
-                            track.track_index
-                        )
+                        let mut c =
+                            format!("[0:v:0][0:s:{}]overlay=eof_action=pass", track.track_index);
+                        if uniform_v_speed {
+                            c.push_str(&format!(",setpts=(PTS-STARTPTS)/{speed:.6}"));
+                        } else {
+                            c.push_str(",setpts=PTS-STARTPTS");
+                        }
+                        if let Some(scale) = &scale_opt {
+                            c.push_str(&format!(",{scale}"));
+                        } else {
+                            c.push_str(",scale=trunc(iw/2)*2:trunc(ih/2)*2");
+                        }
+                        c.push_str("[vbase]");
+                        c
                     }
                     Some(track) => {
-                        let escaped = escape_ffmpeg_filter_path(&sl.seg.media.path);
-                        let sub_f = format!("subtitles=filename={escaped}:si={}", track.track_index);
+                        let escaped = escape_ffmpeg_filter_path(&sl0.seg.media.path);
+                        let sub_filter =
+                            format!("subtitles=filename={escaped}:si={}", track.track_index);
                         let mut f = Vec::new();
-                        if sl.local_start > 0.0001 {
-                            f.push(format!("setpts=PTS+{:.6}/TB", sl.local_start));
+                        if sl0.local_start > 0.0001 {
+                            f.push(format!("setpts=PTS+{:.6}/TB", sl0.local_start));
                         }
-                        f.push(sub_f);
-                        f.push("setpts=PTS-STARTPTS".to_string());
-                        f.push(slice_resize.clone());
-                        f.push(format!("fps={seq_fps_str}"));
-                        f.push("format=yuv420p".to_string());
-                        format!("[{si}:v:0]{}{lbl}", f.join(","))
+                        f.push(sub_filter);
+                        if uniform_v_speed {
+                            f.push(format!("setpts=(PTS-STARTPTS)/{speed:.6}"));
+                        } else {
+                            f.push("setpts=PTS-STARTPTS".to_string());
+                        }
+                        if let Some(scale) = &scale_opt {
+                            f.push(scale.clone());
+                        } else {
+                            f.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string());
+                        }
+                        format!("[0:v:0]{}[vbase]", f.join(","))
                     }
                     None => {
                         let mut f = Vec::new();
-                        if !sl.seg.is_still_image
-                            && crate::media::is_animated_image_codec(&sl.seg.media.video_codec)
-                        {
+                        if anim_filter_trim {
                             f.push(format!(
                                 "trim=start={:.6}:duration={:.6},setpts=PTS-STARTPTS",
-                                sl.local_start, sl.local_dur
+                                sl0.local_start, sl0.local_dur
                             ));
                         }
-                        f.push(slice_resize.clone());
-                        f.push(format!("fps={seq_fps_str}"));
-                        f.push("format=yuv420p".to_string());
-                        f.push("setpts=PTS-STARTPTS".to_string());
-                        format!("[{si}:v:0]{}{lbl}", f.join(","))
+                        if uniform_v_speed {
+                            f.push(format!("setpts=(PTS-STARTPTS)/{speed:.6}"));
+                        } else if !anim_filter_trim {
+                            f.push("setpts=PTS-STARTPTS".to_string());
+                        }
+                        if let Some(scale) = &scale_opt {
+                            f.push(scale.clone());
+                        } else {
+                            f.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string());
+                        }
+                        format!("[0:v:0]{}[vbase]", f.join(","))
                     }
                 };
-                fc_parts.push(chain);
-                seg_v_labels.push(lbl);
+                fc_parts.push(base_chain);
             }
-            if seg_v_labels.len() == 1 {
-                if speed_changed {
+
+            current_v = "[vbase]".to_string();
+
+            // 1a) Optional timed Speed Regions (piecewise split -> trim -> setpts -> concat)
+            if has_speed_regions {
+                let k = speed_segs.len();
+                let split_outs: Vec<String> = (0..k).map(|i| format!("[spv{i}]")).collect();
+                fc_parts.push(format!("{current_v}split={k}{}", split_outs.join("")));
+                let mut cat_ins = Vec::with_capacity(k);
+                for (i, &(s0, s1, seg_spd)) in speed_segs.iter().enumerate() {
+                    let rel_s = (s0 - req.start_secs).max(0.0);
+                    let rel_e = (s1 - req.start_secs).max(rel_s + 0.005);
+                    let out_lbl = format!("[spvo{i}]");
                     fc_parts.push(format!(
-                        "{}setpts=(PTS-STARTPTS)/{speed:.6}[vbase]",
-                        seg_v_labels[0]
+                        "[spv{i}]trim=start={rel_s:.6}:end={rel_e:.6},setpts=(PTS-STARTPTS)/{seg_spd:.6}{out_lbl}"
                     ));
-                } else {
-                    fc_parts.push(format!("{}null[vbase]", seg_v_labels[0]));
+                    cat_ins.push(out_lbl);
                 }
-            } else {
-                let mut cat = format!(
-                    "{}concat=n={}:v=1:a=0",
-                    seg_v_labels.join(""),
-                    seg_v_labels.len()
-                );
-                if speed_changed {
-                    cat.push_str(&format!(",setpts=(PTS-STARTPTS)/{speed:.6}"));
-                }
-                cat.push_str("[vbase]");
-                fc_parts.push(cat);
+                fc_parts.push(format!("{}concat=n={k}:v=1:a=0[vspd]", cat_ins.join("")));
+                current_v = "[vspd]".to_string();
             }
-        } else {
-            let base_chain = match selected_sub {
-                Some(track) if track.is_bitmap_subtitle() => {
-                    let mut c =
-                        format!("[0:v:0][0:s:{}]overlay=eof_action=pass", track.track_index);
-                    if speed_changed {
-                        c.push_str(&format!(",setpts=(PTS-STARTPTS)/{speed:.6}"));
-                    }
-                    if let Some(scale) = &scale_opt {
-                        c.push_str(&format!(",{scale}"));
-                    } else {
-                        c.push_str(",scale=trunc(iw/2)*2:trunc(ih/2)*2");
-                    }
-                    c.push_str("[vbase]");
-                    c
+
+            // 1b) Optional timed Video Effects (Zoom, Flash, Shake, Fade, Vignette, Grayscale, Invert, Blur, RGB Split)
+            if !effect_filters.is_empty() {
+                fc_parts.push(format!("{current_v}{}[vfx]", effect_filters.join(",")));
+                current_v = "[vfx]".to_string();
+            }
+
+            // 1c) Upgrade base stream to clean CFR BEFORE animated/video overlays so high-FPS
+            // overlayed videos (e.g. 60fps video over a 15fps/30fps main clip) retain every frame!
+            if let Some(fps_s) = &cfr_fps_str {
+                if has_anim_overlays {
+                    fc_parts.push(format!("{current_v}fps=fps={fps_s}[vcfrpre]"));
+                    current_v = "[vcfrpre]".to_string();
                 }
-                Some(track) => {
-                    let escaped = escape_ffmpeg_filter_path(&sl0.seg.media.path);
-                    let sub_filter =
-                        format!("subtitles=filename={escaped}:si={}", track.track_index);
-                    let mut f = Vec::new();
-                    if sl0.local_start > 0.0001 {
-                        f.push(format!("setpts=PTS+{:.6}/TB", sl0.local_start));
-                    }
-                    f.push(sub_filter);
-                    if speed_changed {
-                        f.push(format!("setpts=(PTS-STARTPTS)/{speed:.6}"));
-                    } else {
-                        f.push("setpts=PTS-STARTPTS".to_string());
-                    }
-                    if let Some(scale) = &scale_opt {
-                        f.push(scale.clone());
-                    } else {
-                        f.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string());
-                    }
-                    format!("[0:v:0]{}[vbase]", f.join(","))
-                }
-                None => {
-                    let mut f = Vec::new();
-                    if anim_filter_trim {
-                        f.push(format!(
-                            "trim=start={:.6}:duration={:.6},setpts=PTS-STARTPTS",
-                            sl0.local_start, sl0.local_dur
-                        ));
-                    }
-                    if speed_changed {
-                        f.push(format!("setpts=(PTS-STARTPTS)/{speed:.6}"));
-                    } else if !anim_filter_trim {
-                        f.push("setpts=PTS-STARTPTS".to_string());
-                    }
-                    if let Some(scale) = &scale_opt {
-                        f.push(scale.clone());
-                    } else {
-                        f.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string());
-                    }
-                    format!("[0:v:0]{}[vbase]", f.join(","))
-                }
-            };
-            fc_parts.push(base_chain);
-        }
+            }
 
-        // 1b) Optional timed Video Effects (Zoom, Flash, Shake, Fade, Vignette, Grayscale, Invert, Blur, RGB Split)
-        let mut current_v = "[vbase]".to_string();
-        if !effect_filters.is_empty() {
-            fc_parts.push(format!("[vbase]{}[vfx]", effect_filters.join(",")));
-            current_v = "[vfx]".to_string();
-        }
+            // 2) Optional image (static PNG / animated APNG), video, and on-video text overlays
+            for (layer_k, (ov_idx, layer)) in overlay_inputs.iter().enumerate() {
+                current_v =
+                    append_overlay_layer_filter(&mut fc_parts, &current_v, *ov_idx, layer_k, layer);
+            }
 
-        // 2) Optional image (static PNG / animated APNG), video, and on-video text overlays
-        for (layer_k, (ov_idx, layer)) in overlay_inputs.iter().enumerate() {
-            current_v = append_overlay_layer_filter(&mut fc_parts, &current_v, *ov_idx, layer_k, layer);
-        }
+            // 3) Optional above-video caption banner
+            if let Some(ban_idx) = banner_idx {
+                fc_parts.push(format!(
+                    "[{ban_idx}:v]format=yuv420p[cap];{current_v}format=yuv420p[vb];[cap][vb]vstack=inputs=2:shortest=1[vout]"
+                ));
+                current_v = "[vout]".to_string();
+            }
 
-        // 3) Optional above-video caption banner
-        if let Some(ban_idx) = banner_idx {
-            fc_parts.push(format!(
-                "[{ban_idx}:v]format=yuv420p[cap];{current_v}format=yuv420p[vb];[cap][vb]vstack=inputs=2:shortest=1[vout]"
-            ));
-            current_v = "[vout]".to_string();
-        }
-
-        // 3b) Enforce clean CFR <= 240fps for AV1 / animated overlays / VFR sources
-        if let Some(fps_s) = &cfr_fps_str {
-            fc_parts.push(format!("{current_v}fps=fps={fps_s}[vcfr]"));
-            current_v = "[vcfr]".to_string();
+            // 3b) Enforce clean CFR <= 240fps for AV1 / VFR sources
+            if let Some(fps_s) = &cfr_fps_str {
+                fc_parts.push(format!("{current_v}fps=fps={fps_s}[vcfr]"));
+                current_v = "[vcfr]".to_string();
+            }
         }
 
         // 4) Multi-track & multi-clip audio chain inside filter_complex
         let mut mapped_audio_label: Option<String> = None;
         if !is_pass1 {
             let keep_seq_audio = !mute_video_audio && any_slice_audio;
+            // Source audio pre-speed filters (mute regions + volume in source time)
+            let mut src_audio_pre: Vec<String> = Vec::new();
+            if let Some(mutes) = build_mute_regions_filter(
+                &req.source_audio.mute_regions,
+                req.start_secs,
+                req.end_secs,
+            ) {
+                src_audio_pre.push(mutes);
+            }
+            let vol = req.source_audio.volume.clamp(0.0, 10.0);
+            if (vol - 1.0).abs() > 0.005 {
+                src_audio_pre.push(format!("volume={vol:.3}"));
+            }
             let src_audio_suffix = build_source_audio_filters(
                 &req.source_audio,
                 speed,
@@ -2397,6 +2627,53 @@ fn build_ffmpeg_command(
                 req.end_secs,
                 48000,
             );
+            let append_src_speed_audio =
+                |fc_parts: &mut Vec<String>, in_lbl: &str, out_lbl: &str| {
+                    if has_speed_regions {
+                        let k = speed_segs.len();
+                        let split_outs: Vec<String> =
+                            (0..k).map(|i| format!("[spa{i}]")).collect();
+                        let mut pre = format!("{in_lbl}anull");
+                        for f in &src_audio_pre {
+                            pre.push(',');
+                            pre.push_str(f);
+                        }
+                        pre.push_str(&format!(",asplit={k}{}", split_outs.join("")));
+                        fc_parts.push(pre);
+                        let mut cat_ins = Vec::with_capacity(k);
+                        for (i, &(s0, s1, seg_spd)) in speed_segs.iter().enumerate() {
+                            let rel_s = (s0 - req.start_secs).max(0.0);
+                            let rel_e = (s1 - req.start_secs).max(rel_s + 0.005);
+                            let seg_out = format!("[spao{i}]");
+                            let mut seg_c = format!(
+                                "[spa{i}]atrim=start={rel_s:.6}:end={rel_e:.6},asetpts=PTS-STARTPTS"
+                            );
+                            if let Some(ps) = build_pitch_and_speed_audio_filter(
+                                seg_spd,
+                                req.source_audio.pitch_semitones,
+                                48000,
+                            ) {
+                                seg_c.push(',');
+                                seg_c.push_str(&ps);
+                            }
+                            seg_c.push_str(&seg_out);
+                            fc_parts.push(seg_c);
+                            cat_ins.push(seg_out);
+                        }
+                        fc_parts.push(format!(
+                            "{}concat=n={k}:v=0:a=1{out_lbl}",
+                            cat_ins.join("")
+                        ));
+                    } else {
+                        let mut c = format!("{in_lbl}anull");
+                        for f in &src_audio_suffix {
+                            c.push(',');
+                            c.push_str(f);
+                        }
+                        c.push_str(out_lbl);
+                        fc_parts.push(c);
+                    }
+                };
             if is_multi_or_still {
                 if keep_seq_audio || !attached_exts.is_empty() {
                     let mut mix_labels: Vec<String> = Vec::new();
@@ -2421,25 +2698,14 @@ fn build_ffmpeg_command(
                             seg_a_labels.push(lbl);
                         }
                         if seg_a_labels.len() == 1 {
-                            let mut c = format!("{}anull", seg_a_labels[0]);
-                            for f in &src_audio_suffix {
-                                c.push(',');
-                                c.push_str(f);
-                            }
-                            c.push_str("[abase]");
-                            fc_parts.push(c);
+                            append_src_speed_audio(&mut fc_parts, &seg_a_labels[0], "[abase]");
                         } else {
-                            let mut c = format!(
-                                "{}concat=n={}:v=0:a=1",
+                            fc_parts.push(format!(
+                                "{}concat=n={}:v=0:a=1[aconcat]",
                                 seg_a_labels.join(""),
                                 seg_a_labels.len()
-                            );
-                            for f in &src_audio_suffix {
-                                c.push(',');
-                                c.push_str(f);
-                            }
-                            c.push_str("[abase]");
-                            fc_parts.push(c);
+                            ));
+                            append_src_speed_audio(&mut fc_parts, "[aconcat]", "[abase]");
                         }
                         mix_labels.push("[abase]".to_string());
                     } else {
@@ -2498,15 +2764,10 @@ fn build_ffmpeg_command(
                 if !attached_exts.is_empty() {
                     let mut mix_labels: Vec<String> = Vec::new();
                     if let (true, Some(v_track)) = (keep_video_audio, valid_video_audio) {
-                        let mut v_chain = format!(
-                            "[0:a:{v_track}]aformat=sample_rates=48000:channel_layouts=stereo,asetpts=PTS-STARTPTS"
-                        );
-                        for f in &src_audio_suffix {
-                            v_chain.push(',');
-                            v_chain.push_str(f);
-                        }
-                        v_chain.push_str("[abase]");
-                        fc_parts.push(v_chain);
+                        fc_parts.push(format!(
+                            "[0:a:{v_track}]aformat=sample_rates=48000:channel_layouts=stereo,asetpts=PTS-STARTPTS[apre]"
+                        ));
+                        append_src_speed_audio(&mut fc_parts, "[apre]", "[abase]");
                         mix_labels.push("[abase]".to_string());
                     } else {
                         // Silent base bed of exact clip duration anchors amix so multiple spaced SFX tracks stay aligned.
@@ -2556,16 +2817,11 @@ fn build_ffmpeg_command(
                     ));
                     mapped_audio_label = Some("[aout]".to_string());
                 } else if let Some(v_track) = valid_video_audio {
-                    if !src_audio_suffix.is_empty() {
-                        let mut v_chain = format!(
-                            "[0:a:{v_track}]aformat=sample_rates=48000:channel_layouts=stereo,asetpts=PTS-STARTPTS"
-                        );
-                        for f in &src_audio_suffix {
-                            v_chain.push(',');
-                            v_chain.push_str(f);
-                        }
-                        v_chain.push_str("[aout]");
-                        fc_parts.push(v_chain);
+                    if !src_audio_suffix.is_empty() || has_speed_regions {
+                        fc_parts.push(format!(
+                            "[0:a:{v_track}]aformat=sample_rates=48000:channel_layouts=stereo,asetpts=PTS-STARTPTS[apre]"
+                        ));
+                        append_src_speed_audio(&mut fc_parts, "[apre]", "[aout]");
                         mapped_audio_label = Some("[aout]".to_string());
                     } else {
                         mapped_audio_label = Some(format!("0:a:{v_track}"));
@@ -2574,11 +2830,21 @@ fn build_ffmpeg_command(
             }
         }
 
-        cmd.args(["-filter_complex", &fc_parts.join(";")]);
-        cmd.args(["-map", &current_v]);
+        if !fc_parts.is_empty() {
+            cmd.args(["-filter_complex", &fc_parts.join(";")]);
+        }
+        if req.include_video {
+            cmd.args(["-map", &current_v]);
+        } else {
+            cmd.arg("-vn");
+        }
         if let Some(a_map) = mapped_audio_label {
             cmd.args(["-map", &a_map]);
-            append_audio_encoder_args(&mut cmd, req, avail, target_budget);
+            if req.include_video {
+                append_audio_encoder_args(&mut cmd, req, avail, target_budget);
+            } else {
+                append_audio_only_encoder_args(&mut cmd, req, avail);
+            }
         } else {
             cmd.arg("-an");
         }
@@ -2646,19 +2912,21 @@ fn build_ffmpeg_command(
         cmd.arg("-sn");
     }
 
-    cmd.args(["-c:v", video_encoder]);
-    append_video_encoder_args(&mut cmd, req, video_encoder, target_budget);
+    if req.include_video {
+        cmd.args(["-c:v", video_encoder]);
+        append_video_encoder_args(&mut cmd, req, video_encoder, target_budget);
 
-    // Pixel format: web posting locks yuv420p for universal browser/Discord playback.
-    let pix_fmt = if req.web_optimize || video_encoder == "libopenh264" {
-        "yuv420p"
-    } else if !req.advanced.pix_fmt.trim().is_empty() {
-        req.advanced.pix_fmt.trim()
-    } else {
-        "yuv420p"
-    };
-    if video_encoder != "ffv1" {
-        cmd.args(["-pix_fmt", pix_fmt]);
+        // Pixel format: web posting locks yuv420p for universal browser/Discord playback.
+        let pix_fmt = if req.web_optimize || video_encoder == "libopenh264" {
+            "yuv420p"
+        } else if !req.advanced.pix_fmt.trim().is_empty() {
+            req.advanced.pix_fmt.trim()
+        } else {
+            "yuv420p"
+        };
+        if video_encoder != "ffv1" {
+            cmd.args(["-pix_fmt", pix_fmt]);
+        }
     }
 
     // Power-user extra FFmpeg args
@@ -2675,13 +2943,52 @@ fn build_ffmpeg_command(
         let null_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
         cmd.args(["-f", "null", null_sink]);
     } else {
-        if req.codec.is_mp4() && req.web_optimize {
+        if req.include_video && req.codec.is_mp4() && req.web_optimize {
             cmd.args(["-movflags", "+faststart"]);
         }
         cmd.arg(&req.output_path);
     }
 
     cmd
+}
+
+fn append_audio_only_encoder_args(
+    cmd: &mut Command,
+    req: &ExportRequest,
+    avail: &AvailableEncoders,
+) {
+    let ext = req
+        .output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "mp3".to_string());
+    let kbps = req.advanced.audio_bitrate_kbps.clamp(64, 320);
+    match ext.as_str() {
+        "wav" => {
+            cmd.args(["-c:a", "pcm_s16le"]);
+        }
+        "flac" => {
+            cmd.args(["-c:a", "flac"]);
+        }
+        "ogg" | "opus" => {
+            if avail.has("libopus") {
+                cmd.args(["-c:a", "libopus", "-b:a", &format!("{kbps}k")]);
+            } else {
+                cmd.args(["-c:a", "vorbis", "-strict", "-2", "-b:a", &format!("{kbps}k")]);
+            }
+        }
+        "mp3" => {
+            if avail.has("libmp3lame") {
+                cmd.args(["-c:a", "libmp3lame", "-b:a", &format!("{kbps}k")]);
+            } else {
+                cmd.args(["-c:a", "aac", "-b:a", &format!("{kbps}k")]);
+            }
+        }
+        _ => {
+            cmd.args(["-c:a", "aac", "-b:a", &format!("{kbps}k")]);
+        }
+    }
 }
 
 fn append_video_encoder_args(
@@ -3250,7 +3557,10 @@ mod tests {
             }],
             web_optimize: false,
             effects: Vec::new(),
+            speed_regions: Vec::new(),
+            include_video: true,
             target_size_mb: None,
+            allow_resolution_resize: true,
         };
         let (path1, bytes1) =
             run_export_sync(&req1, &avail, dir.path(), &cancel, &noop).expect("h264 export");
@@ -3300,7 +3610,10 @@ mod tests {
             overlays: Vec::new(),
             web_optimize: true,
             effects: Vec::new(),
+            speed_regions: Vec::new(),
+            include_video: true,
             target_size_mb: Some(0.5),
+            allow_resolution_resize: true,
         };
         let (path2, bytes2) =
             run_export_sync(&req2, &avail, dir.path(), &cancel, &noop).expect("vp9 web export");
@@ -3339,7 +3652,10 @@ mod tests {
                 overlays: Vec::new(),
                 web_optimize: true,
             effects: Vec::new(),
+                speed_regions: Vec::new(),
+                include_video: true,
                 target_size_mb: Some(0.5),
+                allow_resolution_resize: true,
             };
             let (path3, bytes3) =
                 run_export_sync(&req3, &avail, dir.path(), &cancel, &noop).expect("av1 web export");
@@ -3375,7 +3691,10 @@ mod tests {
                 overlays: Vec::new(),
                 web_optimize: false,
             effects: Vec::new(),
+                speed_regions: Vec::new(),
+                include_video: true,
                 target_size_mb: None,
+                allow_resolution_resize: true,
             };
             let (path4, bytes4) = run_export_sync(&req4, &avail, dir.path(), &cancel, &noop)
                 .expect("av1 lossless export");
@@ -3484,7 +3803,10 @@ mod tests {
             overlays: Vec::new(),
             web_optimize: false,
             effects: Vec::new(),
+            speed_regions: Vec::new(),
+            include_video: true,
             target_size_mb: None,
+            allow_resolution_resize: true,
         };
         let (path, bytes) =
             run_export_sync(&req, &avail, dir.path(), &cancel, &noop).expect("gif->mp4 export");
@@ -3602,7 +3924,10 @@ mod tests {
             overlays: vec![timed_red],
             web_optimize: false,
             effects: Vec::new(),
+            speed_regions: Vec::new(),
+            include_video: true,
             target_size_mb: None,
+            allow_resolution_resize: true,
         };
 
         let (path, bytes) =
@@ -3834,7 +4159,10 @@ mod tests {
             overlays: vec![ov1, ov2],
             web_optimize: false,
             effects: Vec::new(),
+            speed_regions: Vec::new(),
+            include_video: true,
             target_size_mb: None,
+            allow_resolution_resize: true,
         };
 
         let (out_path, bytes) =
@@ -3998,7 +4326,10 @@ mod tests {
             overlays: vec![ov.clone()],
             web_optimize: false,
             effects: Vec::new(),
+            speed_regions: Vec::new(),
+            include_video: true,
             target_size_mb: None,
+            allow_resolution_resize: true,
         };
         let (path_on, bytes_on) =
             run_export_sync(&req_on, &avail, dir.path(), &cancel, &noop).expect("export pip aud on");
@@ -4184,6 +4515,9 @@ mod tests {
             effects: vec![fx_zoom, fx_flash, fx_gray],
             web_optimize: false,
             target_size_mb: None,
+            speed_regions: Vec::new(),
+            include_video: true,
+            allow_resolution_resize: true,
         };
 
         let cancel = Arc::new(AtomicBool::new(false));
@@ -4291,6 +4625,9 @@ mod tests {
             effects: Vec::new(),
             web_optimize: false,
             target_size_mb: None,
+            speed_regions: Vec::new(),
+            include_video: true,
+            allow_resolution_resize: true,
         };
 
         let cancel = Arc::new(AtomicBool::new(false));
@@ -4417,6 +4754,9 @@ mod tests {
             effects: vec![inv_fx],
             web_optimize: false,
             target_size_mb: None,
+            speed_regions: Vec::new(),
+            include_video: true,
+            allow_resolution_resize: true,
         };
 
         let cancel = Arc::new(AtomicBool::new(false));
@@ -4539,6 +4879,9 @@ mod tests {
             effects: Vec::new(),
             web_optimize: false,
             target_size_mb: None,
+            speed_regions: Vec::new(),
+            include_video: true,
+            allow_resolution_resize: true,
         };
         let (base_p, _) = run_export_sync(&req, &avail, dir.path(), &cancel, &noop).expect("base");
         let base_mid = grab(&base_p, 1.0);
@@ -4562,5 +4905,190 @@ mod tests {
                 "FX '{name}' should visibly alter exported frames at t=1.0s (mean_diff={diff:.2})"
             );
         }
+
+        // Also validate ZoomIn and Shake with eval=frame alter exported frames cleanly
+        for (name, kind) in [
+            ("zoomin", crate::effects::EffectKind::ZoomIn),
+            ("shake", crate::effects::EffectKind::Shake),
+        ] {
+            let mut fx = crate::effects::VideoEffect::new(2, kind, 0.5, 2.0);
+            fx.end_secs = 1.6;
+            fx.intensity = 1.5;
+            req.output_path = dir.path().join(format!("fx_{name}.mp4"));
+            req.effects = vec![fx];
+            let (fx_p, _) = run_export_sync(&req, &avail, dir.path(), &cancel, &noop)
+                .unwrap_or_else(|e| panic!("export {name} failed: {e:?}"));
+            let fx_mid = grab(&fx_p, 1.0);
+            let diff = mean_diff(&base_mid, &fx_mid);
+            assert!(
+                diff > 8.0,
+                "FX '{name}' (eval=frame) should visibly alter exported frames at t=1.0s (mean_diff={diff:.2})"
+            );
+        }
+    }
+
+    #[test]
+    fn exports_overlayed_60fps_video_at_true_60fps_and_supports_video_off_audio_and_speed_regions() {
+        let avail = AvailableEncoders::detect();
+        if CodecPreset::H264.resolve_video_encoder(&avail).is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1) 15fps static dark main video (2.0s) + 60fps fast-moving colorful overlay video (2.0s with 440Hz tone)
+        let main_vid = dir.path().join("main_15fps.mp4");
+        let st1 = crate::platform::tool_command("ffmpeg")
+            .args([
+                "-y", "-v", "error", "-f", "lavfi",
+                "-i", "color=c=0x101018:s=320x180:r=15:d=2",
+                "-f", "lavfi", "-i", "sine=frequency=220:duration=2",
+                "-c:v", "mpeg4", "-q:v", "3", "-c:a", "aac", "-shortest",
+            ])
+            .arg(&main_vid)
+            .status()
+            .expect("gen main");
+        assert!(st1.success());
+
+        let ov_60fps = dir.path().join("overlay_60fps.mp4");
+        let st2 = crate::platform::tool_command("ffmpeg")
+            .args([
+                "-y", "-v", "error", "-f", "lavfi",
+                "-i", "testsrc2=size=160x120:rate=60:duration=2",
+                "-f", "lavfi", "-i", "sine=frequency=660:duration=2",
+                "-c:v", "mpeg4", "-q:v", "2", "-c:a", "aac", "-shortest",
+            ])
+            .arg(&ov_60fps)
+            .status()
+            .expect("gen 60fps overlay");
+        assert!(st2.success());
+
+        let main_info = probe_media(&main_vid, None, None, false).expect("probe main");
+        let mut ov = ImageOverlay::load_from_path(1, ov_60fps.clone()).expect("load 60fps ov");
+        assert!(ov.is_video && (ov.src_fps - 60.0).abs() < 1.5);
+        ov.scale = 0.6;
+        ov.pos_x = 0.5;
+        ov.pos_y = 0.5;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let noop = |_ev: ExportEvent| {};
+
+        // 1a) Direct overlayed 60fps video on 15fps main clip -> output must be ~60fps AND
+        //     consecutive 1/60s frames inside the overlay must actually change (not duplicated 15fps!)
+        let out_60 = dir.path().join("out_60fps_ov.mp4");
+        let mut req = ExportRequest {
+            media: main_info.clone(),
+            segments: Vec::new(),
+            output_path: out_60.clone(),
+            start_secs: 0.0,
+            end_secs: 1.5,
+            speed: 1.0,
+            codec: CodecPreset::H264,
+            advanced: AdvancedExportSettings::from_preset(
+                CodecPreset::H264,
+                QualityPreset::Medium,
+                &avail,
+            ),
+            resolution: ResolutionPreset::Original,
+            aspect_ratio: AspectRatioMode::Original,
+            custom_aspect: None,
+            aspect_fit: AspectFitMode::Crop,
+            custom_width: None,
+            custom_height: None,
+            audio_track: Some(0),
+            source_audio: SourceAudioSettings::default(),
+            external_audios: Vec::new(),
+            subtitle_track: None,
+            caption: CaptionConfig::default(),
+            overlays: vec![ov.clone()],
+            effects: Vec::new(),
+            speed_regions: Vec::new(),
+            include_video: true,
+            web_optimize: false,
+            target_size_mb: None,
+            allow_resolution_resize: true,
+        };
+        let (p60, _) = run_export_sync(&req, &avail, &dir.path().join("w1"), &cancel, &noop)
+            .expect("60fps overlay export");
+        let probed60 = probe_media(&p60, None, None, false).expect("probe out60");
+        assert!(
+            probed60.fps >= 55.0,
+            "Output FPS must upgrade to match 60fps overlayed video (got {:.2})",
+            probed60.fps
+        );
+        // Decode first 12 consecutive frames from t=0.3s and verify majority of consecutive frame pairs differ!
+        let raw_frames = crate::platform::tool_command("ffmpeg")
+            .args(["-v", "error", "-ss", "0.3", "-i"])
+            .arg(&p60)
+            .args(["-frames:v", "12", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+            .output()
+            .expect("decode 12 frames");
+        let fsz = 320 * 180 * 3;
+        assert!(raw_frames.stdout.len() >= fsz * 10);
+        let mut changed_pairs = 0usize;
+        for i in 0..9 {
+            let a = &raw_frames.stdout[i * fsz..(i + 1) * fsz];
+            let b = &raw_frames.stdout[(i + 1) * fsz..(i + 2) * fsz];
+            let diff: u64 = a.iter().zip(b.iter()).map(|(&x, &y)| x.abs_diff(y) as u64).sum();
+            if diff > 15_000 {
+                changed_pairs += 1;
+            }
+        }
+        assert!(
+            changed_pairs >= 7,
+            "Overlayed 60fps video must advance smoothly frame-by-frame (changed {changed_pairs}/9 consecutive 60fps pairs)"
+        );
+
+        // 2) Turn OFF overlay video (`video_enabled = false`) while keeping its audio ON:
+        //    center pixels must stay dark background while audio still exports!
+        let mut ov_audio_only = ov.clone();
+        ov_audio_only.video_enabled = false;
+        ov_audio_only.audio_enabled = true;
+        req.overlays = vec![ov_audio_only];
+        req.output_path = dir.path().join("out_ov_video_off.mp4");
+        let (p_voff, _) = run_export_sync(&req, &avail, &dir.path().join("w2"), &cancel, &noop)
+            .expect("overlay video_off export");
+        let p_voff_info = probe_media(&p_voff, None, None, false).expect("probe voff");
+        assert!(!p_voff_info.audio_tracks.is_empty());
+
+        // 3) Main export with `include_video = false` (Audio Only .m4a)
+        let out_aud = dir.path().join("audio_only.m4a");
+        req.include_video = false;
+        req.output_path = out_aud.clone();
+        let (p_aud, sz_aud) =
+            run_export_sync(&req, &avail, &dir.path().join("w3"), &cancel, &noop)
+                .expect("audio-only export");
+        assert!(sz_aud > 500);
+        assert_eq!(p_aud, out_aud);
+
+        // 4) Timed Speed Region (2.0x during 0.5s..1.5s of a 2.0s clip -> ~1.5s output duration)
+        //    + Target Filesize with `allow_resolution_resize = false` keeps exact 320x180 dimensions!
+        req.include_video = true;
+        req.overlays = Vec::new();
+        req.start_secs = 0.0;
+        req.end_secs = 2.0;
+        req.speed_regions = vec![SpeedRegion {
+            id: 1,
+            start_secs: 0.5,
+            end_secs: 1.5,
+            speed: 2.0,
+            enabled: true,
+        }];
+        req.web_optimize = true;
+        req.target_size_mb = Some(0.08);
+        req.allow_resolution_resize = false;
+        req.output_path = dir.path().join("out_speed_region.mp4");
+        let (p_spd, _) = run_export_sync(&req, &avail, &dir.path().join("w4"), &cancel, &noop)
+            .expect("speed region export");
+        let probed_spd = probe_media(&p_spd, None, None, false).expect("probe spd");
+        assert!(
+            (probed_spd.duration_secs - 1.5).abs() < 0.25,
+            "2.0s clip with 1.0s@2x speed region should export ~1.5s (got {:.2}s)",
+            probed_spd.duration_secs
+        );
+        assert_eq!(
+            (probed_spd.width, probed_spd.height),
+            (320, 180),
+            "allow_resolution_resize=false must preserve exact output dimensions"
+        );
     }
 }

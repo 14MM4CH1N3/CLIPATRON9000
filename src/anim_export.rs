@@ -11,6 +11,7 @@ use gifski::progress::ProgressReporter;
 use image::AnimationDecoder;
 use imgref::ImgVec;
 use rgb::RGBA8;
+use serde::{Deserialize, Serialize};
 
 use crate::caption::CaptionConfig;
 use crate::export::{
@@ -24,7 +25,7 @@ use crate::media::{ClipSegment, MediaInfo};
 use crate::overlay::ImageOverlay;
 use crate::player::escape_ffmpeg_filter_path;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AnimFormat {
     Gif,
     WebP,
@@ -84,7 +85,7 @@ impl AnimFormat {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LoopMode {
     Infinite,
     Once,
@@ -117,7 +118,7 @@ impl AlphaCropBox {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnimAdvancedSettings {
     pub fps: f64,
     pub loop_mode: LoopMode,
@@ -292,7 +293,9 @@ pub struct AnimExportRequest {
     pub caption: CaptionConfig,
     pub overlays: Vec<ImageOverlay>,
     pub effects: Vec<crate::effects::VideoEffect>,
+    pub speed_regions: Vec<crate::export::SpeedRegion>,
     pub target_size_mb: Option<f64>,
+    pub allow_resolution_resize: bool,
 }
 
 pub fn start_anim_export(
@@ -471,49 +474,55 @@ pub(crate) fn run_anim_export_sync(
                 }
                 let ratio = (target_bytes as f64) / (size_bytes.max(1) as f64);
 
-                // Step down quality first, then proportionally scale dimensions and FPS as needed.
+                // Step down quality first, then proportionally scale dimensions (if allowed) and FPS as needed.
                 match cur_req.format {
                     AnimFormat::Gif => {
                         cur_req.advanced.gif_extra_effort = false;
                         let q_drop = if attempt == 1 { 20 } else { 15 };
+                        let min_q = if cur_req.allow_resolution_resize { 30 } else { 10 };
+                        let min_m = if cur_req.allow_resolution_resize { 25 } else { 5 };
                         cur_req.advanced.gif_quality =
-                            cur_req.advanced.gif_quality.saturating_sub(q_drop).max(30);
+                            cur_req.advanced.gif_quality.saturating_sub(q_drop).max(min_q);
                         cur_req.advanced.gif_motion_quality = cur_req
                             .advanced
                             .gif_motion_quality
                             .saturating_sub(q_drop)
-                            .max(25);
+                            .max(min_m);
                         cur_req.advanced.gif_lossy_quality = cur_req
                             .advanced
                             .gif_lossy_quality
                             .saturating_sub(q_drop)
-                            .max(25);
+                            .max(min_m);
                     }
                     AnimFormat::WebP => {
                         cur_req.advanced.webp_lossless = false;
+                        let min_q = if cur_req.allow_resolution_resize { 20 } else { 5 };
                         cur_req.advanced.webp_quality =
-                            cur_req.advanced.webp_quality.saturating_sub(18).max(20);
+                            cur_req.advanced.webp_quality.saturating_sub(18).max(min_q);
                     }
                     AnimFormat::Avif => {
                         cur_req.advanced.avif_lossless = false;
-                        cur_req.advanced.avif_crf = (cur_req.advanced.avif_crf + 7).min(56);
+                        let max_crf = if cur_req.allow_resolution_resize { 56 } else { 63 };
+                        cur_req.advanced.avif_crf = (cur_req.advanced.avif_crf + 7).min(max_crf);
                     }
                     AnimFormat::Apng => {
                         cur_req.advanced.apng_lossless_rgb24 = false;
                         cur_req.advanced.apng_palette_colors = match attempt {
                             1 => cur_req.advanced.apng_palette_colors.min(128),
                             2 => cur_req.advanced.apng_palette_colors.min(64),
-                            _ => cur_req.advanced.apng_palette_colors.min(32),
+                            3 => cur_req.advanced.apng_palette_colors.min(32),
+                            _ => cur_req.advanced.apng_palette_colors.min(16),
                         };
                     }
                 }
 
-                if ratio < 0.72 || attempt >= 2 {
+                if cur_req.allow_resolution_resize && (ratio < 0.72 || attempt >= 2) {
                     let step_scale = (ratio.sqrt() * 0.93).clamp(0.45, 0.90);
                     cur_scale = (cur_scale * step_scale).max(0.20);
                 }
-                if attempt >= 2 && cur_fps > 10.0 && ratio < 0.80 {
-                    cur_fps = (cur_fps * 0.80).max(8.0);
+                if attempt >= 2 && cur_fps > 8.0 && ratio < 0.85 {
+                    let min_fps = if cur_req.allow_resolution_resize { 8.0 } else { 5.0 };
+                    cur_fps = (cur_fps * 0.78).max(min_fps);
                 }
 
                 let even = |v: f64| -> u32 { ((v.round() as u32).max(48)) & !1 };
@@ -781,6 +790,31 @@ fn build_anim_video_graph(
     }
 
     let mut cur = "[vbase]".to_string();
+    let speed_segs = crate::export::build_speed_segments(
+        req.start_secs,
+        req.end_secs,
+        1.0,
+        &req.speed_regions,
+    );
+    let has_speed_regions = speed_segs.len() > 1
+        || (speed_segs.len() == 1 && (speed_segs[0].2 - 1.0).abs() > 0.001);
+    if has_speed_regions && !is_image_seq {
+        let k = speed_segs.len();
+        let split_outs: Vec<String> = (0..k).map(|i| format!("[asv{i}]")).collect();
+        parts.push(format!("{cur}split={k}{}", split_outs.join("")));
+        let mut cat_ins = Vec::with_capacity(k);
+        for (i, &(s0, s1, reg_spd)) in speed_segs.iter().enumerate() {
+            let rel_s = ((s0 - req.start_secs).max(0.0)) / speed;
+            let rel_e = ((s1 - req.start_secs).max(rel_s + 0.005)) / speed;
+            let out_lbl = format!("[asvo{i}]");
+            parts.push(format!(
+                "[asv{i}]trim=start={rel_s:.6}:end={rel_e:.6},setpts=(PTS-STARTPTS)/{reg_spd:.6}{out_lbl}"
+            ));
+            cat_ins.push(out_lbl);
+        }
+        parts.push(format!("{}concat=n={k}:v=1:a=0,fps={fps:.4}[vspd]", cat_ins.join("")));
+        cur = "[vspd]".to_string();
+    }
     let effect_filters = crate::effects::compile_effects_ffmpeg_filters(
         &req.effects,
         req.start_secs,
@@ -790,7 +824,7 @@ fn build_anim_video_graph(
         layers.out_h,
     );
     if !effect_filters.is_empty() {
-        parts.push(format!("[vbase]{}[vfx]", effect_filters.join(",")));
+        parts.push(format!("{cur}{}[vfx]", effect_filters.join(",")));
         cur = "[vfx]".to_string();
     }
 
@@ -1714,7 +1748,9 @@ mod tests {
             caption: cap_above,
             overlays: Vec::new(),
             effects: Vec::new(),
+            speed_regions: Vec::new(),
             target_size_mb: None,
+            allow_resolution_resize: true,
         };
         let (p_gif, sz_gif) =
             run_anim_export_sync(&req_gif, &avail, &dir.path().join("gif"), &cancel, &noop)
@@ -1751,7 +1787,9 @@ mod tests {
                 caption: cap_on,
                 overlays: Vec::new(),
                 effects: Vec::new(),
+                speed_regions: Vec::new(),
                 target_size_mb: None,
+                allow_resolution_resize: true,
             };
             let (p_webp, sz_webp) =
                 run_anim_export_sync(&req_webp, &avail, &dir.path().join("webp"), &cancel, &noop)
@@ -1787,7 +1825,9 @@ mod tests {
                 caption: CaptionConfig::default(),
                 overlays: Vec::new(),
                 effects: Vec::new(),
+                speed_regions: Vec::new(),
                 target_size_mb: None,
+                allow_resolution_resize: true,
             };
             let (p_avif, sz_avif) =
                 run_anim_export_sync(&req_avif, &avail, &dir.path().join("avif"), &cancel, &noop)
@@ -1820,7 +1860,9 @@ mod tests {
                     caption: CaptionConfig::default(),
                     overlays: Vec::new(),
                     effects: Vec::new(),
+                    speed_regions: Vec::new(),
                     target_size_mb: None,
+                    allow_resolution_resize: true,
                 };
                 let (p_apng, sz_apng) = run_anim_export_sync(
                     &req_apng,

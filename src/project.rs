@@ -1,0 +1,241 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::anim_export::{AnimAdvancedSettings, AnimFormat};
+use crate::caption::CaptionConfig;
+use crate::combine::{CombineLayout, CombineLayoutOptions, LoopSyncMode, MirrorMode};
+use crate::effects::VideoEffect;
+use crate::export::{
+    AdvancedExportSettings, AspectFitMode, AspectRatioMode, CodecPreset, ExternalAudioConfig,
+    QualityPreset, ResolutionPreset, SourceAudioSettings, SpeedRegion,
+};
+use crate::overlay::{OverlayKeyframe, OverlayTransformEffect};
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_audio_ext() -> String {
+    "mp3".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedClipSegment {
+    pub path: PathBuf,
+    pub trim_start_secs: f64,
+    pub trim_end_secs: Option<f64>,
+    pub still_duration_secs: f64,
+    pub audio_track: Option<usize>,
+    pub subtitle_track: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedOverlay {
+    pub id: u64,
+    pub name: String,
+    pub path: PathBuf,
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub video_enabled: bool,
+    pub pos_x: f32,
+    pub pos_y: f32,
+    pub scale: f32,
+    pub rotation_deg: f32,
+    pub opacity: f32,
+    pub start_secs: Option<f64>,
+    pub end_secs: Option<f64>,
+    pub keyframes: Vec<OverlayKeyframe>,
+    #[serde(default)]
+    pub applied_transforms: Vec<OverlayTransformEffect>,
+    pub fade_in_secs: f64,
+    pub fade_out_secs: f64,
+    pub audio_enabled: bool,
+    pub audio_volume: f32,
+    #[serde(default)]
+    pub audio_pitch_semitones: f32,
+    pub playback_speed: f64,
+    pub loop_playback: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedCombineItem {
+    pub id: u64,
+    pub path: PathBuf,
+    pub enabled: bool,
+    pub flip_h: bool,
+    pub flip_v: bool,
+    pub mirror: MirrorMode,
+    pub manual_speed: f64,
+    pub pos_x: f32,
+    pub pos_y: f32,
+    pub scale: f32,
+    #[serde(default)]
+    pub rotation_deg: f32,
+    pub opacity: f32,
+}
+
+/// Complete serializable workspace state for explicit Save/Load (`.clipatron.json`) and Autosave.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectState {
+    pub version: u32,
+    pub source_input: String,
+    pub segments: Vec<SavedClipSegment>,
+    pub trim_start_secs: f64,
+    pub trim_end_secs: f64,
+    pub source_audio: SourceAudioSettings,
+    #[serde(default)]
+    pub speed_regions: Vec<SpeedRegion>,
+    pub external_audios: Vec<ExternalAudioConfig>,
+    pub overlays: Vec<SavedOverlay>,
+    pub images_enabled: bool,
+    pub effects: Vec<VideoEffect>,
+    pub caption: CaptionConfig,
+
+    // Export settings
+    pub export_mode_animated: bool,
+    #[serde(default = "default_true")]
+    pub export_include_video: bool,
+    #[serde(default = "default_audio_ext")]
+    pub export_audio_only_ext: String,
+    pub export_codec: CodecPreset,
+    pub export_quality: QualityPreset,
+    pub export_advanced: AdvancedExportSettings,
+    pub export_anim_format: AnimFormat,
+    pub export_anim_advanced: AnimAdvancedSettings,
+    pub export_resolution: ResolutionPreset,
+    pub export_aspect_ratio: AspectRatioMode,
+    pub export_custom_aspect_input: String,
+    pub export_aspect_fit: AspectFitMode,
+    pub export_custom_w: String,
+    pub export_custom_h: String,
+    pub export_speed_input: String,
+    pub export_web_optimize: bool,
+    pub export_target_mb_input: String,
+    #[serde(default = "default_true")]
+    pub export_allow_resize: bool,
+
+    // Combine workspace state
+    #[serde(default)]
+    pub combine_items: Vec<SavedCombineItem>,
+    pub combine_layout: CombineLayout,
+    pub combine_layout_opts: CombineLayoutOptions,
+    pub combine_sync_mode: LoopSyncMode,
+    pub combine_gap_px: u32,
+    pub combine_transparent_bg: bool,
+    pub combine_bg_color: [u8; 3],
+}
+
+pub fn autosave_file_path() -> PathBuf {
+    crate::platform::app_config_dir().join("autosave.clipatron.json")
+}
+
+/// Write `ProjectState` atomically via `.tmp` + rename so interrupted saves never corrupt disk state.
+pub fn save_project_to_path(path: &Path, state: &ProjectState) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not create project folder: {e}"))?;
+    }
+    let json = serde_json::to_string_pretty(state)
+        .map_err(|e| format!("Failed to serialize project state: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json).map_err(|e| format!("Could not write project file: {e}"))?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Could not finalize project file: {e}")
+    })
+}
+
+pub fn load_project_from_path(path: &Path) -> Result<ProjectState, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("Could not read project '{}': {e}", path.display()))?;
+    serde_json::from_str(&text)
+        .map_err(|e| format!("Invalid project file '{}': {e}", path.display()))
+}
+
+pub fn clear_autosave() {
+    let _ = fs::remove_file(autosave_file_path());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::export::AvailableEncoders;
+
+    #[test]
+    fn roundtrips_full_project_state_json_atomically() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let proj_path = dir.path().join("session.clipatron.json");
+        let avail = AvailableEncoders::detect();
+        let state = ProjectState {
+            version: 1,
+            source_input: "/tmp/demo.mp4".to_string(),
+            segments: vec![SavedClipSegment {
+                path: PathBuf::from("/tmp/demo.mp4"),
+                trim_start_secs: 0.5,
+                trim_end_secs: Some(4.5),
+                still_duration_secs: 3.0,
+                audio_track: Some(0),
+                subtitle_track: None,
+            }],
+            trim_start_secs: 0.5,
+            trim_end_secs: 4.5,
+            source_audio: SourceAudioSettings::default(),
+            speed_regions: vec![SpeedRegion {
+                id: 1,
+                start_secs: 1.0,
+                end_secs: 2.5,
+                speed: 2.0,
+                enabled: true,
+            }],
+            external_audios: Vec::new(),
+            overlays: Vec::new(),
+            images_enabled: true,
+            effects: vec![VideoEffect::new(1, crate::effects::EffectKind::ZoomIn, 1.0, 4.0)],
+            caption: CaptionConfig::default(),
+            export_mode_animated: false,
+            export_include_video: true,
+            export_audio_only_ext: "mp3".to_string(),
+            export_codec: CodecPreset::H264,
+            export_quality: QualityPreset::High,
+            export_advanced: AdvancedExportSettings::from_preset(
+                CodecPreset::H264,
+                QualityPreset::High,
+                &avail,
+            ),
+            export_anim_format: AnimFormat::Gif,
+            export_anim_advanced: AnimAdvancedSettings::from_preset(
+                AnimFormat::Gif,
+                QualityPreset::High,
+                15.0,
+            ),
+            export_resolution: ResolutionPreset::Original,
+            export_aspect_ratio: AspectRatioMode::Original,
+            export_custom_aspect_input: "16:9".to_string(),
+            export_aspect_fit: AspectFitMode::Crop,
+            export_custom_w: String::new(),
+            export_custom_h: String::new(),
+            export_speed_input: "1.0".to_string(),
+            export_web_optimize: true,
+            export_target_mb_input: "15.0".to_string(),
+            export_allow_resize: false,
+            combine_items: Vec::new(),
+            combine_layout: CombineLayout::Freeform,
+            combine_layout_opts: CombineLayoutOptions::default(),
+            combine_sync_mode: LoopSyncMode::MatchLongest,
+            combine_gap_px: 0,
+            combine_transparent_bg: true,
+            combine_bg_color: [0, 0, 0],
+        };
+
+        save_project_to_path(&proj_path, &state).expect("save project");
+        let loaded = load_project_from_path(&proj_path).expect("load project");
+        assert_eq!(loaded.version, 1);
+        assert_eq!(loaded.segments.len(), 1);
+        assert_eq!(loaded.speed_regions.len(), 1);
+        assert_eq!(loaded.speed_regions[0].speed, 2.0);
+        assert!(!loaded.export_allow_resize);
+        assert_eq!(loaded.export_target_mb_input, "15.0");
+    }
+}

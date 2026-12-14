@@ -530,6 +530,7 @@ pub struct BatchExportSettings {
     pub caption: CaptionConfig,
     pub overlays: Vec<ImageOverlay>,
     pub target_size_mb: Option<f64>,
+    pub allow_resolution_resize: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -827,7 +828,9 @@ fn export_single_batch_item(
         caption: resolved_caption,
         overlays: resolved_overlays,
         effects: Vec::new(),
+        speed_regions: Vec::new(),
         target_size_mb: settings.target_size_mb,
+        allow_resolution_resize: settings.allow_resolution_resize,
     };
 
     run_anim_export_sync(&req, avail, work_dir, cancel_flag, send)
@@ -1741,6 +1744,7 @@ mod tests {
             caption: CaptionConfig::default(),
             overlays: Vec::new(),
             target_size_mb: None,
+            allow_resolution_resize: true,
         };
 
         let work_dir = root.path().join("_work");
@@ -1910,6 +1914,7 @@ mod tests {
             caption: CaptionConfig::default(),
             overlays: Vec::new(),
             target_size_mb: None,
+            allow_resolution_resize: true,
         };
 
         let work_dir = root.path().join("_work");
@@ -2003,6 +2008,7 @@ mod tests {
             caption: CaptionConfig::default(),
             overlays: Vec::new(),
             target_size_mb: None,
+            allow_resolution_resize: true,
         };
 
         let work_dir = root.path().join("_work");

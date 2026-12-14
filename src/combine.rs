@@ -12,6 +12,7 @@ use image::imageops::FilterType;
 use image::{AnimationDecoder, DynamicImage, Rgba, RgbaImage};
 use imgref::ImgVec;
 use rgb::RGBA8;
+use serde::{Deserialize, Serialize};
 
 use crate::anim_export::{
     finalize_alpha_crop_box, update_alpha_bounds, AnimAdvancedSettings, AnimFormat, LoopMode,
@@ -21,9 +22,9 @@ use crate::export::{
     ExportError, ExportEvent, ExportHandle, ResolutionPreset,
 };
 use crate::media::probe_media;
-use crate::overlay::blend_rgba_over;
+use crate::overlay::{blend_rgba_over, blend_rgba_over_rotated};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CombineLayout {
     SideBySide,
     StackedVertical,
@@ -44,7 +45,7 @@ impl CombineLayout {
             CombineLayout::SideBySide => "Side by Side",
             CombineLayout::StackedVertical => "Stacked (Top / Bottom)",
             CombineLayout::Grid => "Grid",
-            CombineLayout::Freeform => "Freeform / Layered",
+            CombineLayout::Freeform => "Freeform",
         }
     }
 
@@ -53,7 +54,7 @@ impl CombineLayout {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CombineLayoutOptions {
     /// Columns for `CombineLayout::Grid` (`0` = Auto `ceil(sqrt(N))`).
     pub grid_columns: u32,
@@ -73,7 +74,7 @@ impl Default for CombineLayoutOptions {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MirrorMode {
     Off,
     LeftToRight,
@@ -102,7 +103,7 @@ impl MirrorMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LoopSyncMode {
     MatchLongest,
     MatchShortest,
@@ -147,10 +148,11 @@ pub struct CombineItem {
     pub mirror: MirrorMode,
     pub manual_speed: f64,
 
-    // Used when layout == CombineLayout::OverlayOnTop
+    // Used when layout == CombineLayout::Freeform
     pub pos_x: f32,
     pub pos_y: f32,
     pub scale: f32,
+    pub rotation_deg: f32,
     pub opacity: f32,
 
     // Preview frames (capped at <= 420px for smooth live animated preview)
@@ -189,9 +191,23 @@ impl CombineItem {
             pos_x: 0.5,
             pos_y: 0.5,
             scale: 1.0,
+            rotation_deg: 0.0,
             opacity: 1.0,
             preview_frames,
         })
+    }
+
+    /// Compute `(left, top, draw_w, draw_h)` of this item inside a Freeform canvas of size `(canvas_w, canvas_h)`.
+    pub fn freeform_rect_in_canvas(&self, canvas_w: f32, canvas_h: f32) -> (f32, f32, f32, f32) {
+        let iw = self.src_width.max(1) as f32;
+        let ih = self.src_height.max(1) as f32;
+        let fit_s = (canvas_w / iw).min(canvas_h / ih);
+        let s = fit_s * self.scale.clamp(0.05, 4.0);
+        let dw = (iw * s).max(2.0);
+        let dh = (ih * s).max(2.0);
+        let cx = self.pos_x * canvas_w;
+        let cy = self.pos_y * canvas_h;
+        (cx - dw * 0.5, cy - dh * 0.5, dw, dh)
     }
 
     /// Return the frame active at `loop_time_secs` (wrapped into `[0, duration_secs)`).
@@ -553,9 +569,22 @@ pub fn composite_combine_frame(
                 };
                 let cx = item.pos_x * (out_w as f32);
                 let cy = item.pos_y * (out_h as f32);
-                let left = (cx - (dw as f32) * 0.5).round() as i32;
-                let top = (cy - (dh as f32) * 0.5).round() as i32;
-                blend_rgba_over(&mut canvas, &resized, left, top, item.opacity.clamp(0.0, 1.0));
+                let op = item.opacity.clamp(0.0, 1.0);
+                let norm_rot = item.rotation_deg.rem_euclid(360.0);
+                if norm_rot.abs() < 0.05 || (360.0 - norm_rot).abs() < 0.05 {
+                    let left = (cx - (dw as f32) * 0.5).round() as i32;
+                    let top = (cy - (dh as f32) * 0.5).round() as i32;
+                    blend_rgba_over(&mut canvas, &resized, left, top, op);
+                } else {
+                    blend_rgba_over_rotated(
+                        &mut canvas,
+                        &resized,
+                        cx,
+                        cy,
+                        item.rotation_deg.to_radians(),
+                        op,
+                    );
+                }
             }
             Some(canvas)
         }
@@ -579,6 +608,7 @@ pub struct CombineExportRequest {
     pub custom_width: Option<u32>,
     pub custom_height: Option<u32>,
     pub target_size_mb: Option<f64>,
+    pub allow_resolution_resize: bool,
 }
 
 pub fn start_combine_export(
@@ -829,34 +859,40 @@ pub fn run_combine_export_sync(
                     AnimFormat::Gif => {
                         cur_adv.gif_extra_effort = false;
                         let drop_q = if attempt == 1 { 20 } else { 15 };
-                        cur_adv.gif_quality = cur_adv.gif_quality.saturating_sub(drop_q).max(30);
+                        let min_q = if req.allow_resolution_resize { 30 } else { 10 };
+                        let min_m = if req.allow_resolution_resize { 25 } else { 5 };
+                        cur_adv.gif_quality = cur_adv.gif_quality.saturating_sub(drop_q).max(min_q);
                         cur_adv.gif_motion_quality =
-                            cur_adv.gif_motion_quality.saturating_sub(drop_q).max(25);
+                            cur_adv.gif_motion_quality.saturating_sub(drop_q).max(min_m);
                         cur_adv.gif_lossy_quality =
-                            cur_adv.gif_lossy_quality.saturating_sub(drop_q).max(25);
+                            cur_adv.gif_lossy_quality.saturating_sub(drop_q).max(min_m);
                     }
                     AnimFormat::WebP => {
                         cur_adv.webp_lossless = false;
-                        cur_adv.webp_quality = cur_adv.webp_quality.saturating_sub(18).max(20);
+                        let min_q = if req.allow_resolution_resize { 20 } else { 5 };
+                        cur_adv.webp_quality = cur_adv.webp_quality.saturating_sub(18).max(min_q);
                     }
                     AnimFormat::Avif => {
                         cur_adv.avif_lossless = false;
-                        cur_adv.avif_crf = (cur_adv.avif_crf + 7).min(56);
+                        let max_crf = if req.allow_resolution_resize { 56 } else { 63 };
+                        cur_adv.avif_crf = (cur_adv.avif_crf + 7).min(max_crf);
                     }
                     AnimFormat::Apng => {
                         cur_adv.apng_lossless_rgb24 = false;
                         cur_adv.apng_palette_colors = match attempt {
                             1 => cur_adv.apng_palette_colors.min(128),
                             2 => cur_adv.apng_palette_colors.min(64),
-                            _ => cur_adv.apng_palette_colors.min(32),
+                            3 => cur_adv.apng_palette_colors.min(32),
+                            _ => cur_adv.apng_palette_colors.min(16),
                         };
                     }
                 }
-                if ratio < 0.72 || attempt >= 2 {
+                if req.allow_resolution_resize && (ratio < 0.72 || attempt >= 2) {
                     cur_scale = (cur_scale * (ratio.sqrt() * 0.93).clamp(0.45, 0.90)).max(0.20);
                 }
-                if attempt >= 2 && cur_fps > 10.0 && ratio < 0.80 {
-                    cur_fps = (cur_fps * 0.80).max(8.0);
+                if attempt >= 2 && cur_fps > 8.0 && ratio < 0.85 {
+                    let min_fps = if req.allow_resolution_resize { 8.0 } else { 5.0 };
+                    cur_fps = (cur_fps * 0.78).max(min_fps);
                 }
 
                 let lbl = format!(
@@ -1534,6 +1570,7 @@ mod tests {
             custom_width: None,
             custom_height: None,
             target_size_mb: Some(1.0),
+            allow_resolution_resize: true,
         };
         let (p_sbs, sz_sbs) =
             run_combine_export_sync(&req_sbs, &avail, &cancel, &noop).expect("sbs combine");
@@ -1595,6 +1632,7 @@ mod tests {
                 pos_x: 0.25 * id as f32,
                 pos_y: 0.5,
                 scale: 0.5,
+                rotation_deg: if id == 2 { 30.0 } else { 0.0 },
                 opacity: 1.0,
                 preview_frames: vec![DecodedCombineFrame {
                     image: Arc::new(img.clone()),

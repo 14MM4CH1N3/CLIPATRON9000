@@ -321,6 +321,13 @@ fn config_file_path() -> PathBuf {
         .join("settings.json")
 }
 
+pub fn app_config_dir() -> PathBuf {
+    config_file_path()
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("clipatron9000"))
+}
+
 pub fn load_app_settings() -> AppSettings {
     let path = config_file_path();
     let Ok(text) = std::fs::read_to_string(&path) else {
