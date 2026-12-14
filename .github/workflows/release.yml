@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.1)"
+        description: "Release tag (e.g. v1.0.2)"
         required: true
-        default: "v1.0.1"
+        default: "v1.0.2"
 
 permissions:
   contents: write
@@ -77,17 +77,22 @@ jobs:
           CLIPATRON_BUNDLED_TOOLS_ZST: ${{ github.workspace }}/bundled_ffmpeg/tools-linux-x86_64.zst
         run: cargo build --release --features bundled-ffmpeg
 
-      - name: Prepare direct Linux binary
+      - name: Prepare direct Linux binary & AppImage
         run: |
           cp target/release/clipatron9000 CLIPATRON9000-linux-x86_64
           chmod +x CLIPATRON9000-linux-x86_64
           ls -lh CLIPATRON9000-linux-x86_64
+          bash scripts/build_appimage.sh \
+            target/release/clipatron9000 \
+            CLIPATRON9000-linux-x86_64.AppImage
 
-      - name: Upload Linux binary
+      - name: Upload Linux binary & AppImage
         uses: actions/upload-artifact@v7
         with:
           name: CLIPATRON9000-linux-x86_64
-          path: CLIPATRON9000-linux-x86_64
+          path: |
+            CLIPATRON9000-linux-x86_64
+            CLIPATRON9000-linux-x86_64.AppImage
 
   build-macos:
     name: Build macOS (Apple Silicon & Intel, zero-dependency)
@@ -331,10 +336,12 @@ jobs:
             - **Windows (`x86_64`)**: `CLIPATRON9000-windows-x86_64.exe` — download and double-click to run
             - **macOS (Apple Silicon — M1/M2/M3/M4)**: `CLIPATRON9000-macos-apple-silicon.dmg` — open and drag `CLIPATRON9000.app` to Applications *(right-click → Open on first launch if Gatekeeper prompts)*
             - **macOS (Intel)**: `CLIPATRON9000-macos-intel.dmg` — open and drag `CLIPATRON9000.app` to Applications
-            - **Linux (`x86_64`)**: `CLIPATRON9000-linux-x86_64` — download, `chmod +x CLIPATRON9000-linux-x86_64`, and run
+            - **Linux (`x86_64` AppImage)**: `CLIPATRON9000-linux-x86_64.AppImage` — download, `chmod +x CLIPATRON9000-linux-x86_64.AppImage`, and run
+            - **Linux (`x86_64` binary)**: `CLIPATRON9000-linux-x86_64` — download, `chmod +x CLIPATRON9000-linux-x86_64`, and run
           files: |
             release-artifacts/CLIPATRON9000-windows-x86_64.exe
             release-artifacts/CLIPATRON9000-macos-apple-silicon.dmg
             release-artifacts/CLIPATRON9000-macos-intel.dmg
+            release-artifacts/CLIPATRON9000-linux-x86_64.AppImage
             release-artifacts/CLIPATRON9000-linux-x86_64
             release-artifacts/SHA256SUMS.txt
