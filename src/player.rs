@@ -11,8 +11,9 @@ use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
 
 use crate::export::{
-    build_pitch_and_speed_audio_filter, build_source_audio_filters, ExternalAudioConfig,
-    ExternalAudioMode, SourceAudioSettings,
+    build_atempo_chain, build_pitch_and_speed_audio_filter, build_source_audio_filters,
+    build_speed_segments, map_output_elapsed_to_src_time, ExternalAudioConfig, ExternalAudioMode,
+    SourceAudioSettings, SpeedRegion,
 };
 use crate::media::{
     is_still_image_codec, locate_in_sequence, sequence_spans, sequence_total_duration, ClipSegment,
@@ -115,6 +116,8 @@ impl PlaybackSession {
         source_audio: &SourceAudioSettings,
         external_audios: &[ExternalAudioConfig],
         clip_bounds: Option<(f64, f64)>,
+        playback_base_speed: f64,
+        speed_regions: &[SpeedRegion],
         stream_handle: Option<&OutputStreamHandle>,
         effective_volume: f32,
         video_only: bool,
@@ -126,7 +129,7 @@ impl PlaybackSession {
         let video_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
         let audio_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
 
-        let (video_tx, video_rx) = mpsc::sync_channel::<DecodedFrame>(4);
+        let (video_tx, video_rx) = mpsc::sync_channel::<DecodedFrame>(12);
 
         let v_stop = Arc::clone(&stop_flag);
         let v_child_ref = Arc::clone(&video_child);
@@ -361,6 +364,14 @@ impl PlaybackSession {
             total_dur,
             AUDIO_SAMPLE_RATE,
         );
+        let speed_segs = build_speed_segments(
+            start_secs,
+            total_dur.max(start_secs + 0.05),
+            playback_base_speed,
+            speed_regions,
+        );
+        let has_audio_speed = speed_segs.len() > 1
+            || (speed_segs.len() == 1 && (speed_segs[0].2 - 1.0).abs() > 0.001);
 
         if wants_audio {
             if let Some(handle) = stream_handle {
@@ -372,6 +383,7 @@ impl PlaybackSession {
                     if live_exts.is_empty()
                         && audio_slices.len() == 1
                         && src_audio_filters.is_empty()
+                        && !has_audio_speed
                     {
                         if let Some(track_idx) = audio_slices[0].valid_track {
                             a_cmd
@@ -481,15 +493,59 @@ impl PlaybackSession {
                         }
 
                         let n_inputs = mix_labels.len();
-                        if n_inputs == 1 {
-                            a_cmd.args(["-filter_complex", &fc_parts.join(";"), "-map", "[abase]"]);
+                        let pre_speed_label = if n_inputs == 1 {
+                            "[abase]".to_string()
                         } else {
                             fc_parts.push(format!(
-                                "{}amix=inputs={n_inputs}:duration=first:dropout_transition=0:normalize=0[aout]",
+                                "{}amix=inputs={n_inputs}:duration=first:dropout_transition=0:normalize=0[amixed]",
                                 mix_labels.join("")
                             ));
-                            a_cmd.args(["-filter_complex", &fc_parts.join(";"), "-map", "[aout]"]);
-                        }
+                            "[amixed]".to_string()
+                        };
+
+                        let final_audio_label = if !has_audio_speed {
+                            pre_speed_label
+                        } else if speed_segs.len() == 1 {
+                            let at = build_atempo_chain(speed_segs[0].2);
+                            fc_parts.push(format!("{pre_speed_label}{at}[aout]"));
+                            "[aout]".to_string()
+                        } else {
+                            let n_sp = speed_segs.len();
+                            let split_labels: Vec<String> =
+                                (0..n_sp).map(|k| format!("[asps{k}]")).collect();
+                            fc_parts.push(format!(
+                                "{pre_speed_label}asplit={n_sp}{}",
+                                split_labels.join("")
+                            ));
+                            let mut concat_in = Vec::with_capacity(n_sp);
+                            for (k, &(sa, sb, spd)) in speed_segs.iter().enumerate() {
+                                let rel_a = (sa - start_secs).max(0.0);
+                                let rel_b = (sb - start_secs).max(rel_a + 0.005);
+                                let mut seg_f = format!(
+                                    "[asps{k}]atrim=start={rel_a:.6}:end={rel_b:.6},asetpts=PTS-STARTPTS"
+                                );
+                                if (spd - 1.0).abs() > 0.001 {
+                                    seg_f.push(',');
+                                    seg_f.push_str(&build_atempo_chain(spd));
+                                }
+                                let out_lbl = format!("[aspo{k}]");
+                                seg_f.push_str(&out_lbl);
+                                fc_parts.push(seg_f);
+                                concat_in.push(out_lbl);
+                            }
+                            fc_parts.push(format!(
+                                "{}concat=n={n_sp}:v=0:a=1[aout]",
+                                concat_in.join("")
+                            ));
+                            "[aout]".to_string()
+                        };
+
+                        a_cmd.args([
+                            "-filter_complex",
+                            &fc_parts.join(";"),
+                            "-map",
+                            &final_audio_label,
+                        ]);
                     }
 
                     a_cmd
@@ -877,6 +933,8 @@ pub struct VideoPlayer {
     source_audio: SourceAudioSettings,
     external_audios: Vec<ExternalAudioConfig>,
     clip_bounds: Option<(f64, f64)>,
+    playback_base_speed: f64,
+    speed_regions: Vec<SpeedRegion>,
     selected_subtitle_track: Option<usize>,
 
     texture: Option<TextureHandle>,
@@ -937,6 +995,8 @@ impl VideoPlayer {
             source_audio: SourceAudioSettings::default(),
             external_audios: Vec::new(),
             clip_bounds: None,
+            playback_base_speed: 1.0,
+            speed_regions: Vec::new(),
             selected_subtitle_track: None,
             texture: None,
             displayed_frame: None,
@@ -1302,6 +1362,35 @@ impl VideoPlayer {
         }
     }
 
+    pub fn set_playback_speed_profile(
+        &mut self,
+        base_speed: f64,
+        regions: &[SpeedRegion],
+        ctx: &egui::Context,
+    ) {
+        let clamped = if base_speed.is_finite() {
+            base_speed.clamp(0.1, 16.0)
+        } else {
+            1.0
+        };
+        let same_speed = (self.playback_base_speed - clamped).abs() < 1e-4;
+        let same_regions = self.speed_regions == regions;
+        if same_speed && same_regions {
+            return;
+        }
+        self.playback_base_speed = clamped;
+        self.speed_regions = regions.to_vec();
+        if !self.has_media() {
+            return;
+        }
+        if self.playing {
+            let pos = self.current_pos_secs;
+            self.start_playback_at(pos, ctx);
+        } else {
+            self.session_desynced_by_step = true;
+        }
+    }
+
     pub fn set_segment_subtitle_track(
         &mut self,
         seg_idx: usize,
@@ -1457,6 +1546,8 @@ impl VideoPlayer {
                     &default_src,
                     &[],
                     None,
+                    1.0,
+                    &[],
                     None,
                     0.0,
                     true,
@@ -1620,6 +1711,8 @@ impl VideoPlayer {
             &self.source_audio,
             &self.external_audios,
             self.clip_bounds,
+            self.playback_base_speed,
+            &self.speed_regions,
             self.audio_handle.as_ref(),
             self.effective_volume(),
             false,
@@ -1726,8 +1819,24 @@ impl VideoPlayer {
         let Some(origin) = self.clock_origin else {
             return;
         };
-        let target_pos = self.clock_base_secs + origin.elapsed().as_secs_f64();
         let duration = self.duration_secs();
+        let wall_elapsed = origin.elapsed().as_secs_f64();
+        let has_speed_mod = (self.playback_base_speed - 1.0).abs() > 1e-4
+            || self
+                .speed_regions
+                .iter()
+                .any(|r| r.enabled && r.end_secs > r.start_secs + 0.005);
+        let target_pos = if has_speed_mod {
+            map_output_elapsed_to_src_time(
+                wall_elapsed,
+                self.clock_base_secs,
+                duration.max(self.clock_base_secs + 0.05),
+                self.playback_base_speed,
+                &self.speed_regions,
+            )
+        } else {
+            self.clock_base_secs + wall_elapsed
+        };
         self.current_pos_secs = if duration > 0.0 {
             target_pos.min(duration)
         } else {
@@ -2273,7 +2382,20 @@ mod tests {
         let segs = vec![ClipSegment::from_media(1, info.clone())];
         let default_src = SourceAudioSettings::default();
         let mut session =
-            PlaybackSession::start(&segs, pw, ph, 0.5, &default_src, &[], None, None, 0.0, true)
+            PlaybackSession::start(
+                &segs,
+                pw,
+                ph,
+                0.5,
+                &default_src,
+                &[],
+                None,
+                1.0,
+                &[],
+                None,
+                0.0,
+                true,
+            )
                 .expect("start stepper session");
         let f1 = session
             .pull_next_frame(Duration::from_secs(2))

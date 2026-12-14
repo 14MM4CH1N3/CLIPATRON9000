@@ -17,17 +17,11 @@ use crate::overlay::apply_timed_transform_to_keyframes;
 
 const FONT_CONDENSED_BOLD: &[u8] = include_bytes!("../assets/fonts/NotoSans-CondensedBold.ttf");
 const FONT_IMPACT_BLACK: &[u8] = include_bytes!("../assets/fonts/NotoSans-CondensedBlack.ttf");
-const FONT_MODERN_BOLD: &[u8] = include_bytes!("../assets/fonts/NotoSans-Bold.ttf");
+const FONT_MODERN_BOLD: &[u8] = crate::theme::FONT_NOTO_SANS_BOLD;
 const FONT_CLASSIC_SERIF: &[u8] = include_bytes!("../assets/fonts/Caladea-Bold.ttf");
-const FONT_EMOJI_FALLBACK: &[u8] = include_bytes!("../assets/fonts/NotoEmoji-Regular.ttf");
-const FONT_SYMBOLS1_FALLBACK: &[u8] = include_bytes!("../assets/fonts/NotoSansSymbols-Regular.ttf");
-const FONT_SYMBOLS_FALLBACK: &[u8] = include_bytes!("../assets/fonts/NotoSansSymbols2-Regular.ttf");
 const NOTO_3D_EMOJI_PACK: &[u8] = include_bytes!("../assets/fonts/noto-3d-emoji.pack");
 
-static LATIN_FALLBACK_FONT_VEC: OnceLock<FontVec> = OnceLock::new();
-static EMOJI_FONT_VEC: OnceLock<FontVec> = OnceLock::new();
-static SYMBOLS1_FONT_VEC: OnceLock<FontVec> = OnceLock::new();
-static SYMBOLS_FONT_VEC: OnceLock<FontVec> = OnceLock::new();
+static MULTILINGUAL_FALLBACK_FONT_VECS: OnceLock<Vec<FontVec>> = OnceLock::new();
 static NOTO_3D_ATLAS: OnceLock<Noto3dEmojiAtlas> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -243,31 +237,12 @@ fn emoji_advance_px(font_px: f32) -> f32 {
     emoji_display_px(font_px) * 1.08
 }
 
-fn latin_fallback_font() -> &'static FontVec {
-    LATIN_FALLBACK_FONT_VEC.get_or_init(|| {
-        FontVec::try_from_vec(FONT_MODERN_BOLD.to_vec())
-            .expect("embedded NotoSans-Bold fallback font must be valid")
-    })
-}
-
-fn emoji_fallback_font() -> &'static FontVec {
-    EMOJI_FONT_VEC.get_or_init(|| {
-        FontVec::try_from_vec(FONT_EMOJI_FALLBACK.to_vec())
-            .expect("embedded NotoEmoji fallback font must be valid")
-    })
-}
-
-fn symbols1_fallback_font() -> &'static FontVec {
-    SYMBOLS1_FONT_VEC.get_or_init(|| {
-        FontVec::try_from_vec(FONT_SYMBOLS1_FALLBACK.to_vec())
-            .expect("embedded NotoSansSymbols fallback font must be valid")
-    })
-}
-
-fn symbols_fallback_font() -> &'static FontVec {
-    SYMBOLS_FONT_VEC.get_or_init(|| {
-        FontVec::try_from_vec(FONT_SYMBOLS_FALLBACK.to_vec())
-            .expect("embedded NotoSansSymbols2 fallback font must be valid")
+fn multilingual_fallback_fonts() -> &'static [FontVec] {
+    MULTILINGUAL_FALLBACK_FONT_VECS.get_or_init(|| {
+        crate::theme::MULTILINGUAL_FALLBACK_FONTS
+            .iter()
+            .filter_map(|(_, bytes)| FontVec::try_from_vec(bytes.to_vec()).ok())
+            .collect()
     })
 }
 
@@ -280,27 +255,14 @@ fn resolve_glyph_for_char<'a>(primary: &'a FontVec, ch: char) -> (&'a FontVec, G
     if gid != GlyphId(0) {
         return (primary, gid);
     }
-    // Fall back to full Latin/Cyrillic/Greek NotoSans-Bold first so system fonts lacking Latin
-    // glyphs never render ASCII characters as `.notdef` square boxes.
-    let latin = latin_fallback_font();
-    let lgid = latin.glyph_id(ch);
-    if lgid != GlyphId(0) {
-        return (latin, lgid);
-    }
-    let sym1 = symbols1_fallback_font();
-    let s1gid = sym1.glyph_id(ch);
-    if s1gid != GlyphId(0) {
-        return (sym1, s1gid);
-    }
-    let sym = symbols_fallback_font();
-    let sgid = sym.glyph_id(ch);
-    if sgid != GlyphId(0) {
-        return (sym, sgid);
-    }
-    let emoji = emoji_fallback_font();
-    let egid = emoji.glyph_id(ch);
-    if egid != GlyphId(0) {
-        return (emoji, egid);
+    // Walk our complete embedded multilingual, symbol, math, and emoji fallback chain
+    // (Latin/Cyrillic/Greek/Vietnamese, Symbols 1+2, Math, CJK, Korean, Arabic, Hebrew,
+    // Indic, SE Asian, Georgian, Armenian, Ethiopic, Emoji) so no character ever renders as tofu.
+    for fb in multilingual_fallback_fonts() {
+        let fgid = fb.glyph_id(ch);
+        if fgid != GlyphId(0) {
+            return (fb, fgid);
+        }
     }
     (primary, GlyphId(0))
 }
@@ -3808,11 +3770,30 @@ mod tests {
         );
 
         // 3) Even if a symbol-only font without Latin letters is passed, resolve_glyph_for_char
-        //    falls back to embedded NotoSans-Bold instead of rendering .notdef squares!
-        let sym_only = FontVec::try_from_vec(FONT_SYMBOLS_FALLBACK.to_vec()).expect("sym font");
+        //    falls back across all embedded multilingual fonts instead of rendering .notdef squares!
+        let sym_only =
+            FontVec::try_from_vec(crate::theme::FONT_NOTO_SYMBOLS2.to_vec()).expect("sym font");
         assert_eq!(sym_only.glyph_id('A'), GlyphId(0));
-        let (resolved_font, gid) = resolve_glyph_for_char(&sym_only, 'A');
-        assert_ne!(gid, GlyphId(0), "Latin fallback must supply a real glyph for 'A'");
-        assert!(resolved_font.outline_glyph(gid.with_scale(24.0)).is_some());
+        let world_sample = [
+            'A', 'é', 'Ω', 'Ж', 'ệ', 'こ', 'カ', '世', '繁', '안', '한', 'م', 'ש', 'न', 'ব', 'ส',
+            'த', 'త', 'ಕ', 'ગ', 'ਪ', 'ଓ', 'മ', 'ස', 'ក', 'ສ', 'မ', 'ა', 'Ա', 'ሰ', '∑', '∞', '←',
+            '🔥',
+        ];
+        for ch in world_sample {
+            let (resolved_font, gid) = resolve_glyph_for_char(&sym_only, ch);
+            assert_ne!(
+                gid,
+                GlyphId(0),
+                "multilingual fallback must supply a real glyph for {:?} (U+{:04X})",
+                ch,
+                ch as u32
+            );
+            assert!(
+                resolved_font.outline_glyph(gid.with_scale(24.0)).is_some(),
+                "multilingual fallback glyph for {:?} (U+{:04X}) must have a vector outline",
+                ch,
+                ch as u32
+            );
+        }
     }
 }

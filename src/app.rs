@@ -161,6 +161,7 @@ enum TimelinePaintTarget {
     Overlay(u64),
     MuteRegion(u64),
     Effect(u64),
+    SpeedRegion(u64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -176,6 +177,7 @@ enum TimelineGroupMember {
     Overlay(u64),
     Effect(u64),
     MuteRegion(u64),
+    SpeedRegion(u64),
     TimedText(TimedTextTarget),
 }
 
@@ -186,6 +188,7 @@ enum ClipboardItem {
     Effect(VideoEffect),
     FreeText(FloatingTextItem),
     MuteRegion(AudioMuteRegion),
+    SpeedRegion(SpeedRegion),
 }
 
 #[derive(Debug, Clone)]
@@ -212,6 +215,7 @@ enum HoveredTimelineItem {
     MuteRegion(u64),
     TimedText(TimedTextTarget),
     Effect(u64),
+    SpeedRegion(u64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -291,6 +295,21 @@ enum TimelineDragOp {
         id: u64,
     },
     EffectPaint {
+        id: u64,
+        anchor_secs: f64,
+    },
+    SpeedMove {
+        id: u64,
+        grab_offset_secs: f64,
+        span_secs: f64,
+    },
+    SpeedResizeStart {
+        id: u64,
+    },
+    SpeedResizeEnd {
+        id: u64,
+    },
+    SpeedPaint {
         id: u64,
         anchor_secs: f64,
     },
@@ -3403,6 +3422,15 @@ impl ClipatronApp {
                     self.timeline_paint_target = None;
                 }
             }
+            HoveredTimelineItem::SpeedRegion(id) => {
+                self.speed_regions.retain(|r| r.id != id);
+                if self.selected_speed_region_id == Some(id) {
+                    self.selected_speed_region_id = self.speed_regions.first().map(|r| r.id);
+                }
+                if self.timeline_paint_target == Some(TimelinePaintTarget::SpeedRegion(id)) {
+                    self.timeline_paint_target = None;
+                }
+            }
         }
     }
 
@@ -3752,6 +3780,12 @@ impl ClipatronApp {
                 .find(|e| e.id == id)
                 .cloned()
                 .map(ClipboardItem::Effect),
+            Some(HoveredTimelineItem::SpeedRegion(id)) => self
+                .speed_regions
+                .iter()
+                .find(|r| r.id == id)
+                .cloned()
+                .map(ClipboardItem::SpeedRegion),
             Some(HoveredTimelineItem::MuteRegion(id)) => self
                 .source_audio
                 .mute_regions
@@ -3834,6 +3868,7 @@ impl ClipatronApp {
                     format!("Copied text '{}'", truncate_middle(t.text.trim(), 16))
                 }
                 ClipboardItem::MuteRegion(_) => "Copied mute section".to_string(),
+                ClipboardItem::SpeedRegion(sr) => format!("Copied speed region ({:.2}×)", sr.speed),
             };
             self.clipboard = Some(clip);
             self.banner = BannerState::Success(desc);
@@ -3921,6 +3956,17 @@ impl ClipatronApp {
                 self.selected_mute_region_id = Some(id);
                 self.sync_source_audio_to_player(ctx);
             }
+            ClipboardItem::SpeedRegion(mut sr) => {
+                let id = self.next_speed_region_id;
+                self.next_speed_region_id += 1;
+                let span = (sr.end_secs - sr.start_secs).max(0.1);
+                sr.id = id;
+                sr.start_secs = play_pos.min((dur - 0.05).max(0.0));
+                sr.end_secs = (sr.start_secs + span).min(dur);
+                self.speed_regions.push(sr);
+                self.selected_speed_region_id = Some(id);
+                self.side_tab = SideTab::Effects;
+            }
         }
     }
 
@@ -3997,6 +4043,14 @@ impl ClipatronApp {
                         m.start_secs = ns;
                         m.end_secs = (ns + span).min(duration);
                         src_dirty = true;
+                    }
+                }
+                TimelineGroupMember::SpeedRegion(id) => {
+                    if let Some(sr) = self.speed_regions.iter_mut().find(|x| x.id == id) {
+                        let span = (sr.end_secs - sr.start_secs).max(0.05);
+                        let ns = (sr.start_secs + delta_secs).clamp(0.0, (duration - span).max(0.0));
+                        sr.start_secs = ns;
+                        sr.end_secs = (ns + span).min(duration);
                     }
                 }
                 TimelineGroupMember::TimedText(target) => match target {
@@ -5000,13 +5054,17 @@ impl ClipatronApp {
                                 } else {
                                     "Images".to_string()
                                 };
-                                let active_fx_count =
-                                    self.effects.iter().filter(|e| e.enabled).count();
+                                let active_fx_count = self
+                                    .effects
+                                    .iter()
+                                    .filter(|e| e.enabled)
+                                    .count()
+                                    + self.speed_regions.iter().filter(|r| r.enabled).count();
                                 let fx_on = active_fx_count > 0;
                                 let fx_label = if active_fx_count > 0 {
                                     format!("FX({active_fx_count})")
                                 } else {
-                                    "Effects".to_string()
+                                    "FX/Spd".to_string()
                                 };
 
                                 // Export tab
@@ -5152,7 +5210,7 @@ impl ClipatronApp {
                                         .stroke(fx_stroke)
                                         .min_size(Vec2::new(tab_w, 28.0)),
                                     )
-                                    .on_hover_text("Timed video effects (Zoom, Flash, Shake, Fade, Blur, RGB Split, etc.)")
+                                    .on_hover_text("Timed video effects (Zoom, Flash, Shake, Blur, RGB Split, etc.) & Timed Speed Up / Slow-Mo Regions")
                                     .clicked()
                                 {
                                     self.side_tab = SideTab::Effects;
@@ -5558,25 +5616,58 @@ impl ClipatronApp {
 
                                 ui.add_space(6.0);
 
-                                // Speed multiplier (shared by Video and Animated Image)
-                                ui.horizontal(|ui| {
+                                // Speed multiplier (shared by Video and Animated Image; previews live)
+                                ui.horizontal_wrapped(|ui| {
                                     ui.add_sized([74.0, 22.0], egui::Label::new("Speed"));
                                     let speed_ok = self.parsed_speed().is_some();
                                     let mut edit =
                                         egui::TextEdit::singleline(&mut self.export_speed_input)
-                                            .desired_width(58.0)
+                                            .desired_width(54.0)
                                             .font(egui::TextStyle::Monospace)
                                             .hint_text("1.0");
                                     if !speed_ok {
                                         edit = edit.text_color(Color32::from_rgb(248, 130, 138));
                                     }
-                                    ui.add(edit);
-                                    ui.label("x");
+                                    ui.add(edit)
+                                        .on_hover_text("Global playback & export speed multiplier (previews live)");
+                                    ui.label("×");
 
                                     for preset in ["0.5", "1.0", "1.5", "2.0"] {
-                                        if ui.small_button(format!("{preset}x")).clicked() {
+                                        if ui.small_button(format!("{preset}×")).clicked() {
                                             self.export_speed_input = preset.to_string();
                                         }
+                                    }
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add_sized([74.0, 18.0], egui::Label::new(""));
+                                    let sr_count = self.speed_regions.iter().filter(|r| r.enabled).count();
+                                    let lbl = if sr_count == 0 {
+                                        "+ Timed Speed Zone".to_string()
+                                    } else {
+                                        format!("Timed Speed Zones ({sr_count})")
+                                    };
+                                    if ui
+                                        .small_button(RichText::new(lbl).color(theme::AMBER))
+                                        .on_hover_text("Speed up or slow down specific sections of the clip (opens FX & Speed tab)")
+                                        .clicked()
+                                    {
+                                        if self.speed_regions.is_empty() && self.player.has_media() {
+                                            let dur_max = self.player.duration_secs().max(0.1);
+                                            let cur_pos = self.player.position_secs().clamp(0.0, dur_max);
+                                            let id = self.next_speed_region_id;
+                                            self.next_speed_region_id += 1;
+                                            let s = cur_pos.clamp(0.0, (dur_max - 0.1).max(0.0));
+                                            let e = (s + 2.0).min(dur_max).max((s + 0.1).min(dur_max));
+                                            self.speed_regions.push(SpeedRegion {
+                                                id,
+                                                start_secs: s,
+                                                end_secs: e,
+                                                speed: 2.0,
+                                                enabled: true,
+                                            });
+                                            self.selected_speed_region_id = Some(id);
+                                        }
+                                        self.side_tab = SideTab::Effects;
                                     }
                                 });
 
@@ -6819,9 +6910,7 @@ impl ClipatronApp {
                         .size(11.0)
                         .color(theme::TEXT_MUTED),
                 );
-                return;
-            }
-
+            } else {
             ui.add_space(8.0);
             theme::well_frame().show(ui, |ui| {
                 for idx in 0..self.effects.len() {
@@ -6967,8 +7056,9 @@ impl ClipatronApp {
                     }
                 }
             });
+            }
 
-            // Timed Speed Regions (speed up / slow down specific portions of the clip)
+            // Timed Speed Regions (speed up / slow down specific portions of the clip; previews live)
             ui.add_space(8.0);
             theme::well_frame().show(ui, |ui| {
                 let dur_max = self.player.duration_secs().max(0.1);
@@ -7026,7 +7116,7 @@ impl ClipatronApp {
                 });
                 if self.speed_regions.is_empty() {
                     ui.label(
-                        RichText::new("Speed up or slow down specific sections of the clip during export.")
+                        RichText::new("Speed up or slow down specific sections of the clip (previews live & exports).")
                             .size(10.5)
                             .color(theme::TEXT_MUTED),
                     );
@@ -7034,15 +7124,19 @@ impl ClipatronApp {
                     ui.add_space(3.0);
                     let mut remove_sr: Option<u64> = None;
                     for sr in &mut self.speed_regions {
+                        let is_painting_sr = self.timeline_paint_target
+                            == Some(TimelinePaintTarget::SpeedRegion(sr.id));
                         Frame::new()
-                            .fill(if sr.enabled {
+                            .fill(if is_painting_sr {
+                                Color32::from_rgba_unmultiplied(245, 158, 11, 46)
+                            } else if sr.enabled {
                                 Color32::from_rgba_unmultiplied(245, 158, 11, 22)
                             } else {
                                 theme::BG_MONITOR
                             })
                             .stroke(Stroke::new(
-                                1.0_f32,
-                                if sr.enabled {
+                                if is_painting_sr { 1.5_f32 } else { 1.0_f32 },
+                                if sr.enabled || is_painting_sr {
                                     theme::AMBER
                                 } else {
                                     theme::BORDER_WELL
@@ -7064,6 +7158,17 @@ impl ClipatronApp {
                                         if ui.small_button(lbl).clicked() {
                                             sr.speed = v;
                                         }
+                                    }
+                                    if ui
+                                        .small_button(if is_painting_sr { "Painting..." } else { "Paint" })
+                                        .on_hover_text("Drag directly across the timeline to paint this speed region's range")
+                                        .clicked()
+                                    {
+                                        self.timeline_paint_target = if is_painting_sr {
+                                            None
+                                        } else {
+                                            Some(TimelinePaintTarget::SpeedRegion(sr.id))
+                                        };
                                     }
                                     if ui.small_button("Go").on_hover_text("Jump playhead to start").clicked() {
                                         jump_to = Some(sr.start_secs);
@@ -7111,6 +7216,9 @@ impl ClipatronApp {
                         self.speed_regions.retain(|r| r.id != rid);
                         if self.selected_speed_region_id == Some(rid) {
                             self.selected_speed_region_id = self.speed_regions.first().map(|r| r.id);
+                        }
+                        if self.timeline_paint_target == Some(TimelinePaintTarget::SpeedRegion(rid)) {
+                            self.timeline_paint_target = None;
                         }
                     }
                 }
@@ -10155,6 +10263,64 @@ impl ClipatronApp {
 
                             ui.separator();
 
+                            // Quick Speed controls (live preview + export speed + quick timed speed zone)
+                            ui.add_enabled_ui(has_media && !self.is_exporting(), |ui| {
+                                let cur_spd = self.parsed_speed().unwrap_or(1.0);
+                                let spd_active = (cur_spd - 1.0).abs() > 0.005
+                                    || self.speed_regions.iter().any(|r| r.enabled);
+                                ui.label(
+                                    RichText::new("Speed")
+                                        .size(11.0)
+                                        .color(if spd_active {
+                                            theme::AMBER
+                                        } else {
+                                            theme::TEXT_SECONDARY
+                                        }),
+                                );
+                                let mut spd_val = cur_spd;
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut spd_val)
+                                            .range(0.1..=16.0)
+                                            .speed(0.05)
+                                            .fixed_decimals(2)
+                                            .suffix("×"),
+                                    )
+                                    .on_hover_text("Main playback & export speed (previews live)")
+                                    .changed()
+                                {
+                                    self.export_speed_input = format!("{spd_val:.2}");
+                                }
+                                for (lbl, val) in [("0.5×", "0.5"), ("1×", "1.0"), ("2×", "2.0")] {
+                                    if ui.small_button(lbl).clicked() {
+                                        self.export_speed_input = val.to_string();
+                                    }
+                                }
+                                if ui
+                                    .small_button(RichText::new("+ Speed Zone").color(theme::AMBER))
+                                    .on_hover_text("Add a timed speed up / slow-mo section at the current playhead")
+                                    .clicked()
+                                {
+                                    let dur_max = duration.max(0.1);
+                                    let cur_p = displayed_pos.clamp(0.0, dur_max);
+                                    let id = self.next_speed_region_id;
+                                    self.next_speed_region_id += 1;
+                                    let s = cur_p.clamp(0.0, (dur_max - 0.1).max(0.0));
+                                    let e = (s + 2.0).min(dur_max).max((s + 0.1).min(dur_max));
+                                    self.speed_regions.push(SpeedRegion {
+                                        id,
+                                        start_secs: s,
+                                        end_secs: e,
+                                        speed: 2.0,
+                                        enabled: true,
+                                    });
+                                    self.selected_speed_region_id = Some(id);
+                                    self.side_tab = SideTab::Effects;
+                                }
+                            });
+
+                            ui.separator();
+
                             // Undo / Redo quick toolbar buttons
                             if ui
                                 .add_enabled(
@@ -10272,6 +10438,9 @@ impl ClipatronApp {
                                     TimelinePaintTarget::Effect(_) => {
                                         "Drag across timeline to select effect duration"
                                     }
+                                    TimelinePaintTarget::SpeedRegion(_) => {
+                                        "Drag across timeline to select timed speed section"
+                                    }
                                 };
                                 ui.label(
                                     RichText::new(msg)
@@ -10328,6 +10497,7 @@ impl ClipatronApp {
                         let show_lanes = !self.external_audios.is_empty()
                             || !self.source_audio.mute_regions.is_empty()
                             || !self.effects.is_empty()
+                            || !self.speed_regions.is_empty()
                             || self.caption.has_any_timed_text()
                             || (self.images_enabled && !self.overlays.is_empty());
                         let gutter_w: f32 = if show_lanes { 112.0 } else { 0.0 };
@@ -10621,6 +10791,13 @@ impl ClipatronApp {
                                             TimelinePaintTarget::Effect(id) => {
                                                 self.timeline_drag =
                                                     Some(TimelineDragOp::EffectPaint {
+                                                        id,
+                                                        anchor_secs: t,
+                                                    });
+                                            }
+                                            TimelinePaintTarget::SpeedRegion(id) => {
+                                                self.timeline_drag =
+                                                    Some(TimelineDragOp::SpeedPaint {
                                                         id,
                                                         anchor_secs: t,
                                                     });
@@ -12072,20 +12249,247 @@ impl ClipatronApp {
                                                     );
                                                 }
                                             }
-                                            let px = time_to_x(t_rect, displayed_pos);
-                                            if px >= t_rect.left() && px <= t_rect.right() {
-                                                clipped.line_segment(
-                                                    [
-                                                        egui::pos2(px, t_rect.top()),
-                                                        egui::pos2(px, t_rect.bottom()),
-                                                    ],
-                                                    Stroke::new(1.4_f32, Color32::WHITE),
+                                                let px = time_to_x(t_rect, displayed_pos);
+                                                if px >= t_rect.left() && px <= t_rect.right() {
+                                                    clipped.line_segment(
+                                                        [
+                                                            egui::pos2(px, t_rect.top()),
+                                                            egui::pos2(px, t_rect.bottom()),
+                                                        ],
+                                                        Stroke::new(1.4_f32, Color32::WHITE),
+                                                    );
+                                                }
+                                            }
+                                            ui.add_space(2.0);
+                                        }
+
+                                        // Timed Speed Region lanes
+                                        for idx in 0..self.speed_regions.len() {
+                                            let id = self.speed_regions[idx].id;
+                                            let enabled = self.speed_regions[idx].enabled;
+                                            let spd = self.speed_regions[idx].speed;
+                                            let s = self.speed_regions[idx].start_secs.clamp(0.0, duration);
+                                            let e = self.speed_regions[idx]
+                                                .end_secs
+                                                .clamp((s + 0.05).min(duration), duration);
+                                            let is_sel = self.selected_speed_region_id == Some(id);
+                                            let is_paint = self.timeline_paint_target
+                                                == Some(TimelinePaintTarget::SpeedRegion(id));
+
+                                            let lane_h = 20.0;
+                                            let (lr, _) = ui.allocate_exact_size(
+                                                Vec2::new(full_w, lane_h),
+                                                Sense::hover(),
+                                            );
+                                            timeline_overall_rect = timeline_overall_rect.union(lr);
+                                            lanes_bottom = lanes_bottom.max(lr.bottom());
+
+                                            let g_rect = egui::Rect::from_min_max(
+                                                lr.min,
+                                                egui::pos2(lr.left() + gutter_w - 6.0, lr.bottom()),
+                                            );
+                                            let t_rect = egui::Rect::from_min_max(
+                                                egui::pos2(lr.left() + gutter_w, lr.top()),
+                                                egui::pos2(lr.left() + gutter_w + rail_w, lr.bottom()),
+                                            );
+
+                                            let g_resp = ui.interact(
+                                                g_rect,
+                                                Id::new(("tl_spd_gutter", id)),
+                                                Sense::click(),
+                                            );
+                                            if g_resp.hovered() {
+                                                self.hovered_timeline_item =
+                                                    Some(HoveredTimelineItem::SpeedRegion(id));
+                                            }
+                                            let g_member = TimelineGroupMember::SpeedRegion(id);
+                                            let g_id_opt = self.timeline_groups.get(&g_member).copied();
+                                            let g_sel = self.group_selection.contains(&g_member);
+                                            if g_resp.clicked() {
+                                                if self.group_mode {
+                                                    if !self.group_selection.remove(&g_member) {
+                                                        self.group_selection.insert(g_member);
+                                                    }
+                                                }
+                                                self.selected_speed_region_id = Some(id);
+                                                self.side_tab = SideTab::Effects;
+                                                if alt_held {
+                                                    alt_seek_target = Some(s);
+                                                }
+                                            }
+                                            {
+                                                let p = ui.painter();
+                                                p.rect(
+                                                    g_rect,
+                                                    CornerRadius::same(3),
+                                                    if g_sel {
+                                                        theme::CYAN_DIM_BG
+                                                    } else if is_sel || is_paint {
+                                                        Color32::from_rgba_unmultiplied(245, 158, 11, 52)
+                                                    } else {
+                                                        theme::BG_WELL
+                                                    },
+                                                    Stroke::new(
+                                                        if g_sel { 1.5 } else { 1.0_f32 },
+                                                        if g_sel {
+                                                            theme::CYAN_BRIGHT
+                                                        } else if is_sel || is_paint {
+                                                            theme::AMBER
+                                                        } else {
+                                                            theme::BORDER_WELL
+                                                        },
+                                                    ),
+                                                    egui::StrokeKind::Inside,
+                                                );
+                                                let g_tag = g_id_opt
+                                                    .map(|g| format!("[G{g}] "))
+                                                    .unwrap_or_default();
+                                                p.text(
+                                                    egui::pos2(g_rect.left() + 6.0, g_rect.center().y),
+                                                    Align2::LEFT_CENTER,
+                                                    format!("{g_tag}SPD {spd:.2}×"),
+                                                    egui::FontId::monospace(9.5),
+                                                    if enabled {
+                                                        theme::AMBER
+                                                    } else {
+                                                        theme::TEXT_MUTED
+                                                    },
                                                 );
                                             }
+
+                                            let l_resp = ui.interact(
+                                                t_rect,
+                                                Id::new(("tl_spd_lane", id)),
+                                                Sense::click_and_drag(),
+                                            );
+                                            let x0 = time_to_x(t_rect, s);
+                                            let x1 = time_to_x(t_rect, e).max(x0 + 6.0);
+                                            let bar_r = egui::Rect::from_min_max(
+                                                egui::pos2(x0.max(t_rect.left()), t_rect.top() + 2.0),
+                                                egui::pos2(x1.min(t_rect.right()), t_rect.bottom() - 2.0),
+                                            );
+
+                                            if l_resp.hovered() {
+                                                if let Some(hp) = hover_pos {
+                                                    current_hover_secs = Some(x_to_time(t_rect, hp.x));
+                                                    if hp.x >= x0 - 4.0 && hp.x <= x1 + 4.0 {
+                                                        self.hovered_timeline_item =
+                                                            Some(HoveredTimelineItem::SpeedRegion(id));
+                                                    }
+                                                    if is_paint {
+                                                        ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                                                    } else if (hp.x - x0).abs() <= 6.0 || (hp.x - x1).abs() <= 6.0 {
+                                                        ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                                                    } else if hp.x >= x0 && hp.x <= x1 {
+                                                        ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                                                    }
+                                                }
+                                            }
+
+                                            if l_resp.is_pointer_button_down_on()
+                                                && ctx.input(|i| i.pointer.primary_pressed())
+                                                && self.timeline_drag.is_none()
+                                            {
+                                                if let Some(pos) = pointer_pos {
+                                                    self.selected_speed_region_id = Some(id);
+                                                    self.side_tab = SideTab::Effects;
+                                                    if alt_held {
+                                                        alt_seek_target = Some(s);
+                                                    } else {
+                                                        let t = x_to_time(t_rect, pos.x);
+                                                        if is_paint {
+                                                            self.timeline_drag =
+                                                                Some(TimelineDragOp::SpeedPaint {
+                                                                    id,
+                                                                    anchor_secs: t,
+                                                                });
+                                                        } else if (pos.x - x0).abs() <= 6.0 {
+                                                            self.timeline_drag =
+                                                                Some(TimelineDragOp::SpeedResizeStart { id });
+                                                        } else if (pos.x - x1).abs() <= 6.0 {
+                                                            self.timeline_drag =
+                                                                Some(TimelineDragOp::SpeedResizeEnd { id });
+                                                        } else if pos.x >= x0 && pos.x <= x1 {
+                                                            self.timeline_drag =
+                                                                Some(TimelineDragOp::SpeedMove {
+                                                                    id,
+                                                                    grab_offset_secs: (t - s).max(0.0),
+                                                                    span_secs: (e - s).max(0.05),
+                                                                });
+                                                        } else {
+                                                            self.timeline_drag =
+                                                                Some(TimelineDragOp::SpeedPaint {
+                                                                    id,
+                                                                    anchor_secs: t,
+                                                                });
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            {
+                                                let p = ui.painter();
+                                                p.rect(
+                                                    t_rect,
+                                                    CornerRadius::same(3),
+                                                    theme::BG_MONITOR,
+                                                    Stroke::new(
+                                                        1.0_f32,
+                                                        if is_paint {
+                                                            theme::AMBER
+                                                        } else {
+                                                            theme::BORDER_WELL
+                                                        },
+                                                    ),
+                                                    egui::StrokeKind::Inside,
+                                                );
+                                                let clipped = p.with_clip_rect(t_rect);
+                                                if x1 >= t_rect.left() && x0 <= t_rect.right() {
+                                                    let fill = if !enabled {
+                                                        Color32::from_rgba_unmultiplied(120, 95, 45, 40)
+                                                    } else if is_sel {
+                                                        Color32::from_rgba_unmultiplied(245, 158, 11, 148)
+                                                    } else {
+                                                        Color32::from_rgba_unmultiplied(217, 119, 6, 108)
+                                                    };
+                                                    clipped.rect(
+                                                        bar_r,
+                                                        CornerRadius::same(3),
+                                                        fill,
+                                                        Stroke::new(1.2_f32, theme::AMBER),
+                                                        egui::StrokeKind::Inside,
+                                                    );
+                                                    if bar_r.width() > 42.0 {
+                                                        clipped.text(
+                                                            egui::pos2(
+                                                                bar_r.left() + 6.0,
+                                                                bar_r.center().y,
+                                                            ),
+                                                            Align2::LEFT_CENTER,
+                                                            format!(
+                                                                "{:.2}× ({:.1}s)",
+                                                                spd,
+                                                                (e - s).max(0.0)
+                                                            ),
+                                                            egui::FontId::monospace(9.5),
+                                                            Color32::WHITE,
+                                                        );
+                                                    }
+                                                }
+                                                let px = time_to_x(t_rect, displayed_pos);
+                                                if px >= t_rect.left() && px <= t_rect.right() {
+                                                    clipped.line_segment(
+                                                        [
+                                                            egui::pos2(px, t_rect.top()),
+                                                            egui::pos2(px, t_rect.bottom()),
+                                                        ],
+                                                        Stroke::new(1.4_f32, Color32::WHITE),
+                                                    );
+                                                }
+                                            }
+                                            ui.add_space(2.0);
                                         }
-                                        ui.add_space(2.0);
-                                    }
-                                });
+                                    });
                             timeline_overall_rect =
                                 timeline_overall_rect.union(lanes_area_resp.inner_rect);
                         }
@@ -12539,6 +12943,64 @@ impl ClipatronApp {
                                             fx.end_secs = ne;
                                         }
                                     }
+                                    TimelineDragOp::SpeedMove {
+                                        id,
+                                        grab_offset_secs,
+                                        span_secs,
+                                    } => {
+                                        let mut delta = 0.0;
+                                        if let Some(sr) =
+                                            self.speed_regions.iter_mut().find(|r| r.id == id)
+                                        {
+                                            let old_s = sr.start_secs;
+                                            let ns = (t - grab_offset_secs)
+                                                .clamp(0.0, (duration - span_secs).max(0.0));
+                                            delta = ns - old_s;
+                                            sr.start_secs = ns;
+                                            sr.end_secs = (ns + span_secs).min(duration);
+                                        }
+                                        let (ed, sd) = self.shift_grouped_peers(
+                                            TimelineGroupMember::SpeedRegion(id),
+                                            delta,
+                                            duration,
+                                        );
+                                        if ed {
+                                            ext_audios_dirty = true;
+                                            selected_audio_inputs_dirty = true;
+                                            selected_overlay_inputs_dirty = true;
+                                        }
+                                        if sd {
+                                            source_audio_dirty = true;
+                                        }
+                                    }
+                                    TimelineDragOp::SpeedResizeStart { id } => {
+                                        if let Some(sr) =
+                                            self.speed_regions.iter_mut().find(|r| r.id == id)
+                                        {
+                                            sr.start_secs =
+                                                t.clamp(0.0, (sr.end_secs - 0.05).max(0.0));
+                                        }
+                                    }
+                                    TimelineDragOp::SpeedResizeEnd { id } => {
+                                        if let Some(sr) =
+                                            self.speed_regions.iter_mut().find(|r| r.id == id)
+                                        {
+                                            sr.end_secs = t.clamp(
+                                                (sr.start_secs + 0.05).min(duration),
+                                                duration,
+                                            );
+                                        }
+                                    }
+                                    TimelineDragOp::SpeedPaint { id, anchor_secs } => {
+                                        if let Some(sr) =
+                                            self.speed_regions.iter_mut().find(|r| r.id == id)
+                                        {
+                                            let ns = anchor_secs.min(t);
+                                            let ne = anchor_secs.max(t).max(ns + 0.05).min(duration);
+                                            sr.start_secs = ns;
+                                            sr.end_secs = ne;
+                                        }
+                                    }
                                 }
                             }
                             if !pointer_down {
@@ -12579,7 +13041,8 @@ impl ClipatronApp {
                                             self.timeline_paint_target = None;
                                         }
                                     }
-                                    TimelineDragOp::EffectPaint { .. } => {
+                                    TimelineDragOp::EffectPaint { .. }
+                                    | TimelineDragOp::SpeedPaint { .. } => {
                                         self.timeline_paint_target = None;
                                     }
                                     _ => {}
@@ -13587,17 +14050,17 @@ impl ClipatronApp {
                             &badge_text,
                         );
                     }
-                    // Show active Timed Speed Region badge if playhead is inside one
-                    if let Some(sr) = self.speed_regions.iter().rev().find(|r| {
-                        r.enabled
-                            && r.end_secs > r.start_secs + 0.005
-                            && viewport_time >= r.start_secs - 1e-4
-                            && viewport_time <= r.end_secs + 1e-4
-                    }) {
+                    // Show active playback speed HUD badge whenever global speed != 1x or inside a Timed Speed Region
+                    let eff_spd = crate::export::effective_speed_at(
+                        viewport_time,
+                        self.parsed_speed().unwrap_or(1.0),
+                        &self.speed_regions,
+                    );
+                    if (eff_spd - 1.0).abs() > 0.01 {
                         paint_transform_hud_badge(
                             &painter,
                             egui::pos2(vid_rect.right() - 88.0, vid_rect.top() + 8.0),
-                            &format!("SPD {:.2}×", sr.speed),
+                            &format!("SPD {eff_spd:.2}×"),
                         );
                     }
 
@@ -19762,6 +20225,9 @@ impl eframe::App for ClipatronApp {
 
         match self.app_mode {
             AppMode::SingleClip => {
+                let live_speed = self.parsed_speed().unwrap_or(1.0);
+                self.player
+                    .set_playback_speed_profile(live_speed, &self.speed_regions, ctx);
                 self.player.tick(ctx);
                 // Auto-pause cleanly at Clip Finish while keeping the displayed final frame
                 // (never fire a failing EOF seek right at `duration`!).

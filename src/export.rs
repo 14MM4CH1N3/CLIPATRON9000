@@ -365,6 +365,44 @@ pub fn map_src_time_to_output_secs(
     acc
 }
 
+/// Inverse of `map_src_time_to_output_secs`: maps wall-clock playback seconds elapsed since
+/// `start_secs` back onto the source timeline timestamp in `[start_secs, clip_end]`.
+pub fn map_output_elapsed_to_src_time(
+    wall_elapsed: f64,
+    start_secs: f64,
+    clip_end: f64,
+    base_speed: f64,
+    regions: &[SpeedRegion],
+) -> f64 {
+    let mut rem_wall = wall_elapsed.max(0.0);
+    let segs = build_speed_segments(start_secs, clip_end, base_speed, regions);
+    for (a, b, spd) in &segs {
+        let seg_src = (b - a).max(0.0);
+        let seg_wall = seg_src / *spd;
+        if rem_wall <= seg_wall + 1e-9 {
+            return (a + rem_wall * *spd).clamp(*a, *b);
+        }
+        rem_wall -= seg_wall;
+    }
+    clip_end.max(start_secs)
+}
+
+/// Instantaneous effective playback speed multiplier at timeline timestamp `t_src`.
+pub fn effective_speed_at(t_src: f64, base_speed: f64, regions: &[SpeedRegion]) -> f64 {
+    let base = base_speed.clamp(0.0625, 32.0);
+    let mut mul = 1.0_f64;
+    for r in regions {
+        if r.enabled
+            && r.end_secs > r.start_secs + 0.005
+            && t_src >= r.start_secs
+            && t_src <= r.end_secs
+        {
+            mul = r.speed.clamp(0.25, 8.0);
+        }
+    }
+    (base * mul).clamp(0.0625, 32.0)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SourceAudioSettings {
     /// Gain multiplier for the source clip's embedded audio (1.0 = 100%, up to 10.0 = 1000%).
@@ -5090,5 +5128,43 @@ mod tests {
             (320, 180),
             "allow_resolution_resize=false must preserve exact output dimensions"
         );
+    }
+
+    #[test]
+    fn live_speed_preview_clock_mapping_matches_export_duration_and_regions() {
+        let regions = vec![
+            SpeedRegion {
+                id: 1,
+                start_secs: 2.0,
+                end_secs: 4.0,
+                speed: 2.0,
+                enabled: true,
+            },
+            SpeedRegion {
+                id: 2,
+                start_secs: 6.0,
+                end_secs: 8.0,
+                speed: 0.5,
+                enabled: true,
+            },
+        ];
+        // Global speed 1.0x:
+        // [0..2] @ 1.0x -> 2.0s wall
+        // [2..4] @ 2.0x -> 1.0s wall (cum 3.0s)
+        // [4..6] @ 1.0x -> 2.0s wall (cum 5.0s)
+        // [6..8] @ 0.5x -> 4.0s wall (cum 9.0s)
+        // [8..10] @ 1.0x -> 2.0s wall (cum 11.0s)
+        for &t_src in &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.5, 10.0] {
+            let wall = map_src_time_to_output_secs(t_src, 0.0, 10.0, 1.0, &regions);
+            let back = map_output_elapsed_to_src_time(wall, 0.0, 10.0, 1.0, &regions);
+            assert!(
+                (back - t_src).abs() < 1e-4,
+                "roundtrip mismatch at t_src={t_src}: wall={wall}, back={back}"
+            );
+        }
+        // Global speed 2.0x halves every wall time:
+        assert!((map_output_elapsed_to_src_time(1.0, 0.0, 10.0, 2.0, &[]) - 2.0).abs() < 1e-4);
+        assert!((effective_speed_at(3.0, 1.5, &regions) - 3.0).abs() < 1e-4);
+        assert!((effective_speed_at(7.0, 2.0, &regions) - 1.0).abs() < 1e-4);
     }
 }

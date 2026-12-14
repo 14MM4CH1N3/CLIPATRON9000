@@ -66,38 +66,88 @@ pub fn section_heading(title: &str) -> egui::RichText {
         .color(CYAN)
 }
 
-const UI_SYMBOLS_FONT: &[u8] = include_bytes!("../assets/fonts/NotoSansSymbols-Regular.ttf");
-const UI_SYMBOLS2_FALLBACK_FONT: &[u8] =
-    include_bytes!("../assets/fonts/NotoSansSymbols2-Regular.ttf");
-const UI_EMOJI_FALLBACK_FONT: &[u8] = include_bytes!("../assets/fonts/NotoEmoji-Regular.ttf");
+pub const FONT_NOTO_SANS_BOLD: &[u8] = include_bytes!("../assets/fonts/NotoSans-Bold.ttf");
+pub const FONT_NOTO_SYMBOLS: &[u8] = include_bytes!("../assets/fonts/NotoSansSymbols-Regular.ttf");
+pub const FONT_NOTO_SYMBOLS2: &[u8] = include_bytes!("../assets/fonts/NotoSansSymbols2-Regular.ttf");
+pub const FONT_NOTO_MATH: &[u8] = include_bytes!("../assets/fonts/NotoSansMath-Regular.ttf");
+pub const FONT_CJK_FALLBACK: &[u8] = include_bytes!("../assets/fonts/DroidSansFallbackFull.ttf");
+pub const FONT_KOREAN_FALLBACK: &[u8] = include_bytes!("../assets/fonts/NanumGothic-Regular.ttf");
+pub const FONT_NOTO_ARABIC: &[u8] = include_bytes!("../assets/fonts/NotoSansArabic-Regular.ttf");
+pub const FONT_NOTO_HEBREW: &[u8] = include_bytes!("../assets/fonts/NotoSansHebrew-Regular.ttf");
+pub const FONT_NOTO_DEVANAGARI: &[u8] =
+    include_bytes!("../assets/fonts/NotoSansDevanagari-Regular.ttf");
+pub const FONT_NOTO_BENGALI: &[u8] = include_bytes!("../assets/fonts/NotoSansBengali-Regular.ttf");
+pub const FONT_NOTO_THAI: &[u8] = include_bytes!("../assets/fonts/NotoSansThai-Regular.ttf");
+pub const FONT_NOTO_TAMIL: &[u8] = include_bytes!("../assets/fonts/NotoSansTamil-Regular.ttf");
+pub const FONT_NOTO_TELUGU: &[u8] = include_bytes!("../assets/fonts/NotoSansTelugu-Regular.ttf");
+pub const FONT_NOTO_KANNADA: &[u8] = include_bytes!("../assets/fonts/NotoSansKannada-Regular.ttf");
+pub const FONT_NOTO_GUJARATI: &[u8] = include_bytes!("../assets/fonts/NotoSansGujarati-Regular.ttf");
+pub const FONT_NOTO_GURMUKHI: &[u8] = include_bytes!("../assets/fonts/NotoSansGurmukhi-Regular.ttf");
+pub const FONT_NOTO_ORIYA: &[u8] = include_bytes!("../assets/fonts/NotoSansOriya-Regular.ttf");
+pub const FONT_NOTO_MALAYALAM: &[u8] =
+    include_bytes!("../assets/fonts/NotoSansMalayalam-Regular.ttf");
+pub const FONT_NOTO_SINHALA: &[u8] = include_bytes!("../assets/fonts/NotoSansSinhala-Regular.ttf");
+pub const FONT_NOTO_KHMER: &[u8] = include_bytes!("../assets/fonts/NotoSansKhmer-Regular.ttf");
+pub const FONT_NOTO_LAO: &[u8] = include_bytes!("../assets/fonts/NotoSansLao-Regular.ttf");
+pub const FONT_PADAUK_MYANMAR: &[u8] = include_bytes!("../assets/fonts/Padauk-Regular.ttf");
+pub const FONT_NOTO_GEORGIAN: &[u8] = include_bytes!("../assets/fonts/NotoSansGeorgian-Regular.ttf");
+pub const FONT_NOTO_ARMENIAN: &[u8] = include_bytes!("../assets/fonts/NotoSansArmenian-Regular.ttf");
+pub const FONT_NOTO_ETHIOPIC: &[u8] = include_bytes!("../assets/fonts/NotoSansEthiopic-Regular.ttf");
+pub const FONT_NOTO_EMOJI: &[u8] = include_bytes!("../assets/fonts/NotoEmoji-Regular.ttf");
 
-/// Build egui `FontDefinitions` with full embedded Unicode Symbol (1 + 2) & Emoji fallback fonts
-/// placed right after the primary Latin fonts so arrows (`←`/`→`), music notes (`♪`), geometric
-/// shapes, checkmarks, and emojis never render as missing-glyph squares on any OS.
+/// Complete ordered multilingual, symbol, math, and emoji fallback font chain shared by both
+/// the egui UI and the video text/caption renderer so no character ever falls back to a tofu square.
+pub const MULTILINGUAL_FALLBACK_FONTS: &[(&str, &[u8])] = &[
+    ("noto_sans", FONT_NOTO_SANS_BOLD),
+    ("noto_symbols", FONT_NOTO_SYMBOLS),
+    ("noto_symbols2", FONT_NOTO_SYMBOLS2),
+    ("noto_math", FONT_NOTO_MATH),
+    ("cjk_fallback", FONT_CJK_FALLBACK),
+    ("korean_fallback", FONT_KOREAN_FALLBACK),
+    ("noto_arabic", FONT_NOTO_ARABIC),
+    ("noto_hebrew", FONT_NOTO_HEBREW),
+    ("noto_devanagari", FONT_NOTO_DEVANAGARI),
+    ("noto_bengali", FONT_NOTO_BENGALI),
+    ("noto_thai", FONT_NOTO_THAI),
+    ("noto_tamil", FONT_NOTO_TAMIL),
+    ("noto_telugu", FONT_NOTO_TELUGU),
+    ("noto_kannada", FONT_NOTO_KANNADA),
+    ("noto_gujarati", FONT_NOTO_GUJARATI),
+    ("noto_gurmukhi", FONT_NOTO_GURMUKHI),
+    ("noto_oriya", FONT_NOTO_ORIYA),
+    ("noto_malayalam", FONT_NOTO_MALAYALAM),
+    ("noto_sinhala", FONT_NOTO_SINHALA),
+    ("noto_khmer", FONT_NOTO_KHMER),
+    ("noto_lao", FONT_NOTO_LAO),
+    ("padauk_myanmar", FONT_PADAUK_MYANMAR),
+    ("noto_georgian", FONT_NOTO_GEORGIAN),
+    ("noto_armenian", FONT_NOTO_ARMENIAN),
+    ("noto_ethiopic", FONT_NOTO_ETHIOPIC),
+    ("noto_emoji", FONT_NOTO_EMOJI),
+];
+
+/// Build egui `FontDefinitions` with full embedded multilingual (Latin-Ext, Cyrillic, Greek,
+/// Vietnamese, CJK, Korean, Arabic, Hebrew, Indic, SE Asian, Georgian, Armenian, Ethiopic),
+/// Unicode Symbol (1 + 2), Math, and Emoji fallback fonts placed right after the primary UI fonts
+/// so neither UI glyphs nor international filenames/text ever render as missing-glyph squares.
 pub fn build_ui_font_definitions() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        "noto_symbols".to_owned(),
-        std::sync::Arc::new(egui::FontData::from_static(UI_SYMBOLS_FONT)),
-    );
-    fonts.font_data.insert(
-        "noto_symbols2".to_owned(),
-        std::sync::Arc::new(egui::FontData::from_static(UI_SYMBOLS2_FALLBACK_FONT)),
-    );
-    fonts.font_data.insert(
-        "noto_emoji".to_owned(),
-        std::sync::Arc::new(egui::FontData::from_static(UI_EMOJI_FALLBACK_FONT)),
-    );
+    for &(name, bytes) in MULTILINGUAL_FALLBACK_FONTS {
+        fonts.font_data.insert(
+            name.to_owned(),
+            std::sync::Arc::new(egui::FontData::from_static(bytes)),
+        );
+    }
     let insert_fallbacks = |fam: &mut Vec<String>| {
         // Insert right before egui's subsetted NotoEmoji-Regular / emoji-icon-font so our complete
-        // Noto Symbols 1 + Symbols 2 + full Noto Emoji fonts take precedence over partial subsets.
+        // multilingual, symbols, math, and full Noto Emoji fonts take precedence over partial subsets.
         let pos = fam
             .iter()
             .position(|name| name == "NotoEmoji-Regular" || name == "emoji-icon-font")
             .unwrap_or(fam.len());
-        fam.insert(pos, "noto_emoji".to_owned());
-        fam.insert(pos, "noto_symbols2".to_owned());
-        fam.insert(pos, "noto_symbols".to_owned());
+        for &(name, _) in MULTILINGUAL_FALLBACK_FONTS.iter().rev() {
+            fam.insert(pos, name.to_owned());
+        }
     };
     if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
         insert_fallbacks(fam);
@@ -328,8 +378,19 @@ mod tests {
     fn all_ui_unicode_glyphs_resolve_with_outlines_in_proportional_and_monospace() {
         let defs = build_ui_font_definitions();
         let required_ui_chars = [
+            // UI symbols, arrows, math & emoji
             '←', '→', '↔', '−', '▣', '▲', '▶', '▼', '◀', '♪', '✓', '✗', '✦', '°', '±', '²', '×',
-            '–', '—', '•', '…', '🔥', '😂',
+            '–', '—', '•', '…', '∑', '∞', '√', '≠', '🔥', '😂',
+            // European: Latin-Ext, Vietnamese, Greek, Cyrillic
+            'é', 'ñ', 'ü', 'ß', 'Ł', 'ệ', 'Ω', 'π', 'Ж', 'Я',
+            // East Asian: Japanese (Hiragana, Katakana, Kanji), Simplified & Traditional Chinese, Korean Hangul
+            'こ', 'ん', 'カ', 'タ', '世', '界', '繁', '體', '안', '녕', '한', '글',
+            // Middle East: Arabic, Hebrew
+            'م', 'ر', 'ש', 'ל',
+            // South & Southeast Asia: Devanagari, Bengali, Thai, Tamil, Telugu, Kannada, Gujarati, Gurmukhi, Oriya, Malayalam, Sinhala, Khmer, Lao, Myanmar
+            'न', 'ব', 'ส', 'த', 'త', 'ಕ', 'ગ', 'ਪ', 'ଓ', 'മ', 'ස', 'ក', 'ສ', 'မ',
+            // Caucasus & Africa: Georgian, Armenian, Ethiopic
+            'ა', 'Ա', 'ሰ',
         ];
         for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
             let names = defs
