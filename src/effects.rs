@@ -352,6 +352,18 @@ impl EvaluatedEffectsPreview {
         !self.pixel_ops.is_empty()
     }
 
+    pub fn pre_composite_subset(&self) -> Self {
+        let mut sub = Self::default();
+        sub.frame_seed = self.frame_seed;
+        sub.pixel_ops = self
+            .pixel_ops
+            .iter()
+            .filter(|op| !op.post_composite)
+            .cloned()
+            .collect();
+        sub
+    }
+
     /// Return a lightweight subset containing ONLY post-composite pixel ops (ColorShift, Nightmare,
     /// Heaven, LostMedia) so overlays/sub-videos & text in live preview match export!
     pub fn post_composite_subset(&self) -> Self {

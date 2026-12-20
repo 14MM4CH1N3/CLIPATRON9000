@@ -7,6 +7,7 @@ mod caption;
 mod combine;
 mod effects;
 mod export;
+mod image_export;
 mod loader;
 mod media;
 mod overlay;

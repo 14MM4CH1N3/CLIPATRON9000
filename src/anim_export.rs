@@ -633,6 +633,7 @@ fn build_anim_video_graph(
     alpha_crop: Option<AlphaCropBox>,
     layers: &PreparedVisualLayers,
     banner_idx: Option<usize>,
+    poster_idx: Option<(usize, u32, u32)>,
     overlay_inputs: &[(usize, &TimedOverlayLayer)],
 ) -> String {
     let speed_changed = (speed - 1.0).abs() > 0.001;
@@ -847,6 +848,12 @@ fn build_anim_video_graph(
         ));
         cur = "[vcap]".to_string();
     }
+    if let Some((p_idx, vx, vy)) = poster_idx {
+        parts.push(format!(
+            "[{p_idx}:v]format=rgba[poster];{cur}format=rgba[vinner];[poster][vinner]overlay=x={vx}:y={vy}:shortest=1[vposter]"
+        ));
+        cur = "[vposter]".to_string();
+    }
     let post_fx = crate::effects::compile_post_composite_effects_ffmpeg_filters(
         &req.effects,
         req.start_secs,
@@ -882,13 +889,21 @@ fn attach_visual_layer_inputs<'a>(
     cmd: &mut Command,
     start_input_idx: usize,
     layers: &'a PreparedVisualLayers,
-) -> (Option<usize>, Vec<(usize, &'a TimedOverlayLayer)>) {
+) -> (Option<usize>, Option<(usize, u32, u32)>, Vec<(usize, &'a TimedOverlayLayer)>) {
     let mut next_input: usize = start_input_idx;
     let banner_idx = if let Some(banner_path) = &layers.banner_png {
         cmd.args(["-loop", "1"]).arg("-i").arg(banner_path);
         let idx = next_input;
         next_input += 1;
         Some(idx)
+    } else {
+        None
+    };
+    let poster_idx = if let Some((poster_path, vx, vy)) = &layers.poster_png {
+        cmd.args(["-loop", "1"]).arg("-i").arg(poster_path);
+        let idx = next_input;
+        next_input += 1;
+        Some((idx, *vx, *vy))
     } else {
         None
     };
@@ -899,7 +914,7 @@ fn attach_visual_layer_inputs<'a>(
         next_input += 1;
         overlay_inputs.push((idx, layer));
     }
-    (banner_idx, overlay_inputs)
+    (banner_idx, poster_idx, overlay_inputs)
 }
 
 struct GifskiProgress<'a, F: Fn(ExportEvent) + Sync> {
@@ -980,7 +995,7 @@ fn run_gifski_export(
     let mut cmd = crate::platform::tool_command("ffmpeg");
     cmd.args(["-v", "error", "-nostdin"]);
     let (slices, next_in) = attach_anim_source_inputs(&mut cmd, req, clip_duration, fps);
-    let (banner_idx, overlay_inputs) = attach_visual_layer_inputs(&mut cmd, next_in, layers);
+    let (banner_idx, poster_idx, overlay_inputs) = attach_visual_layer_inputs(&mut cmd, next_in, layers);
     let graph = build_anim_video_graph(
         req,
         &slices,
@@ -989,6 +1004,7 @@ fn run_gifski_export(
         alpha_crop,
         layers,
         banner_idx,
+        poster_idx,
         &overlay_inputs,
     );
     cmd.args([
@@ -1181,7 +1197,7 @@ fn build_ffmpeg_anim_command(
         "pipe:1",
     ]);
     let (slices, next_in) = attach_anim_source_inputs(&mut cmd, req, clip_duration, fps);
-    let (banner_idx, overlay_inputs) = attach_visual_layer_inputs(&mut cmd, next_in, layers);
+    let (banner_idx, poster_idx, overlay_inputs) = attach_visual_layer_inputs(&mut cmd, next_in, layers);
     let base_graph = build_anim_video_graph(
         req,
         &slices,
@@ -1190,6 +1206,7 @@ fn build_ffmpeg_anim_command(
         alpha_crop,
         layers,
         banner_idx,
+        poster_idx,
         &overlay_inputs,
     );
     let adv = &req.advanced;

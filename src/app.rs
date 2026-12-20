@@ -35,6 +35,9 @@ use crate::combine::{
 use crate::effects::{
     apply_pixel_effects_preview, evaluate_effects_preview, EffectKind, VideoEffect,
 };
+use crate::image_export::{
+    start_still_image_export, StillImageAdvancedSettings, StillImageExportRequest, StillImageFormat,
+};
 use crate::export::{
     compute_bitrate_budget, compute_output_duration_with_speed_regions, compute_target_video_size,
     encoder_crf_max, encoder_supports_crf, encoder_supports_lossless, format_file_size,
@@ -152,6 +155,7 @@ enum SideTab {
 enum ExportKind {
     Video,
     AnimatedImage,
+    StillImage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -551,6 +555,8 @@ pub struct ClipatronApp {
     caption: CaptionConfig,
     caption_preview_key: Option<u64>,
     caption_banner_texture: Option<TextureHandle>,
+    caption_poster_texture: Option<TextureHandle>,
+    caption_poster_layout: Option<(u32, u32, u32, u32, u32, u32)>,
     caption_preview_texture: Option<TextureHandle>,
     caption_preview_mode: CaptionMode,
     caption_preview_font_px: f32,
@@ -566,6 +572,13 @@ pub struct ClipatronApp {
     anim_format: AnimFormat,
     anim_quality: QualityPreset,
     anim_advanced: AnimAdvancedSettings,
+    still_format: StillImageFormat,
+    still_quality: QualityPreset,
+    still_advanced: StillImageAdvancedSettings,
+    still_use_current_time: bool,
+    still_time_input: String,
+    still_time_secs: f64,
+    still_time_valid: bool,
     export_speed_input: String,
     export_resolution: ResolutionPreset,
     export_aspect_ratio: AspectRatioMode,
@@ -830,6 +843,8 @@ impl ClipatronApp {
             caption: CaptionConfig::default(),
             caption_preview_key: None,
             caption_banner_texture: None,
+            caption_poster_texture: None,
+            caption_poster_layout: None,
             caption_preview_texture: None,
             caption_preview_mode: CaptionMode::Off,
             caption_preview_font_px: 0.0,
@@ -843,6 +858,16 @@ impl ClipatronApp {
             anim_format: default_anim_format,
             anim_quality: default_anim_quality,
             anim_advanced: default_anim_advanced,
+            still_format: StillImageFormat::Png,
+            still_quality: QualityPreset::High,
+            still_advanced: StillImageAdvancedSettings::from_preset(
+                StillImageFormat::Png,
+                QualityPreset::High,
+            ),
+            still_use_current_time: true,
+            still_time_input: "00:00.000".to_string(),
+            still_time_secs: 0.0,
+            still_time_valid: true,
             export_speed_input: "1.0".to_string(),
             export_resolution: ResolutionPreset::Original,
             export_aspect_ratio: AspectRatioMode::Original,
@@ -2425,11 +2450,18 @@ impl ClipatronApp {
         }
         if self.export_web_optimize
             && (self.export_kind == ExportKind::AnimatedImage
+                || self.export_kind == ExportKind::StillImage
                 || self.export_codec != CodecPreset::Ffv1)
             && self.parsed_target_mb().is_none()
         {
             self.banner = BannerState::Error(
                 "Target file size must be a valid number in MB (e.g. 8.0).".to_string(),
+            );
+            return;
+        }
+        if self.export_kind == ExportKind::StillImage && !self.still_use_current_time && !self.still_time_valid {
+            self.banner = BannerState::Error(
+                "Image frame timestamp must be a valid time (MM:SS.mmm or seconds).".to_string(),
             );
             return;
         }
@@ -2458,6 +2490,14 @@ impl ClipatronApp {
                     ext,
                     format!("Export {}", self.anim_format.label()),
                     format!("{} Image", self.anim_format.short_name()),
+                )
+            }
+            ExportKind::StillImage => {
+                let ext = self.still_format.extension().to_string();
+                (
+                    ext,
+                    format!("Export {} Image", self.still_format.label()),
+                    format!("{} Image", self.still_format.label()),
                 )
             }
         };
@@ -2521,6 +2561,15 @@ impl ClipatronApp {
             })
             .take(40)
             .collect();
+        if self.export_kind == ExportKind::StillImage {
+            let t = if self.still_use_current_time {
+                self.player.position_secs()
+            } else {
+                self.still_time_secs
+            };
+            let t_tag = format_timestamp(t, false).replace(':', "-");
+            return format!("{safe_stem}_frame_{t_tag}.{ext}");
+        }
         let start_tag = format_timestamp(self.trim_start_secs, false).replace(':', "-");
         let end_tag = format_timestamp(self.trim_end_secs, false).replace(':', "-");
         format!("{safe_stem}_[{start_tag}_{end_tag}].{ext}")
@@ -2535,6 +2584,7 @@ impl ClipatronApp {
             ExportKind::Video if !self.export_include_video => self.export_audio_only_ext.as_str(),
             ExportKind::Video => self.export_codec.extension(),
             ExportKind::AnimatedImage => self.anim_format.extension(),
+            ExportKind::StillImage => self.still_format.extension(),
         };
         if output_path.extension().is_none() {
             output_path.set_extension(expected_ext);
@@ -2641,6 +2691,53 @@ impl ClipatronApp {
                     request,
                     self.available_encoders.clone(),
                     work_dir,
+                    ctx.clone(),
+                ));
+            }
+            ExportKind::StillImage => {
+                let target_t = if self.still_use_current_time {
+                    if self.scrubbing {
+                        self.scrub_value
+                    } else {
+                        self.player.position_secs()
+                    }
+                } else {
+                    let dur = self.player.duration_secs().max(0.0);
+                    let clamped = self.still_time_secs.clamp(0.0, dur);
+                    self.player.seek_to(clamped, ctx);
+                    clamped
+                };
+                let request = StillImageExportRequest {
+                    media,
+                    segments: self.segments.clone(),
+                    timestamp_secs: target_t,
+                    trim_start_secs: self.trim_start_secs,
+                    trim_end_secs: self.trim_end_secs,
+                    output_path,
+                    format: self.still_format,
+                    resolution: self.export_resolution,
+                    aspect_ratio: self.export_aspect_ratio,
+                    custom_aspect,
+                    aspect_fit: self.export_aspect_fit,
+                    custom_width,
+                    custom_height,
+                    advanced: self.still_advanced.clone(),
+                    web_optimize: self.export_web_optimize,
+                    target_size_mb: self.parsed_target_mb().unwrap_or(8.0),
+                    target_size_allow_resize: self.export_allow_resize,
+                    subtitle_track_index: self.player.selected_subtitle_track(),
+                    caption: self.caption.clone(),
+                    overlays: if self.images_enabled {
+                        self.overlays.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    effects: self.effects.clone(),
+                    work_dir,
+                };
+                self.active_export = Some(start_still_image_export(
+                    request,
+                    self.available_encoders.clone(),
                     ctx.clone(),
                 ));
             }
@@ -3180,6 +3277,8 @@ impl ClipatronApp {
         if !self.caption.is_active() {
             self.caption_preview_key = None;
             self.caption_banner_texture = None;
+            self.caption_poster_texture = None;
+            self.caption_poster_layout = None;
             self.caption_preview_texture = None;
             self.caption_preview_mode = CaptionMode::Off;
             self.caption_floating_boxes.clear();
@@ -3243,6 +3342,35 @@ impl ClipatronApp {
                 self.caption_banner_texture = None;
             }
 
+            if let Some(poster) = rendered.poster {
+                let pw = poster.image.width();
+                let ph = poster.image.height();
+                self.caption_poster_layout =
+                    Some((pw, ph, poster.vid_x, poster.vid_y, poster.vid_w, poster.vid_h));
+                let mut raw = poster.image.as_raw().clone();
+                if global_post_fx.has_pixel_fx() {
+                    let processed =
+                        apply_pixel_effects_preview(&raw, pw as usize, ph as usize, &global_post_fx);
+                    if processed.len() == raw.len() {
+                        raw = processed;
+                    }
+                }
+                let img = ColorImage::from_rgba_unmultiplied([pw as usize, ph as usize], &raw);
+                match &mut self.caption_poster_texture {
+                    Some(tex) => tex.set(img, TextureOptions::LINEAR),
+                    None => {
+                        self.caption_poster_texture = Some(ctx.load_texture(
+                            "live_caption_poster_preview",
+                            img,
+                            TextureOptions::LINEAR,
+                        ));
+                    }
+                }
+            } else {
+                self.caption_poster_texture = None;
+                self.caption_poster_layout = None;
+            }
+
             if let Some(on_vid) = rendered.on_video {
                 let w = on_vid.width() as usize;
                 let h = on_vid.height() as usize;
@@ -3293,6 +3421,8 @@ impl ClipatronApp {
             self.caption_preview_key = Some(key);
         } else {
             self.caption_banner_texture = None;
+            self.caption_poster_texture = None;
+            self.caption_poster_layout = None;
             self.caption_preview_texture = None;
             self.caption_preview_mode = CaptionMode::Off;
             self.caption_floating_boxes.clear();
@@ -6017,11 +6147,12 @@ impl ClipatronApp {
                             ui.label(theme::section_heading("EXPORT SETTINGS"));
                             ui.add_space(6.0);
 
-                            // Output kind switcher: Video | Animated Image (GIF / WebP / AVIF / APNG)
+                            // Output kind switcher: Video | Animated Image | Still Image
                             ui.add_enabled_ui(!exporting, |ui| {
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     let is_vid = self.export_kind == ExportKind::Video;
                                     let is_anim = self.export_kind == ExportKind::AnimatedImage;
+                                    let is_img = self.export_kind == ExportKind::StillImage;
                                     if ui
                                         .selectable_label(is_vid, RichText::new("Video").strong())
                                         .clicked()
@@ -6037,11 +6168,29 @@ impl ClipatronApp {
                                     {
                                         self.export_kind = ExportKind::AnimatedImage;
                                     }
+                                    if ui
+                                        .selectable_label(is_img, RichText::new("Image").strong())
+                                        .on_hover_text(
+                                            "Export a single frame at the current (or custom) timestamp as PNG, WebP, AVIF, or JPEG with all modifications",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.export_kind = ExportKind::StillImage;
+                                        if self.still_use_current_time && self.player.has_media() {
+                                            let p = self.player.position_secs();
+                                            self.still_time_secs = p;
+                                            self.still_time_input = format_timestamp(p, true);
+                                            self.still_time_valid = true;
+                                        }
+                                    }
                                 });
                                 ui.add_space(6.0);
 
                                 if self.export_kind == ExportKind::AnimatedImage {
                                     self.render_anim_export_controls(ui);
+                                }
+                                if self.export_kind == ExportKind::StillImage {
+                                    self.render_still_image_export_controls(ui, ctx);
                                 }
 
                                 if self.export_kind == ExportKind::Video {
@@ -6392,7 +6541,8 @@ impl ClipatronApp {
 
                                 ui.add_space(6.0);
 
-                                // Speed multiplier (shared by Video and Animated Image; previews live)
+                                // Speed multiplier & Output FPS (only for Video and Animated Image)
+                                if self.export_kind != ExportKind::StillImage {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.add_sized([74.0, 22.0], egui::Label::new("Speed"));
                                     let speed_ok = self.parsed_speed().is_some();
@@ -6484,6 +6634,7 @@ impl ClipatronApp {
                                         self.side_tab = SideTab::Effects;
                                     }
                                 });
+                                } // end non-StillImage speed/FPS controls
 
                                 ui.add_space(6.0);
 
@@ -6724,6 +6875,8 @@ impl ClipatronApp {
                                 self.external_audios.iter().filter(|e| e.enabled).count();
                             let audio_desc = if self.export_kind == ExportKind::AnimatedImage {
                                 "None (animated image)".to_string()
+                            } else if self.export_kind == ExportKind::StillImage {
+                                "None (still image)".to_string()
                             } else if active_ext_count > 0 {
                                 if self.mute_video_audio {
                                     format!("{active_ext_count} external track(s) (original muted)")
@@ -6851,21 +7004,31 @@ impl ClipatronApp {
                                     ExportKind::AnimatedImage => {
                                         self.anim_format.is_available(&self.available_encoders)
                                     }
+                                    ExportKind::StillImage => {
+                                        self.still_format.is_available(&self.available_encoders)
+                                    }
                                 };
                                 let can_export = has_media
                                     && !self.is_loading()
                                     && self.save_dialog_rx.is_none()
-                                    && self.trim_start_valid
-                                    && self.trim_end_valid
-                                    && self.trim_end_secs > self.trim_start_secs + 0.05
-                                    && self.parsed_speed().is_some()
                                     && self.custom_aspect_is_valid()
-                                    && format_available;
+                                    && format_available
+                                    && if self.export_kind == ExportKind::StillImage {
+                                        self.still_use_current_time || self.still_time_valid
+                                    } else {
+                                        self.trim_start_valid
+                                            && self.trim_end_valid
+                                            && self.trim_end_secs > self.trim_start_secs + 0.05
+                                            && self.parsed_speed().is_some()
+                                    };
 
                                 let btn_label = match self.export_kind {
                                     ExportKind::Video => "Export Video...".to_string(),
                                     ExportKind::AnimatedImage => {
                                         format!("Export {}...", self.anim_format.short_name())
+                                    }
+                                    ExportKind::StillImage => {
+                                        format!("Export {}...", self.still_format.label())
                                     }
                                 };
 
@@ -10126,6 +10289,224 @@ impl ClipatronApp {
         });
     }
 
+    fn render_still_image_export_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        // Format selector: PNG | WebP | AVIF | JPEG
+        ui.horizontal_wrapped(|ui| {
+            ui.add_sized([74.0, 22.0], egui::Label::new("Format"));
+            for fmt in StillImageFormat::ALL {
+                let avail = fmt.is_available(&self.available_encoders);
+                ui.add_enabled_ui(avail, |ui| {
+                    if ui
+                        .selectable_label(self.still_format == fmt, fmt.label())
+                        .clicked()
+                    {
+                        self.still_format = fmt;
+                        self.still_advanced.apply_preset(fmt, self.still_quality);
+                    }
+                });
+            }
+        });
+
+        ui.add_space(4.0);
+
+        // Quality selector (same presets as Video / Animated Image)
+        ui.horizontal(|ui| {
+            ui.add_sized([74.0, 22.0], egui::Label::new("Quality"));
+            egui::ComboBox::from_id_salt("still_quality_combo")
+                .width(ui.available_width())
+                .selected_text(self.still_quality.label())
+                .show_ui(ui, |ui| {
+                    for preset in QualityPreset::ALL {
+                        let resp = ui.selectable_value(
+                            &mut self.still_quality,
+                            preset,
+                            preset.label(),
+                        );
+                        if resp.clicked() {
+                            self.still_advanced
+                                .apply_preset(self.still_format, self.still_quality);
+                        }
+                    }
+                });
+        });
+
+        ui.add_space(4.0);
+        theme::well_frame().show(ui, |ui| {
+            ui.label(
+                RichText::new(
+                    self.still_advanced
+                        .summary(self.still_format, &self.available_encoders),
+                )
+                .monospace()
+                .size(11.0)
+                .color(theme::TEXT_SECONDARY),
+            );
+        });
+
+        ui.add_space(6.0);
+
+        // Frame Timestamp selector: current timeline playhead OR custom timestamp (auto-seeks!)
+        theme::well_frame().show(ui, |ui| {
+            let cur_pos = self.player.position_secs();
+            let fps = self.player.media_info().map(|m| m.fps).unwrap_or(30.0);
+            let cur_frame = (cur_pos * fps).round() as u64;
+            ui.horizontal_wrapped(|ui| {
+                let cb = ui
+                    .checkbox(&mut self.still_use_current_time, "Use current timeline position")
+                    .on_hover_text(
+                        "Checked: exports the frame at the current playhead.\nUnchecked: specify an exact timestamp and seek the timeline to it.",
+                    );
+                if cb.changed() && !self.still_use_current_time {
+                    self.still_time_secs = cur_pos;
+                    self.still_time_input = format_timestamp(cur_pos, true);
+                    self.still_time_valid = true;
+                }
+            });
+            if self.still_use_current_time {
+                ui.label(
+                    RichText::new(format!(
+                        "Frame: {}  (f{})",
+                        format_timestamp(cur_pos, true),
+                        cur_frame
+                    ))
+                    .monospace()
+                    .size(11.0)
+                    .color(theme::CYAN_BRIGHT),
+                );
+            } else {
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Time");
+                    let mut edit = egui::TextEdit::singleline(&mut self.still_time_input)
+                        .desired_width(88.0)
+                        .font(egui::TextStyle::Monospace)
+                        .hint_text("00:00.000");
+                    if !self.still_time_valid {
+                        edit = edit.text_color(theme::CRIMSON);
+                    }
+                    let resp = ui.add(edit).on_hover_text(
+                        "Timestamp to capture (MM:SS.mmm, HH:MM:SS.mmm, or seconds). Pressing Enter seeks the preview directly to this frame.",
+                    );
+                    let mut should_seek = false;
+                    if resp.changed() {
+                        if let Ok(v) = parse_timestamp(self.still_time_input.trim()) {
+                            let dur = self.player.duration_secs().max(0.0);
+                            self.still_time_secs = v.clamp(0.0, dur);
+                            self.still_time_valid = true;
+                        } else {
+                            self.still_time_valid = false;
+                        }
+                    }
+                    if resp.lost_focus() && self.still_time_valid {
+                        self.still_time_input = format_timestamp(self.still_time_secs, true);
+                        should_seek = true;
+                    }
+                    if ui
+                        .small_button("Now")
+                        .on_hover_text("Copy current playhead timestamp")
+                        .clicked()
+                    {
+                        self.still_time_secs = cur_pos;
+                        self.still_time_input = format_timestamp(cur_pos, true);
+                        self.still_time_valid = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            self.still_time_valid && self.player.has_media(),
+                            egui::Button::new("Seek").small(),
+                        )
+                        .on_hover_text("Seek timeline to this exact timestamp to preview the exported frame")
+                        .clicked()
+                    {
+                        should_seek = true;
+                    }
+                    if should_seek && self.player.has_media() {
+                        self.player.seek_to(self.still_time_secs, ctx);
+                    }
+                });
+            }
+        });
+
+        ui.add_space(4.0);
+
+        // Format-specific Advanced Settings
+        egui::CollapsingHeader::new("Advanced Settings")
+            .id_salt("still_img_advanced_hdr")
+            .default_open(false)
+            .show(ui, |ui| {
+                match self.still_format {
+                    StillImageFormat::Png => {
+                        ui.horizontal(|ui| {
+                            ui.add_sized([86.0, 20.0], egui::Label::new("Compression"));
+                            ui.add(
+                                egui::Slider::new(&mut self.still_advanced.png_compression, 0..=9)
+                                    .text(""),
+                            );
+                        });
+                    }
+                    StillImageFormat::WebP => {
+                        ui.checkbox(&mut self.still_advanced.webp_lossless, "Lossless WebP");
+                        ui.add_enabled_ui(!self.still_advanced.webp_lossless, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add_sized([86.0, 20.0], egui::Label::new("Quality"));
+                                ui.add(
+                                    egui::Slider::new(&mut self.still_advanced.webp_quality, 1..=100)
+                                        .suffix("%"),
+                                );
+                            });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add_sized([86.0, 20.0], egui::Label::new("Effort"));
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.still_advanced.webp_compression_level,
+                                    0..=6,
+                                ),
+                            );
+                        });
+                    }
+                    StillImageFormat::Avif => {
+                        ui.checkbox(&mut self.still_advanced.avif_lossless, "Lossless AVIF");
+                        ui.add_enabled_ui(!self.still_advanced.avif_lossless, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add_sized([86.0, 20.0], egui::Label::new("CRF"));
+                                ui.add(
+                                    egui::Slider::new(&mut self.still_advanced.avif_crf, 0..=63),
+                                );
+                            });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add_sized([86.0, 20.0], egui::Label::new("Speed"));
+                            ui.add(
+                                egui::Slider::new(&mut self.still_advanced.avif_speed, 0..=8),
+                            );
+                        });
+                    }
+                    StillImageFormat::Jpg => {
+                        ui.horizontal(|ui| {
+                            ui.add_sized([86.0, 20.0], egui::Label::new("Quality"));
+                            ui.add(
+                                egui::Slider::new(&mut self.still_advanced.jpg_quality, 1..=100)
+                                    .suffix("%"),
+                            );
+                        });
+                    }
+                }
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new("Extra FFmpeg args")
+                        .size(11.0)
+                        .color(Color32::from_rgb(154, 163, 178)),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.still_advanced.extra_args)
+                        .desired_width(ui.available_width())
+                        .font(egui::TextStyle::Monospace)
+                        .hint_text("e.g. -color_primaries bt709"),
+                );
+            });
+    }
+
     fn render_anim_export_controls(&mut self, ui: &mut egui::Ui) {
         let prev_fmt = self.anim_format;
         let prev_q = self.anim_quality;
@@ -10545,15 +10926,16 @@ impl ClipatronApp {
             });
             ui.add_space(6.0);
 
-            // Simultaneous text type toggles: Above Video | Top / Bottom | Free Floating (enable any combination!)
+            // Simultaneous text type toggles: Above Video | Top / Bottom | Free Floating | Demotivational
             let mut above_on = self.caption.is_above_enabled();
             let mut top_bot_on = self.caption.is_top_bottom_enabled();
             let mut free_on = self.caption.is_free_enabled();
+            let mut poster_on = self.caption.is_poster_enabled();
 
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .toggle_value(&mut above_on, RichText::new("Above Video").size(11.0))
-                    .on_hover_text("Add a caption banner above the video (can be combined with On-Video text)")
+                    .on_hover_text("Add a caption banner above the video (can be combined with other text modes)")
                     .changed()
                 {
                     if self.caption.mode == CaptionMode::Off && above_on {
@@ -10561,7 +10943,7 @@ impl ClipatronApp {
                     }
                     self.caption.above_enabled = above_on;
                     if !above_on && self.caption.mode == CaptionMode::AboveContent {
-                        if top_bot_on || free_on {
+                        if top_bot_on || free_on || poster_on {
                             self.caption.mode = CaptionMode::OnContent;
                         } else {
                             self.caption.mode = CaptionMode::Off;
@@ -10570,7 +10952,7 @@ impl ClipatronApp {
                 }
                 if ui
                     .toggle_value(&mut top_bot_on, RichText::new("Top / Bottom").size(11.0))
-                    .on_hover_text("Classic top & bottom caption text on the video (can combine with Above Video & Free Floating)")
+                    .on_hover_text("Classic top & bottom caption text on the video (can combine with other text modes)")
                     .changed()
                 {
                     if self.caption.mode == CaptionMode::Off && top_bot_on {
@@ -10583,7 +10965,7 @@ impl ClipatronApp {
                             self.caption.free_position = true;
                         } else if above_on {
                             self.caption.mode = CaptionMode::AboveContent;
-                        } else {
+                        } else if !poster_on {
                             self.caption.mode = CaptionMode::Off;
                         }
                     }
@@ -10591,7 +10973,7 @@ impl ClipatronApp {
                 if ui
                     .toggle_value(&mut free_on, RichText::new("Free Floating").size(11.0))
                     .on_hover_text(
-                        "Place one or more text labels anywhere on the frame — drag to move, resize corners, or rotate (can combine with Above Video & Top/Bottom)",
+                        "Place one or more text labels anywhere on the frame — drag to move, resize corners, or rotate",
                     )
                     .changed()
                 {
@@ -10608,9 +10990,27 @@ impl ClipatronApp {
                             self.caption.free_position = false;
                         } else if above_on {
                             self.caption.mode = CaptionMode::AboveContent;
-                        } else {
+                        } else if !poster_on {
                             self.caption.mode = CaptionMode::Off;
                         }
+                    }
+                }
+                if ui
+                    .toggle_value(&mut poster_on, RichText::new("Demotivational").size(11.0))
+                    .on_hover_text(
+                        "Classic demotivational poster frame: centers the clip in a black matte with a crisp white border and Title + Subtitle underneath",
+                    )
+                    .changed()
+                {
+                    // Preserve explicit states of any other currently active text layers
+                    self.caption.above_enabled = above_on;
+                    self.caption.top_bottom_enabled = top_bot_on;
+                    self.caption.free_enabled = free_on;
+                    self.caption.poster_enabled = poster_on;
+                    if poster_on && self.caption.mode == CaptionMode::Off {
+                        self.caption.mode = CaptionMode::OnContent;
+                    } else if !poster_on && !above_on && !top_bot_on && !free_on {
+                        self.caption.mode = CaptionMode::Off;
                     }
                 }
             });
@@ -10619,7 +11019,7 @@ impl ClipatronApp {
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(
-                        "Text overlay is OFF. Click ON above or toggle any combination of 'Above Video', 'Top / Bottom', and 'Free Floating'.",
+                        "Text overlay is OFF. Click ON above or toggle any combination of 'Above Video', 'Top / Bottom', 'Free Floating', and 'Demotivational'.",
                     )
                     .size(11.5)
                     .color(Color32::from_rgb(138, 146, 162)),
@@ -11601,6 +12001,136 @@ impl ClipatronApp {
                                 .color(theme::TEXT_MUTED),
                         );
                     }
+                });
+            }
+
+            // 4) Demotivational Poster Frame section
+            if self.caption.is_poster_enabled() {
+                ui.add_space(6.0);
+                theme::well_frame().show(ui, |ui| {
+                    ui.label(
+                        RichText::new("DEMOTIVATIONAL POSTER")
+                            .monospace()
+                            .strong()
+                            .size(10.5)
+                            .color(theme::AMBER),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Title").size(11.0).strong());
+                        egui::color_picker::color_edit_button_srgb(
+                            ui,
+                            &mut self.caption.poster_title_color,
+                        );
+                        ui.label("Size");
+                        ui.add(
+                            egui::DragValue::new(&mut self.caption.poster_title_scale)
+                                .range(0.1..=10.0)
+                                .speed(0.05)
+                                .suffix("×")
+                                .max_decimals(2),
+                        );
+                    });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.caption.poster_title)
+                            .desired_width(ui.available_width())
+                            .hint_text("MOTIVATION"),
+                    );
+                    render_text_block_style_controls(
+                        ui,
+                        "poster_title_style",
+                        &mut self.caption.poster_title_style,
+                        &mut self.caption.font,
+                        &mut self.caption.emoji_style,
+                        &mut self.font_filter,
+                        &sys_fonts_snapshot,
+                        font_picker_busy,
+                        &mut scan_fonts_clicked,
+                        &mut pick_custom_font_clicked,
+                    );
+
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Subtitle").size(11.0).strong());
+                        egui::color_picker::color_edit_button_srgb(
+                            ui,
+                            &mut self.caption.poster_subtitle_color,
+                        );
+                        ui.label("Size");
+                        ui.add(
+                            egui::DragValue::new(&mut self.caption.poster_subtitle_scale)
+                                .range(0.1..=10.0)
+                                .speed(0.05)
+                                .suffix("×")
+                                .max_decimals(2),
+                        );
+                    });
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.caption.poster_subtitle)
+                            .desired_rows(2)
+                            .desired_width(ui.available_width())
+                            .hint_text("If you want to generate memes, you must first try."),
+                    );
+                    render_text_block_style_controls(
+                        ui,
+                        "poster_subtitle_style",
+                        &mut self.caption.poster_subtitle_style,
+                        &mut self.caption.font,
+                        &mut self.caption.emoji_style,
+                        &mut self.font_filter,
+                        &sys_fonts_snapshot,
+                        font_picker_busy,
+                        &mut scan_fonts_clicked,
+                        &mut pick_custom_font_clicked,
+                    );
+
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Matte");
+                        egui::color_picker::color_edit_button_srgb(
+                            ui,
+                            &mut self.caption.poster_bg_color,
+                        );
+                        ui.label("Border");
+                        egui::color_picker::color_edit_button_srgb(
+                            ui,
+                            &mut self.caption.poster_border_color,
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut self.caption.poster_border_px)
+                                .range(0.0..=32.0)
+                                .speed(0.2)
+                                .suffix("px")
+                                .max_decimals(1),
+                        )
+                        .on_hover_text("Border thickness (0 = hidden)");
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Inner Gap");
+                        ui.add(
+                            egui::DragValue::new(&mut self.caption.poster_gap_px)
+                                .range(0.0..=40.0)
+                                .speed(0.25)
+                                .suffix("px")
+                                .max_decimals(1),
+                        )
+                        .on_hover_text("Dark gap between the video and the border line");
+                        ui.label("Padding");
+                        let mut pad_pct = self.caption.poster_pad_pct * 100.0;
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut pad_pct)
+                                    .range(3.0..=45.0)
+                                    .speed(0.5)
+                                    .suffix("%")
+                                    .max_decimals(0),
+                            )
+                            .on_hover_text("Outer matte padding around the video")
+                            .changed()
+                        {
+                            self.caption.poster_pad_pct = (pad_pct / 100.0).clamp(0.03, 0.45);
+                        }
+                    });
                 });
             }
 
@@ -16533,6 +17063,36 @@ impl ClipatronApp {
                 if let Some((raw_tex_id, tex_size)) = player_tex_info {
                     let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
 
+                    // Compute content host rect (full inner_rect, or the inner window of the Demotivational poster!)
+                    let (content_host_rect, poster_bg): (egui::Rect, Option<(egui::TextureId, egui::Rect)>) =
+                        if let (Some(p_tex), Some((pw, ph, vx, vy, vw, vh))) = (
+                            self.caption_poster_texture.as_ref(),
+                            self.caption_poster_layout,
+                        ) {
+                            let pw_f = (pw.max(2)) as f32;
+                            let ph_f = (ph.max(2)) as f32;
+                            let scale = (inner_rect.width() / pw_f).min(inner_rect.height() / ph_f);
+                            let poster_rect = egui::Rect::from_center_size(
+                                inner_rect.center(),
+                                Vec2::new(pw_f * scale, ph_f * scale),
+                            );
+                            let host = egui::Rect::from_min_size(
+                                egui::pos2(
+                                    poster_rect.left() + vx as f32 * scale,
+                                    poster_rect.top() + vy as f32 * scale,
+                                ),
+                                Vec2::new(vw as f32 * scale, vh as f32 * scale),
+                            );
+                            (host, Some((p_tex.id(), poster_rect)))
+                        } else {
+                            (inner_rect, None)
+                        };
+
+                    // 0. Paint optional Demotivational poster matte/border/text behind the inner video
+                    if let Some((p_id, p_rect)) = poster_bg {
+                        painter.image(p_id, p_rect, uv, Color32::WHITE);
+                    }
+
                     // Compute vid_rect (and optional simultaneous caption banner rect: Above / Below / Left / Right)
                     let (vid_rect, above_banner): (egui::Rect, Option<(egui::TextureId, egui::Rect)>) =
                         if let Some(cap_tex) = self.caption_banner_texture.as_ref() {
@@ -16543,13 +17103,13 @@ impl ClipatronApp {
                                 | crate::caption::BannerPosition::Below => {
                                     let total_w = tex_size.x.max(1.0);
                                     let total_h = tex_size.y + cap_size.y;
-                                    let scale = (inner_rect.width() / total_w)
-                                        .min(inner_rect.height() / total_h);
+                                    let scale = (content_host_rect.width() / total_w)
+                                        .min(content_host_rect.height() / total_h);
                                     let disp_w = total_w * scale;
                                     let disp_cap_h = cap_size.y * scale;
                                     let disp_vid_h = tex_size.y * scale;
                                     let combined = egui::Rect::from_center_size(
-                                        inner_rect.center(),
+                                        content_host_rect.center(),
                                         Vec2::new(disp_w, disp_cap_h + disp_vid_h),
                                     );
                                     if pos == crate::caption::BannerPosition::Above {
@@ -16578,13 +17138,13 @@ impl ClipatronApp {
                                 | crate::caption::BannerPosition::Right => {
                                     let total_w = tex_size.x + cap_size.x;
                                     let total_h = tex_size.y.max(1.0);
-                                    let scale = (inner_rect.width() / total_w)
-                                        .min(inner_rect.height() / total_h);
+                                    let scale = (content_host_rect.width() / total_w)
+                                        .min(content_host_rect.height() / total_h);
                                     let disp_cap_w = cap_size.x * scale;
                                     let disp_vid_w = tex_size.x * scale;
                                     let disp_h = total_h * scale;
                                     let combined = egui::Rect::from_center_size(
-                                        inner_rect.center(),
+                                        content_host_rect.center(),
                                         Vec2::new(disp_cap_w + disp_vid_w, disp_h),
                                     );
                                     if pos == crate::caption::BannerPosition::Left {
@@ -16611,11 +17171,11 @@ impl ClipatronApp {
                                 }
                             }
                         } else {
-                            let scale = (inner_rect.width() / tex_size.x)
-                                .min(inner_rect.height() / tex_size.y);
+                            let scale = (content_host_rect.width() / tex_size.x)
+                                .min(content_host_rect.height() / tex_size.y);
                             let display_size = tex_size * scale;
                             let v_rect = egui::Rect::from_center_size(
-                                inner_rect.center(),
+                                content_host_rect.center(),
                                 display_size,
                             );
                             (v_rect, None)
@@ -22901,6 +23461,12 @@ impl ClipatronApp {
             effects: self.effects.clone(),
             caption: self.caption.clone(),
             export_mode_animated: self.export_kind == ExportKind::AnimatedImage,
+            export_mode_still_image: self.export_kind == ExportKind::StillImage,
+            export_still_format: self.still_format,
+            export_still_quality: self.still_quality,
+            export_still_advanced: self.still_advanced.clone(),
+            export_still_use_current_time: self.still_use_current_time,
+            export_still_time_secs: self.still_time_secs,
             export_include_video: self.export_include_video,
             export_audio_only_ext: self.export_audio_only_ext.clone(),
             export_codec: self.export_codec,
@@ -23104,11 +23670,20 @@ impl ClipatronApp {
             + 1;
         self.selected_free_text_id = 0;
 
-        self.export_kind = if state.export_mode_animated {
+        self.export_kind = if state.export_mode_still_image {
+            ExportKind::StillImage
+        } else if state.export_mode_animated {
             ExportKind::AnimatedImage
         } else {
             ExportKind::Video
         };
+        self.still_format = state.export_still_format;
+        self.still_quality = state.export_still_quality;
+        self.still_advanced = state.export_still_advanced;
+        self.still_use_current_time = state.export_still_use_current_time;
+        self.still_time_secs = state.export_still_time_secs.max(0.0);
+        self.still_time_input = format_timestamp(self.still_time_secs, true);
+        self.still_time_valid = true;
         self.export_include_video = state.export_include_video;
         self.export_audio_only_ext = state.export_audio_only_ext;
         self.export_codec = state.export_codec;
@@ -23523,6 +24098,8 @@ impl ClipatronApp {
         self.caption = CaptionConfig::default();
         self.caption_preview_key = None;
         self.caption_banner_texture = None;
+        self.caption_poster_texture = None;
+        self.caption_poster_layout = None;
         self.caption_preview_texture = None;
         self.caption_floating_boxes.clear();
         self.selected_free_text_id = 0;

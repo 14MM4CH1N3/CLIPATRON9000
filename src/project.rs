@@ -11,7 +11,16 @@ use crate::export::{
     AdvancedExportSettings, AspectFitMode, AspectRatioMode, CodecPreset, ExternalAudioConfig,
     QualityPreset, ResolutionPreset, SourceAudioSettings, SpeedRegion,
 };
+use crate::image_export::{StillImageAdvancedSettings, StillImageFormat};
 use crate::overlay::{OverlayKeyframe, OverlayTransformEffect};
+
+fn default_still_format() -> StillImageFormat {
+    StillImageFormat::Png
+}
+
+fn default_quality_high() -> QualityPreset {
+    QualityPreset::High
+}
 
 fn default_true() -> bool {
     true
@@ -125,6 +134,18 @@ pub struct ProjectState {
 
     // Export settings
     pub export_mode_animated: bool,
+    #[serde(default)]
+    pub export_mode_still_image: bool,
+    #[serde(default = "default_still_format")]
+    pub export_still_format: StillImageFormat,
+    #[serde(default = "default_quality_high")]
+    pub export_still_quality: QualityPreset,
+    #[serde(default)]
+    pub export_still_advanced: StillImageAdvancedSettings,
+    #[serde(default = "default_true")]
+    pub export_still_use_current_time: bool,
+    #[serde(default)]
+    pub export_still_time_secs: f64,
     #[serde(default = "default_true")]
     pub export_include_video: bool,
     #[serde(default = "default_audio_ext")]
@@ -236,6 +257,12 @@ mod tests {
             effects: vec![VideoEffect::new(1, crate::effects::EffectKind::ZoomIn, 1.0, 4.0)],
             caption: CaptionConfig::default(),
             export_mode_animated: false,
+            export_mode_still_image: false,
+            export_still_format: StillImageFormat::Png,
+            export_still_quality: QualityPreset::High,
+            export_still_advanced: StillImageAdvancedSettings::default(),
+            export_still_use_current_time: true,
+            export_still_time_secs: 0.0,
             export_include_video: true,
             export_audio_only_ext: "mp3".to_string(),
             export_codec: CodecPreset::H264,

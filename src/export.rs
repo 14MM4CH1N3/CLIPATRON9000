@@ -1474,6 +1474,8 @@ pub(crate) struct PreparedVisualLayers {
     pub final_w: u32,
     pub final_h: u32,
     pub banner_png: Option<PathBuf>,
+    /// Optional Demotivational poster frame PNG + `(vid_x, vid_y)` placement of the inner video.
+    pub poster_png: Option<(PathBuf, u32, u32)>,
     pub overlay_layers: Vec<TimedOverlayLayer>,
 }
 
@@ -1515,6 +1517,7 @@ pub(crate) fn prepare_visual_layers_with_fps(
     let mut final_w = out_w;
     let mut final_h = out_h;
     let mut banner_png = None;
+    let mut poster_png = None;
     let mut on_video_text_img: Option<image::RgbaImage> = None;
     let mut timed_text_layers: Vec<crate::caption::TimedCaptionLayer> = Vec::new();
     let mut animated_text_layers: Vec<crate::caption::AnimatedCaptionLayer> = Vec::new();
@@ -1539,6 +1542,14 @@ pub(crate) fn prepare_visual_layers_with_fps(
                 let path = work_dir.join("caption_banner.png");
                 save_overlay_png(&banner, &path).map_err(ExportError::Message)?;
                 banner_png = Some(path);
+            }
+            if let Some(poster) = rendered.poster {
+                let _ = fs::create_dir_all(work_dir);
+                final_w = poster.image.width();
+                final_h = poster.image.height();
+                let path = work_dir.join("caption_poster.png");
+                save_overlay_png(&poster.image, &path).map_err(ExportError::Message)?;
+                poster_png = Some((path, poster.vid_x, poster.vid_y));
             }
             for layer in rendered.on_video_layers {
                 if layer.start_secs.is_none() && layer.end_secs.is_none() && on_video_text_img.is_none() {
@@ -1995,6 +2006,7 @@ pub(crate) fn prepare_visual_layers_with_fps(
         final_w,
         final_h,
         banner_png,
+        poster_png,
         overlay_layers,
     })
 }
@@ -2462,6 +2474,7 @@ fn run_export_sync(
             final_w: out_w,
             final_h: out_h,
             banner_png: None,
+            poster_png: None,
             overlay_layers: Vec::new(),
         }
     };
@@ -2656,6 +2669,15 @@ fn build_ffmpeg_command(
         let idx = next_input;
         next_input += 1;
         Some(idx)
+    } else {
+        None
+    };
+
+    let poster_idx = if let Some((poster_path, vx, vy)) = &layers.poster_png {
+        cmd.args(["-loop", "1"]).arg("-i").arg(poster_path);
+        let idx = next_input;
+        next_input += 1;
+        Some((idx, *vx, *vy))
     } else {
         None
     };
@@ -2863,7 +2885,7 @@ fn build_ffmpeg_command(
         .subtitle_track
         .and_then(|idx| sl0.seg.media.subtitle_tracks.get(idx));
     let has_bitmap_sub = selected_sub.is_some_and(|t| t.is_bitmap_subtitle());
-    let has_visual_layers = banner_idx.is_some() || !overlay_inputs.is_empty();
+    let has_visual_layers = banner_idx.is_some() || poster_idx.is_some() || !overlay_inputs.is_empty();
     let valid_video_audio = sl0
         .seg
         .audio_track
@@ -3145,6 +3167,14 @@ fn build_ffmpeg_command(
                     "[{ban_idx}:v]format=yuv420p[cap];{current_v}format=yuv420p[vb];{stack_expr}"
                 ));
                 current_v = "[vout]".to_string();
+            }
+
+            // 3b) Optional Demotivational poster frame wrapping the video + banner
+            if let Some((p_idx, vx, vy)) = poster_idx {
+                fc_parts.push(format!(
+                    "[{p_idx}:v]format=yuv420p[poster];{current_v}format=yuv420p[vinner];[poster][vinner]overlay=x={vx}:y={vy}:shortest=1[vposter]"
+                ));
+                current_v = "[vposter]".to_string();
             }
 
             // 3a) Post-composite FX (e.g. Nightmare Mode) applied OVER all overlays & text

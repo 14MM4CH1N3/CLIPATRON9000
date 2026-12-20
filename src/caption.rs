@@ -763,6 +763,50 @@ fn default_one() -> f32 {
     1.0
 }
 
+fn default_poster_border_color() -> [u8; 3] {
+    [255, 255, 255]
+}
+
+fn default_poster_title_color() -> [u8; 3] {
+    [255, 255, 255]
+}
+
+fn default_poster_subtitle_color() -> [u8; 3] {
+    [232, 232, 232]
+}
+
+fn default_poster_border_px() -> f32 {
+    3.0
+}
+
+fn default_poster_gap_px() -> f32 {
+    5.0
+}
+
+fn default_poster_pad_pct() -> f32 {
+    0.10
+}
+
+fn default_poster_title_style() -> TextBlockStyle {
+    TextBlockStyle {
+        font: Some(FontChoice::Builtin(BuiltinFont::ClassicSerif)),
+        emoji_style: None,
+        style: TextStyleFlags::default(),
+        uppercase: false,
+        text_align: TextAlign::Center,
+    }
+}
+
+fn default_poster_subtitle_style() -> TextBlockStyle {
+    TextBlockStyle {
+        font: Some(FontChoice::Builtin(BuiltinFont::ClassicSerif)),
+        emoji_style: None,
+        style: TextStyleFlags::default(),
+        uppercase: false,
+        text_align: TextAlign::Center,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FloatingTextItem {
     pub id: u64,
@@ -960,6 +1004,36 @@ pub struct CaptionConfig {
     pub above_outline: TextOutlineSettings,
     pub top_bottom_outline: TextOutlineSettings,
     pub free_primary_outline: TextOutlineSettings,
+    /// Demotivational poster frame mode: centers the video in a dark matte with a crisp border
+    /// and centered large Title + Subtitle underneath.
+    #[serde(default)]
+    pub poster_enabled: bool,
+    #[serde(default)]
+    pub poster_title: String,
+    #[serde(default)]
+    pub poster_subtitle: String,
+    #[serde(default)]
+    pub poster_bg_color: [u8; 3],
+    #[serde(default = "default_poster_border_color")]
+    pub poster_border_color: [u8; 3],
+    #[serde(default = "default_poster_title_color")]
+    pub poster_title_color: [u8; 3],
+    #[serde(default = "default_poster_subtitle_color")]
+    pub poster_subtitle_color: [u8; 3],
+    #[serde(default = "default_one")]
+    pub poster_title_scale: f32,
+    #[serde(default = "default_one")]
+    pub poster_subtitle_scale: f32,
+    #[serde(default = "default_poster_border_px")]
+    pub poster_border_px: f32,
+    #[serde(default = "default_poster_gap_px")]
+    pub poster_gap_px: f32,
+    #[serde(default = "default_poster_pad_pct")]
+    pub poster_pad_pct: f32,
+    #[serde(default = "default_poster_title_style")]
+    pub poster_title_style: TextBlockStyle,
+    #[serde(default = "default_poster_subtitle_style")]
+    pub poster_subtitle_style: TextBlockStyle,
 }
 
 impl Default for CaptionConfig {
@@ -1019,6 +1093,20 @@ impl Default for CaptionConfig {
             above_outline: TextOutlineSettings::off(),
             top_bottom_outline: TextOutlineSettings::on_default(),
             free_primary_outline: TextOutlineSettings::on_default(),
+            poster_enabled: false,
+            poster_title: String::new(),
+            poster_subtitle: String::new(),
+            poster_bg_color: [0, 0, 0],
+            poster_border_color: default_poster_border_color(),
+            poster_title_color: default_poster_title_color(),
+            poster_subtitle_color: default_poster_subtitle_color(),
+            poster_title_scale: 1.0,
+            poster_subtitle_scale: 1.0,
+            poster_border_px: default_poster_border_px(),
+            poster_gap_px: default_poster_gap_px(),
+            poster_pad_pct: default_poster_pad_pct(),
+            poster_title_style: default_poster_title_style(),
+            poster_subtitle_style: default_poster_subtitle_style(),
         }
     }
 }
@@ -1116,23 +1204,32 @@ impl CaptionConfig {
 
     pub fn is_above_enabled(&self) -> bool {
         self.mode != CaptionMode::Off
-            && (self.above_enabled || self.mode == CaptionMode::AboveContent)
+            && (self.above_enabled
+                || (!self.poster_enabled && self.mode == CaptionMode::AboveContent))
     }
 
     pub fn is_top_bottom_enabled(&self) -> bool {
         self.mode != CaptionMode::Off
             && (self.top_bottom_enabled
-                || (self.mode == CaptionMode::OnContent && !self.free_position))
+                || (!self.poster_enabled
+                    && self.mode == CaptionMode::OnContent
+                    && !self.free_position))
     }
 
     pub fn is_free_enabled(&self) -> bool {
         self.mode != CaptionMode::Off
             && (self.free_enabled
-                || (self.mode == CaptionMode::OnContent && self.free_position)
+                || (!self.poster_enabled
+                    && self.mode == CaptionMode::OnContent
+                    && self.free_position)
                 || self
                     .extra_free_texts
                     .iter()
                     .any(|it| it.enabled && !it.text.trim().is_empty()))
+    }
+
+    pub fn is_poster_enabled(&self) -> bool {
+        self.mode != CaptionMode::Off && self.poster_enabled
     }
 
     pub fn has_any_timed_text(&self) -> bool {
@@ -1467,7 +1564,7 @@ impl CaptionConfig {
                     .extra_free_texts
                     .iter()
                     .any(|it| it.enabled && !it.text.trim().is_empty()));
-        above || tb || free
+        above || tb || free || self.is_poster_enabled()
     }
 
     /// Stable hash for dirty-checking live preview re-renders (including optional playhead visibility).
@@ -1559,6 +1656,20 @@ impl CaptionConfig {
         self.above_block_style.hash(&mut h);
         self.top_bottom_block_style.hash(&mut h);
         self.free_primary_block_style.hash(&mut h);
+        self.poster_enabled.hash(&mut h);
+        self.poster_title.hash(&mut h);
+        self.poster_subtitle.hash(&mut h);
+        self.poster_bg_color.hash(&mut h);
+        self.poster_border_color.hash(&mut h);
+        self.poster_title_color.hash(&mut h);
+        self.poster_subtitle_color.hash(&mut h);
+        self.poster_title_scale.to_bits().hash(&mut h);
+        self.poster_subtitle_scale.to_bits().hash(&mut h);
+        self.poster_border_px.to_bits().hash(&mut h);
+        self.poster_gap_px.to_bits().hash(&mut h);
+        self.poster_pad_pct.to_bits().hash(&mut h);
+        self.poster_title_style.hash(&mut h);
+        self.poster_subtitle_style.hash(&mut h);
         self.free_primary_bg.enabled.hash(&mut h);
         self.free_primary_bg.color.hash(&mut h);
         self.free_primary_bg.opacity.to_bits().hash(&mut h);
@@ -1903,8 +2014,19 @@ pub struct AnimatedCaptionLayer {
     pub item_effects: Vec<crate::effects::VideoEffect>,
 }
 
+/// Full-canvas Demotivational poster frame with solid matte background, crisp border + inner gap,
+/// and centered Title + Subtitle below the video placement rectangle `(vid_x, vid_y, vid_w, vid_h)`.
+pub struct DemotivationalFrame {
+    pub image: RgbaImage,
+    pub vid_x: u32,
+    pub vid_y: u32,
+    pub vid_w: u32,
+    pub vid_h: u32,
+}
+
 pub struct RenderedCaptionLayers {
     pub banner: Option<RgbaImage>,
+    pub poster: Option<DemotivationalFrame>,
     pub on_video_layers: Vec<TimedCaptionLayer>,
     pub animated_text_layers: Vec<AnimatedCaptionLayer>,
     #[allow(dead_code)]
@@ -1913,6 +2035,7 @@ pub struct RenderedCaptionLayers {
 
 pub struct RenderedCaptionPreview {
     pub banner: Option<RgbaImage>,
+    pub poster: Option<DemotivationalFrame>,
     pub on_video: Option<RgbaImage>,
     pub font_px: f32,
     pub floating_boxes: Vec<FloatingTextBox>,
@@ -2049,6 +2172,228 @@ fn render_above_banner_only(
         true,
     );
     Some((img, font_px))
+}
+
+/// Render a classic Demotivational Poster frame wrapping an inner video/content rect of `(inner_w, inner_h)`.
+/// Places the video near the upper-middle inside a double-line matte border (inner dark gap + outer white border)
+/// with large centered serif Title and smaller centered Subtitle underneath.
+pub fn render_demotivational_frame(
+    config: &CaptionConfig,
+    fallback_font: &FontVec,
+    inner_w: u32,
+    inner_h: u32,
+) -> Option<DemotivationalFrame> {
+    if !config.is_poster_enabled() {
+        return None;
+    }
+    let vw = (inner_w.max(2) + 1) & !1;
+    let vh = (inner_h.max(2) + 1) & !1;
+    let min_dim = vw.min(vh) as f32;
+    let res_scale = (min_dim / 600.0).max(0.45);
+
+    let pad_pct = config.poster_pad_pct.clamp(0.03, 0.45);
+    let pad_x = (vw as f32 * pad_pct).round().max(10.0) as u32;
+    let pad_top = (vh as f32 * (pad_pct * 0.85)).round().max(10.0) as u32;
+    let gap_px = if config.poster_gap_px <= 0.05 {
+        0
+    } else {
+        (config.poster_gap_px * res_scale).round().clamp(1.0, 80.0) as u32
+    };
+    let border_px = if config.poster_border_px <= 0.05 {
+        0
+    } else {
+        (config.poster_border_px * res_scale).round().clamp(1.0, 64.0) as u32
+    };
+
+    let poster_w = ((vw + 2 * (pad_x + gap_px + border_px)) + 1) & !1;
+    let vid_x = (poster_w.saturating_sub(vw)) / 2;
+    let vid_y = pad_top + border_px + gap_px;
+
+    let max_text_w = (poster_w as f32 * 0.88).max(32.0);
+    let text_pad_x = (poster_w as f32 * 0.06).max(8.0);
+
+    // Resolve Title font, style & wrapped lines
+    let tbs = &config.poster_title_style;
+    let title_custom_font = tbs
+        .font
+        .as_ref()
+        .and_then(load_font_choice)
+        .or_else(|| load_font_choice(&FontChoice::Builtin(BuiltinFont::ClassicSerif)));
+    let title_font = title_custom_font.as_deref().unwrap_or(fallback_font);
+    let title_emoji = tbs.emoji_style.unwrap_or(config.emoji_style);
+    let title_text = apply_case(&config.poster_title, tbs.uppercase);
+    let title_px = ((min_dim * 0.115).max(20.0) * config.poster_title_scale.clamp(0.1, 10.0))
+        .clamp(8.0, 1200.0);
+    let title_lines = if title_text.trim().is_empty() {
+        Vec::new()
+    } else {
+        wrap_text_break_long_words(title_font, title_px, &title_text, max_text_w, title_emoji)
+    };
+    let title_scaled = title_font.as_scaled(PxScale::from(title_px));
+    let title_ascent = title_scaled.ascent();
+    let title_line_h =
+        (title_ascent - title_scaled.descent() + title_scaled.line_gap()).max(title_px * 1.08);
+    let title_block_h = title_lines.len() as f32 * title_line_h;
+
+    // Resolve Subtitle font, style & wrapped lines
+    let sbs = &config.poster_subtitle_style;
+    let sub_custom_font = sbs
+        .font
+        .as_ref()
+        .and_then(load_font_choice)
+        .or_else(|| load_font_choice(&FontChoice::Builtin(BuiltinFont::ClassicSerif)));
+    let sub_font = sub_custom_font.as_deref().unwrap_or(fallback_font);
+    let sub_emoji = sbs.emoji_style.unwrap_or(config.emoji_style);
+    let sub_text = apply_case(&config.poster_subtitle, sbs.uppercase);
+    let sub_px = ((min_dim * 0.048).max(13.0) * config.poster_subtitle_scale.clamp(0.1, 10.0))
+        .clamp(8.0, 800.0);
+    let sub_lines = if sub_text.trim().is_empty() {
+        Vec::new()
+    } else {
+        wrap_text_break_long_words(sub_font, sub_px, &sub_text, max_text_w, sub_emoji)
+    };
+    let sub_scaled = sub_font.as_scaled(PxScale::from(sub_px));
+    let sub_ascent = sub_scaled.ascent();
+    let sub_line_h =
+        (sub_ascent - sub_scaled.descent() + sub_scaled.line_gap()).max(sub_px * 1.18);
+    let sub_block_h = sub_lines.len() as f32 * sub_line_h;
+
+    let top_text_gap = (vh as f32 * 0.042).max(12.0);
+    let between_gap = if !title_lines.is_empty() && !sub_lines.is_empty() {
+        (title_px * 0.22).max(8.0)
+    } else {
+        0.0
+    };
+    let bottom_margin = (vh as f32 * 0.055).max(16.0);
+    let min_bottom_h = (vh as f32 * 0.17).max(40.0);
+    let text_total_h = title_block_h + between_gap + sub_block_h;
+    let bottom_h = (top_text_gap + text_total_h + bottom_margin).max(min_bottom_h);
+
+    let frame_bottom_y = vid_y + vh + gap_px + border_px;
+    let poster_h = ((frame_bottom_y + bottom_h.ceil() as u32) + 1) & !1;
+
+    let bg = config.poster_bg_color;
+    let mut img = RgbaImage::from_pixel(poster_w, poster_h, Rgba([bg[0], bg[1], bg[2], 255]));
+
+    // Draw crisp outer frame border + inner matte gap around (vid_x, vid_y, vw, vh)
+    if border_px > 0 {
+        let bx0 = vid_x.saturating_sub(gap_px + border_px);
+        let by0 = vid_y.saturating_sub(gap_px + border_px);
+        let bx1 = (vid_x + vw + gap_px + border_px).min(poster_w);
+        let by1 = (vid_y + vh + gap_px + border_px).min(poster_h);
+        let ix0 = vid_x.saturating_sub(gap_px);
+        let iy0 = vid_y.saturating_sub(gap_px);
+        let ix1 = (vid_x + vw + gap_px).min(poster_w);
+        let iy1 = (vid_y + vh + gap_px).min(poster_h);
+        let bc = Rgba([
+            config.poster_border_color[0],
+            config.poster_border_color[1],
+            config.poster_border_color[2],
+            255,
+        ]);
+        for y in by0..by1 {
+            let in_y_inner = y >= iy0 && y < iy1;
+            for x in bx0..bx1 {
+                if !in_y_inner || x < ix0 || x >= ix1 {
+                    img.put_pixel(x, y, bc);
+                }
+            }
+        }
+    }
+
+    // Center the text block vertically in the bottom matte area
+    let avail_bottom = (poster_h.saturating_sub(frame_bottom_y)) as f32;
+    let mut cursor_y = if text_total_h > 0.0 {
+        frame_bottom_y as f32 + ((avail_bottom - text_total_h) * 0.45).max(top_text_gap * 0.5)
+    } else {
+        frame_bottom_y as f32 + top_text_gap
+    };
+
+    let pw = poster_w as usize;
+    let ph = poster_h as usize;
+
+    // Rasterize Title
+    if !title_lines.is_empty() {
+        let mut fill_alpha = vec![0u8; pw * ph];
+        let mut color_layer: Option<Vec<u8>> = None;
+        for (idx, line) in title_lines.iter().enumerate() {
+            let lw = measure_line_width(title_font, title_px, line, title_emoji);
+            let x = match tbs.text_align {
+                TextAlign::Left => text_pad_x,
+                TextAlign::Center => ((poster_w as f32 - lw) * 0.5).max(4.0),
+                TextAlign::Right => (poster_w as f32 - lw - text_pad_x).max(4.0),
+            };
+            let baseline_y = cursor_y + idx as f32 * title_line_h + title_ascent;
+            rasterize_line_into_layers(
+                title_font,
+                title_px,
+                line,
+                x,
+                baseline_y,
+                pw,
+                ph,
+                &mut fill_alpha,
+                &mut color_layer,
+                tbs.style,
+                title_emoji,
+            );
+        }
+        composite_text_onto_image(
+            &mut img,
+            &fill_alpha,
+            None,
+            color_layer.as_deref(),
+            config.poster_title_color,
+            [0, 0, 0],
+            true,
+        );
+        cursor_y += title_block_h + between_gap;
+    }
+
+    // Rasterize Subtitle
+    if !sub_lines.is_empty() {
+        let mut fill_alpha = vec![0u8; pw * ph];
+        let mut color_layer: Option<Vec<u8>> = None;
+        for (idx, line) in sub_lines.iter().enumerate() {
+            let lw = measure_line_width(sub_font, sub_px, line, sub_emoji);
+            let x = match sbs.text_align {
+                TextAlign::Left => text_pad_x,
+                TextAlign::Center => ((poster_w as f32 - lw) * 0.5).max(4.0),
+                TextAlign::Right => (poster_w as f32 - lw - text_pad_x).max(4.0),
+            };
+            let baseline_y = cursor_y + idx as f32 * sub_line_h + sub_ascent;
+            rasterize_line_into_layers(
+                sub_font,
+                sub_px,
+                line,
+                x,
+                baseline_y,
+                pw,
+                ph,
+                &mut fill_alpha,
+                &mut color_layer,
+                sbs.style,
+                sub_emoji,
+            );
+        }
+        composite_text_onto_image(
+            &mut img,
+            &fill_alpha,
+            None,
+            color_layer.as_deref(),
+            config.poster_subtitle_color,
+            [0, 0, 0],
+            true,
+        );
+    }
+
+    Some(DemotivationalFrame {
+        image: img,
+        vid_x,
+        vid_y,
+        vid_w: vw,
+        vid_h: vh,
+    })
 }
 
 fn render_top_bottom_only(
@@ -2688,12 +3033,27 @@ pub fn render_caption_layers(
     }
     on_video_layers.extend(timed_layers);
 
-    if banner.is_none() && on_video_layers.is_empty() && animated_text_layers.is_empty() {
+    let (inner_w_for_poster, inner_h_for_poster) = if let Some(ref b) = banner {
+        match config.banner_position {
+            BannerPosition::Left | BannerPosition::Right => (video_w + b.width(), video_h),
+            BannerPosition::Above | BannerPosition::Below => (video_w, video_h + b.height()),
+        }
+    } else {
+        (video_w, video_h)
+    };
+    let poster = render_demotivational_frame(config, font, inner_w_for_poster, inner_h_for_poster);
+
+    if banner.is_none()
+        && poster.is_none()
+        && on_video_layers.is_empty()
+        && animated_text_layers.is_empty()
+    {
         return None;
     }
 
     Some(RenderedCaptionLayers {
         banner,
+        poster,
         on_video_layers,
         animated_text_layers,
         font_px,
@@ -3448,12 +3808,23 @@ pub fn render_caption_preview_at(
         }
     }
 
-    if banner.is_none() && canvas.is_none() {
+    let (inner_w_for_poster, inner_h_for_poster) = if let Some(ref b) = banner {
+        match config.banner_position {
+            BannerPosition::Left | BannerPosition::Right => (video_w + b.width(), video_h),
+            BannerPosition::Above | BannerPosition::Below => (video_w, video_h + b.height()),
+        }
+    } else {
+        (video_w, video_h)
+    };
+    let poster = render_demotivational_frame(config, font, inner_w_for_poster, inner_h_for_poster);
+
+    if banner.is_none() && poster.is_none() && canvas.is_none() {
         return None;
     }
 
     Some(RenderedCaptionPreview {
         banner,
+        poster,
         on_video: canvas,
         font_px,
         floating_boxes,
@@ -5361,5 +5732,43 @@ mod tests {
         tb.delete_top_bottom();
         assert!(!tb.is_top_bottom_enabled());
         assert!(!tb.has_any_timed_text());
+    }
+
+    #[test]
+    fn demotivational_poster_frame_renders_border_matte_and_title_subtitle() {
+        let font = load_font_choice(&FontChoice::Builtin(BuiltinFont::ClassicSerif)).expect("font");
+        let mut cfg = CaptionConfig::default();
+        cfg.mode = CaptionMode::OnContent;
+        cfg.poster_enabled = true;
+        cfg.poster_title = "MOTIVATION".to_string();
+        cfg.poster_subtitle = "If you want to generate memes, you must first try.".to_string();
+        assert!(cfg.is_poster_enabled());
+        assert!(cfg.is_active());
+        assert!(!cfg.is_top_bottom_enabled(), "Enabling only Demotivational must not turn on Top/Bottom");
+
+        let frame = render_demotivational_frame(&cfg, &font, 640, 360).expect("poster frame");
+        assert!(frame.image.width() > 640 && frame.image.width() % 2 == 0);
+        assert!(frame.image.height() > 360 && frame.image.height() % 2 == 0);
+        assert_eq!(frame.vid_w, 640);
+        assert_eq!(frame.vid_h, 360);
+        assert!(frame.vid_x > 20 && frame.vid_y > 15);
+
+        // Outer corner must be matte black [0, 0, 0]
+        let corner = frame.image.get_pixel(2, 2);
+        assert_eq!([corner[0], corner[1], corner[2]], [0, 0, 0]);
+
+        // Bottom matte area below the border must contain bright white text pixels from Title + Subtitle
+        let bottom_start_y = frame.vid_y + frame.vid_h + 15;
+        let bright_text_px = (bottom_start_y..frame.image.height())
+            .flat_map(|y| (0..frame.image.width()).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let p = frame.image.get_pixel(x, y);
+                p[0] > 180 && p[1] > 180 && p[2] > 180
+            })
+            .count();
+        assert!(
+            bright_text_px > 200,
+            "Demotivational poster bottom area should render visible Title + Subtitle pixels (got {bright_text_px})"
+        );
     }
 }
