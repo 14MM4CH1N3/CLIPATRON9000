@@ -746,7 +746,7 @@ dependencies = [
 
 [[package]]
 name = "clipatron9000"
-version = "2.4.1"
+version = "2.4.2"
 dependencies = [
  "ab_glyph",
  "eframe",

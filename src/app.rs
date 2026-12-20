@@ -185,6 +185,100 @@ fn extract_segment_audio_to_wav(
     Ok(())
 }
 
+/// Pure helper: split an `ExternalAudioConfig` spanning `[cur_s, cur_e]` at `split_t`.
+/// Mutates `left` in place and returns the newly created right-half `ExternalAudioConfig`
+/// whose internal `offset_secs` continues seamlessly from the exact split point.
+fn split_external_audio_config(
+    left: &mut ExternalAudioConfig,
+    new_id: u64,
+    cur_s: f64,
+    cur_e: f64,
+    split_t: f64,
+) -> Option<ExternalAudioConfig> {
+    if split_t <= cur_s + 0.03 || split_t >= cur_e - 0.03 {
+        return None;
+    }
+    let left_dur = (split_t - cur_s).max(0.03);
+    let spd = left.playback_speed.clamp(0.05, 100.0);
+    let src_start = left.offset_secs.max(0.0);
+    let src_advance = left_dur * spd;
+    let src_limit = left
+        .source_end_secs
+        .or(left.audio_duration_secs)
+        .filter(|&d| d > src_start + 0.02);
+
+    let right_offset = if left.loop_audio {
+        if let Some(lim) = src_limit {
+            let loop_len = (lim - src_start).max(0.05);
+            src_start + (src_advance % loop_len)
+        } else {
+            src_start + src_advance
+        }
+    } else if let Some(lim) = src_limit {
+        (src_start + src_advance).min((lim - 0.02).max(src_start))
+    } else {
+        src_start + src_advance
+    };
+
+    let mut right = left.clone();
+    right.id = new_id;
+    right.name = format!("{} (2)", left.name);
+    right.play_at_secs = Some(split_t);
+    right.end_at_secs = left.end_at_secs;
+    right.offset_secs = right_offset;
+    right.source_end_secs = left.source_end_secs;
+
+    left.play_at_secs = Some(cur_s);
+    left.end_at_secs = Some(split_t);
+    Some(right)
+}
+
+/// Pure helper: split an `ImageOverlay` (still image, animated GIF/WebP/APNG/AVIF, or overlaid video)
+/// spanning `[cur_s, cur_e]` at `split_t`. Mutates `left` in place and returns the newly created
+/// right-half `ImageOverlay`, advancing `source_start_secs` seamlessly for animated/video overlays.
+fn split_image_overlay_item(
+    left: &mut ImageOverlay,
+    new_id: u64,
+    cur_s: f64,
+    cur_e: f64,
+    split_t: f64,
+) -> Option<ImageOverlay> {
+    if split_t <= cur_s + 0.03 || split_t >= cur_e - 0.03 {
+        return None;
+    }
+    let left_dur = (split_t - cur_s).max(0.03);
+    let spd = left.playback_speed.clamp(0.05, 100.0);
+
+    let mut right = left.clone();
+    right.id = new_id;
+    right.name = format!("{} (2)", left.name);
+    right.start_secs = Some(split_t);
+    right.end_secs = left.end_secs;
+    // Keep the seam frame-seamless (no duplicate entrance animation or mid-split fade dip)
+    right.entrance_anim = crate::caption::TextAnimationKind::None;
+    right.fade_in_secs = 0.0;
+    left.fade_out_secs = 0.0;
+
+    if left.is_animated() {
+        let src_start = left.source_start_secs.max(0.0);
+        let src_limit = left
+            .source_end_secs
+            .filter(|&e| e > src_start + 0.02)
+            .unwrap_or(left.anim_duration_secs.max(src_start + 0.05));
+        let src_advance = left_dur * spd;
+        right.source_start_secs = if left.loop_playback && src_limit > src_start + 0.02 {
+            let loop_len = (src_limit - src_start).max(0.05);
+            src_start + (src_advance % loop_len)
+        } else {
+            (src_start + src_advance).min((src_limit - 0.02).max(src_start))
+        };
+    }
+
+    left.start_secs = Some(cur_s);
+    left.end_secs = Some(split_t);
+    Some(right)
+}
+
 enum BannerState {
     Hidden,
     Loading { message: String, progress: Option<f32> },
@@ -2322,6 +2416,102 @@ impl ClipatronApp {
             "Decoupled audio from '{}' onto the timeline (draggable, trimmable, pitchable & undoable with Ctrl+Z).",
             seg.display_name()
         ));
+    }
+
+    /// Split an external audio track at `split_t` into two back-to-back editable audio tracks.
+    fn split_external_audio_at(&mut self, id: u64, split_t: f64, ctx: &egui::Context) -> bool {
+        let Some(idx) = self.external_audios.iter().position(|a| a.id == id) else {
+            return false;
+        };
+        let duration = self.player.duration_secs().max(0.0);
+        let (cur_s, cur_e) = self.external_audios[idx].resolved_timeline_span(
+            self.trim_start_secs,
+            self.trim_end_secs,
+            duration,
+        );
+        if split_t <= cur_s + 0.03 || split_t >= cur_e - 0.03 {
+            self.banner = BannerState::Error(
+                "Move the playhead (or right-click) inside the audio clip to split it.".to_string(),
+            );
+            return false;
+        }
+        self.push_undo_now();
+        let new_id = self.next_audio_id;
+        self.next_audio_id += 1;
+        let Some(right) =
+            split_external_audio_config(&mut self.external_audios[idx], new_id, cur_s, cur_e, split_t)
+        else {
+            return false;
+        };
+        let name = self.external_audios[idx].name.clone();
+        self.external_audios.insert(idx + 1, right);
+        self.selected_audio_id = Some(new_id);
+        self.refresh_selected_audio_inputs(true);
+        self.sync_external_audios_to_player(ctx);
+        self.banner = BannerState::Success(format!(
+            "Split audio '{}' at {}",
+            name,
+            format_timestamp(split_t, true)
+        ));
+        true
+    }
+
+    /// Split an overlay (image, animated GIF/WebP/APNG/AVIF, or video overlay) at `split_t`
+    /// into two back-to-back editable overlay clips.
+    fn split_overlay_at(&mut self, id: u64, split_t: f64, ctx: &egui::Context) -> bool {
+        let Some(idx) = self.overlays.iter().position(|o| o.id == id) else {
+            return false;
+        };
+        let duration = self.player.duration_secs().max(0.0);
+        let clip_e = if self.trim_end_secs > self.trim_start_secs {
+            self.trim_end_secs
+        } else {
+            duration
+        };
+        let cur_s = self.overlays[idx]
+            .start_secs
+            .unwrap_or(self.trim_start_secs);
+        let cur_e = self.overlays[idx]
+            .end_secs
+            .unwrap_or(clip_e)
+            .max(cur_s + 0.05);
+        if split_t <= cur_s + 0.03 || split_t >= cur_e - 0.03 {
+            self.banner = BannerState::Error(
+                "Move the playhead (or right-click) inside the overlay clip to split it."
+                    .to_string(),
+            );
+            return false;
+        }
+        self.push_undo_now();
+        let new_id = self.next_overlay_id;
+        self.next_overlay_id += 1;
+        let Some(right) =
+            split_image_overlay_item(&mut self.overlays[idx], new_id, cur_s, cur_e, split_t)
+        else {
+            return false;
+        };
+        let name = self.overlays[idx].name.clone();
+        let cimg = ColorImage::from_rgba_unmultiplied(
+            [right.image.width() as usize, right.image.height() as usize],
+            right.image.as_raw(),
+        );
+        let tex = ctx.load_texture(
+            format!("image_overlay_{new_id}"),
+            cimg,
+            TextureOptions::LINEAR,
+        );
+        self.overlay_textures.insert(new_id, tex);
+        self.overlays.insert(idx + 1, right);
+        self.images_enabled = true;
+        self.selected_overlay_id = Some(new_id);
+        self.refresh_selected_overlay_time_inputs(true);
+        self.sync_external_audios_to_player(ctx);
+        self.banner = BannerState::Success(format!(
+            "Split overlay '{}' at {}",
+            name,
+            format_timestamp(split_t, true)
+        ));
+        true
     }
 
     fn set_ui_layout_mode(&mut self, mode: theme::UiLayoutMode, ctx: &egui::Context) {
@@ -15219,11 +15409,29 @@ impl ClipatronApp {
                                             }
                                         }
 
+                                        if l_resp.secondary_clicked() {
+                                            if let Some(pos) = pointer_pos.or(hover_pos) {
+                                                let ct = x_to_time(t_rect, pos.x);
+                                                ctx.data_mut(|d| {
+                                                    d.insert_temp(Id::new(("aud_ctx_click_t", id)), ct);
+                                                });
+                                            }
+                                        }
+
+                                        let mut aud_razor_split: Option<f64> = None;
                                         if l_resp.clicked() {
-                                            self.selected_audio_id = Some(id);
-                                            selected_audio_inputs_dirty = true;
-                                            if alt_held {
-                                                alt_seek_target = Some(if shift_held { e } else { s });
+                                            if theme::is_kdenlive_ui()
+                                                && self.kdenlive_tool == KdenliveTimelineTool::Razor
+                                            {
+                                                if let Some(pos) = pointer_pos.or(hover_pos) {
+                                                    aud_razor_split = Some(x_to_time(t_rect, pos.x));
+                                                }
+                                            } else {
+                                                self.selected_audio_id = Some(id);
+                                                selected_audio_inputs_dirty = true;
+                                                if alt_held {
+                                                    alt_seek_target = Some(if shift_held { e } else { s });
+                                                }
                                             }
                                         } else if l_resp.drag_started() && !alt_held {
                                             self.selected_audio_id = Some(id);
@@ -15265,8 +15473,12 @@ impl ClipatronApp {
 
                                         // Right-click context menu for External Audio bar
                                         {
+                                            let mut aud_split_at: Option<f64> = aud_razor_split;
                                             let mut aud_dup = false;
                                             let mut aud_del = false;
+                                            let saved_click_t: Option<f64> = ctx.data(|d| {
+                                                d.get_temp(Id::new(("aud_ctx_click_t", id)))
+                                            });
                                             l_resp.context_menu(|ui| {
                                                 if let Some(ext) = self.external_audios.iter_mut().find(|a| a.id == id) {
                                                     ui.label(RichText::new(format!("Audio: {}", ext.name)).strong().size(11.0));
@@ -15276,6 +15488,45 @@ impl ClipatronApp {
                                                         self.trim_end_secs,
                                                         duration,
                                                     );
+                                                    let can_split_ph = displayed_pos > cur_s + 0.03
+                                                        && displayed_pos < cur_e - 0.03;
+                                                    if ui
+                                                        .add_enabled(
+                                                            can_split_ph,
+                                                            egui::Button::new(format!(
+                                                                "Split at Playhead ({})",
+                                                                format_timestamp(displayed_pos, false)
+                                                            )),
+                                                        )
+                                                        .on_hover_text(
+                                                            "Split this audio track at the current playhead into two editable halves",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        aud_split_at = Some(displayed_pos);
+                                                        ui.close_menu();
+                                                    }
+                                                    if let Some(ct) = saved_click_t {
+                                                        let can_split_click =
+                                                            ct > cur_s + 0.03 && ct < cur_e - 0.03;
+                                                        if ui
+                                                            .add_enabled(
+                                                                can_split_click,
+                                                                egui::Button::new(format!(
+                                                                    "Split Here ({})",
+                                                                    format_timestamp(ct, false)
+                                                                )),
+                                                            )
+                                                            .on_hover_text(
+                                                                "Split this audio track where you right-clicked",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            aud_split_at = Some(ct);
+                                                            ui.close_menu();
+                                                        }
+                                                    }
+                                                    ui.separator();
                                                     let mut st = cur_s;
                                                     let mut en = cur_e;
                                                     let mut len = (cur_e - cur_s).max(0.05);
@@ -15344,6 +15595,12 @@ impl ClipatronApp {
                                                     }
                                                 }
                                             });
+                                            if let Some(st) = aud_split_at {
+                                                if self.split_external_audio_at(id, st, ctx) {
+                                                    selected_audio_inputs_dirty = true;
+                                                    ext_audios_dirty = true;
+                                                }
+                                            }
                                             if aud_dup {
                                                 if let Some(orig) = self.external_audios.iter().find(|a| a.id == id).cloned() {
                                                     self.push_undo_now();
@@ -15608,12 +15865,36 @@ impl ClipatronApp {
                                                 }
                                             }
 
+                                            if l_resp.secondary_clicked() {
+                                                if let Some(pos) = pointer_pos.or(hover_pos) {
+                                                    let ct = x_to_time(t_rect, pos.x);
+                                                    ctx.data_mut(|d| {
+                                                        d.insert_temp(
+                                                            Id::new(("ov_ctx_click_t", id)),
+                                                            ct,
+                                                        );
+                                                    });
+                                                }
+                                            }
+
+                                            let mut ov_razor_split: Option<f64> = None;
                                             if l_resp.clicked() {
-                                                self.selected_overlay_id = Some(id);
-                                                self.side_tab = SideTab::Images;
-                                                selected_overlay_inputs_dirty = true;
-                                                if alt_held {
-                                                    alt_seek_target = Some(if shift_held { e } else { s });
+                                                if theme::is_kdenlive_ui()
+                                                    && self.kdenlive_tool
+                                                        == KdenliveTimelineTool::Razor
+                                                {
+                                                    if let Some(pos) = pointer_pos.or(hover_pos) {
+                                                        ov_razor_split =
+                                                            Some(x_to_time(t_rect, pos.x));
+                                                    }
+                                                } else {
+                                                    self.selected_overlay_id = Some(id);
+                                                    self.side_tab = SideTab::Images;
+                                                    selected_overlay_inputs_dirty = true;
+                                                    if alt_held {
+                                                        alt_seek_target =
+                                                            Some(if shift_held { e } else { s });
+                                                    }
                                                 }
                                             } else if l_resp.drag_started() && !alt_held {
                                                 self.selected_overlay_id = Some(id);
@@ -15658,8 +15939,12 @@ impl ClipatronApp {
 
                                             // Right-click context menu for Overlay bar
                                             {
+                                                let mut ov_split_at: Option<f64> = ov_razor_split;
                                                 let mut ov_dup = false;
                                                 let mut ov_del = false;
+                                                let saved_click_t: Option<f64> = ctx.data(|d| {
+                                                    d.get_temp(Id::new(("ov_ctx_click_t", id)))
+                                                });
                                                 l_resp.context_menu(|ui| {
                                                     if let Some(ov) = self.overlays.iter_mut().find(|o| o.id == id) {
                                                         ui.label(RichText::new(format!("Overlay: {}", ov.name)).strong().size(11.0));
@@ -15670,6 +15955,49 @@ impl ClipatronApp {
                                                                 .unwrap_or(self.trim_end_secs.max(duration))
                                                                 .max(ov.start_secs.unwrap_or(self.trim_start_secs) + 0.05),
                                                         );
+                                                        let can_split_ph = displayed_pos
+                                                            > cur_s + 0.03
+                                                            && displayed_pos < cur_e - 0.03;
+                                                        if ui
+                                                            .add_enabled(
+                                                                can_split_ph,
+                                                                egui::Button::new(format!(
+                                                                    "Split at Playhead ({})",
+                                                                    format_timestamp(
+                                                                        displayed_pos,
+                                                                        false
+                                                                    )
+                                                                )),
+                                                            )
+                                                            .on_hover_text(
+                                                                "Split this overlay clip / GIF at the current playhead into two editable halves",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            ov_split_at = Some(displayed_pos);
+                                                            ui.close_menu();
+                                                        }
+                                                        if let Some(ct) = saved_click_t {
+                                                            let can_split_click = ct > cur_s + 0.03
+                                                                && ct < cur_e - 0.03;
+                                                            if ui
+                                                                .add_enabled(
+                                                                    can_split_click,
+                                                                    egui::Button::new(format!(
+                                                                        "Split Here ({})",
+                                                                        format_timestamp(ct, false)
+                                                                    )),
+                                                                )
+                                                                .on_hover_text(
+                                                                    "Split this overlay clip / GIF where you right-clicked",
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                ov_split_at = Some(ct);
+                                                                ui.close_menu();
+                                                            }
+                                                        }
+                                                        ui.separator();
                                                         let mut st = cur_s;
                                                         let mut en = cur_e;
                                                         let mut len = (cur_e - cur_s).max(0.05);
@@ -15747,6 +16075,12 @@ impl ClipatronApp {
                                                         }
                                                     }
                                                 });
+                                                if let Some(st) = ov_split_at {
+                                                    if self.split_overlay_at(id, st, ctx) {
+                                                        selected_overlay_inputs_dirty = true;
+                                                        ext_audios_dirty = true;
+                                                    }
+                                                }
                                                 if ov_dup {
                                                     if let Some(orig) = self.overlays.iter().find(|o| o.id == id).cloned() {
                                                         self.push_undo_now();
@@ -28291,5 +28625,73 @@ mod tests {
         let decoded: AppSettings = serde_json::from_str(&json).expect("deserialize settings");
         assert_eq!(decoded.ui_layout, theme::UiLayoutMode::Kdenlive);
         assert_eq!(decoded.theme_colors, theme::ThemeColors::kdenlive_breeze_dark());
+    }
+
+    #[test]
+    fn splits_external_audio_and_animated_overlay_with_exact_source_offsets() {
+        // 1) Non-looping audio at 1.5x speed spanning [1.0, 5.0], split at 3.0 -> right starts at offset + 2.0*1.5 = 3.5
+        let mut aud = ExternalAudioConfig {
+            id: 1,
+            path: PathBuf::from("/tmp/track.wav"),
+            name: "track.wav".to_string(),
+            enabled: true,
+            mode: ExternalAudioMode::Mix,
+            volume: 1.0,
+            offset_secs: 0.5,
+            source_end_secs: Some(10.0),
+            play_at_secs: Some(1.0),
+            end_at_secs: Some(5.0),
+            audio_duration_secs: Some(10.0),
+            playback_speed: 1.5,
+            pitch_semitones: 0.0,
+            audio_fx: AudioFxSettings::default(),
+            loop_audio: false,
+        };
+        let right_aud = split_external_audio_config(&mut aud, 2, 1.0, 5.0, 3.0)
+            .expect("audio split inside span must succeed");
+        assert!((aud.play_at_secs.unwrap() - 1.0).abs() < 1e-6);
+        assert!((aud.end_at_secs.unwrap() - 3.0).abs() < 1e-6);
+        assert!((right_aud.play_at_secs.unwrap() - 3.0).abs() < 1e-6);
+        assert!((right_aud.end_at_secs.unwrap() - 5.0).abs() < 1e-6);
+        assert!((right_aud.offset_secs - 3.5).abs() < 1e-6);
+
+        // 2) Animated GIF overlay spanning [0.0, 6.0] with 2.0s loop, split at 2.5 -> right wraps to 0.5s
+        let frame = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]));
+        let mut ov = ImageOverlay::from_rgba_image(
+            10,
+            "anim.gif".to_string(),
+            PathBuf::from("/tmp/anim.gif"),
+            frame.clone(),
+        );
+        let arc_frame = std::sync::Arc::new(frame);
+        ov.anim_frames = vec![
+            crate::overlay::AnimatedOverlayFrame {
+                image: arc_frame.clone(),
+                start_secs: 0.0,
+                duration_secs: 1.0,
+            },
+            crate::overlay::AnimatedOverlayFrame {
+                image: arc_frame,
+                start_secs: 1.0,
+                duration_secs: 1.0,
+            },
+        ];
+        ov.anim_duration_secs = 2.0;
+        ov.start_secs = Some(0.0);
+        ov.end_secs = Some(6.0);
+        ov.fade_in_secs = 0.2;
+        ov.fade_out_secs = 0.3;
+        ov.loop_playback = true;
+        ov.entrance_anim = crate::caption::TextAnimationKind::SlideLeft;
+
+        let right_ov = split_image_overlay_item(&mut ov, 11, 0.0, 6.0, 2.5)
+            .expect("overlay split inside span must succeed");
+        assert!((ov.end_secs.unwrap() - 2.5).abs() < 1e-6);
+        assert!((ov.fade_out_secs - 0.0).abs() < 1e-6);
+        assert!((right_ov.start_secs.unwrap() - 2.5).abs() < 1e-6);
+        assert!((right_ov.end_secs.unwrap() - 6.0).abs() < 1e-6);
+        assert!((right_ov.source_start_secs - 0.5).abs() < 1e-6);
+        assert_eq!(right_ov.entrance_anim, crate::caption::TextAnimationKind::None);
+        assert!((right_ov.fade_in_secs - 0.0).abs() < 1e-6);
     }
 }
