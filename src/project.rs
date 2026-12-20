@@ -104,6 +104,8 @@ pub struct ProjectState {
     #[serde(default)]
     pub speed_regions: Vec<SpeedRegion>,
     #[serde(default)]
+    pub audio_effect_regions: Vec<crate::export::AudioEffectRegion>,
+    #[serde(default)]
     pub timeline_markers: Vec<f64>,
     #[serde(default)]
     pub output_fps: Option<f64>,
@@ -216,8 +218,8 @@ mod tests {
                 end_secs: 2.5,
                 speed: 2.0,
                 enabled: true,
-                main_clip_only: false,
             }],
+            audio_effect_regions: Vec::new(),
             timeline_markers: Vec::new(),
             output_fps: None,
             external_audios: Vec::new(),

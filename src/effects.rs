@@ -116,18 +116,6 @@ impl EffectKind {
         )
     }
 
-    /// Effects applied AFTER all overlays/sub-videos & text are composited so sub-videos & text
-    /// receive them too.
-    pub fn is_post_composite(self) -> bool {
-        matches!(
-            self,
-            EffectKind::ColorShift
-                | EffectKind::Nightmare
-                | EffectKind::Heaven
-                | EffectKind::LostMedia
-        )
-    }
-
     /// Effects that also transform the audio track in both live preview and export.
     pub fn affects_audio(self) -> bool {
         matches!(
@@ -179,6 +167,10 @@ pub struct VideoEffect {
     /// Color Shift tint mix strength toward `color` (`0.0..=1.0`).
     #[serde(default)]
     pub tint_strength: f32,
+    /// When `true`, apply this effect ONLY to the main clip (leaving overlays/sub-clips & text untouched).
+    /// When `false` (default), apply post-composite over the main clip, overlays/sub-clips, and text.
+    #[serde(default)]
+    pub main_clip_only: bool,
 }
 
 impl VideoEffect {
@@ -204,6 +196,7 @@ impl VideoEffect {
             color_temp: 0.0,
             hue_deg: 0.0,
             tint_strength: if kind == EffectKind::ColorShift { 0.30 } else { 0.0 },
+            main_clip_only: false,
         }
     }
 
@@ -257,9 +250,11 @@ pub struct EvaluatedEffectsPreview {
     pub shake_offset_norm: (f32, f32),
     /// Optional color wash `(r, g, b, alpha_0_to_1)` for Flash / Fade In / Fade Out.
     pub color_wash: Option<([u8; 3], f32)>,
+    /// True when the active color wash should be drawn AFTER overlays/text (`!main_clip_only`).
+    pub color_wash_post_composite: bool,
     pub vignette_alpha: f32,
-    /// Bright golden-white outer halo alpha for Heaven Mode.
-    pub heaven_halo_alpha: f32,
+    /// True when the active vignette should be drawn AFTER overlays/text (`!main_clip_only`).
+    pub vignette_post_composite: bool,
     /// Legacy summary flags (kept readable for tests/HUD inspection).
     pub invert: bool,
     pub grayscale: f32,
@@ -288,8 +283,9 @@ impl Default for EvaluatedEffectsPreview {
             focus_y: 0.5,
             shake_offset_norm: (0.0, 0.0),
             color_wash: None,
+            color_wash_post_composite: false,
             vignette_alpha: 0.0,
-            heaven_halo_alpha: 0.0,
+            vignette_post_composite: false,
             invert: false,
             grayscale: 0.0,
             blur_radius: 0,
@@ -418,9 +414,11 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
                 match fx.kind {
                     EffectKind::FadeIn if time_secs < fx.start_secs - 1e-4 => {
                         out.color_wash = Some((fx.color, 1.0));
+                        out.color_wash_post_composite = !fx.main_clip_only;
                     }
                     EffectKind::FadeOut if time_secs > fx.end_secs + 1e-4 => {
                         out.color_wash = Some((fx.color, 1.0));
+                        out.color_wash_post_composite = !fx.main_clip_only;
                     }
                     _ => {}
                 }
@@ -472,18 +470,21 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
                 let alpha = ((1.0 - p).powf(1.8) * 0.92 * inten).clamp(0.0, 1.0);
                 if alpha > 0.01 {
                     out.color_wash = Some((fx.color, alpha));
+                    out.color_wash_post_composite = !fx.main_clip_only;
                 }
             }
             EffectKind::FadeIn => {
                 let alpha = (1.0 - p).clamp(0.0, 1.0);
                 if alpha > 0.01 {
                     out.color_wash = Some((fx.color, alpha));
+                    out.color_wash_post_composite = !fx.main_clip_only;
                 }
             }
             EffectKind::FadeOut => {
                 let alpha = p.clamp(0.0, 1.0);
                 if alpha > 0.01 {
                     out.color_wash = Some((fx.color, alpha));
+                    out.color_wash_post_composite = !fx.main_clip_only;
                 }
             }
             EffectKind::Shake => {
@@ -502,6 +503,7 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
             }
             EffectKind::Vignette => {
                 out.vignette_alpha = (out.vignette_alpha + 0.45 * inten).clamp(0.0, 0.95);
+                out.vignette_post_composite |= !fx.main_clip_only;
             }
             EffectKind::Grayscale => {
                 let amt = inten.clamp(0.0, 1.0);
@@ -509,7 +511,7 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
                 out.pixel_ops.push(PixelEffectOp {
                     kind: PixelEffectOpKind::Grayscale(amt),
                     region: fx.region,
-                    post_composite: false,
+                    post_composite: !fx.main_clip_only,
                 });
             }
             EffectKind::Invert => {
@@ -517,7 +519,7 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
                 out.pixel_ops.push(PixelEffectOp {
                     kind: PixelEffectOpKind::Invert,
                     region: fx.region,
-                    post_composite: false,
+                    post_composite: !fx.main_clip_only,
                 });
             }
             EffectKind::Blur => {
@@ -526,7 +528,7 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
                 out.pixel_ops.push(PixelEffectOp {
                     kind: PixelEffectOpKind::Blur(r),
                     region: fx.region,
-                    post_composite: false,
+                    post_composite: !fx.main_clip_only,
                 });
             }
             EffectKind::RgbSplit => {
@@ -535,7 +537,7 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
                 out.pixel_ops.push(PixelEffectOp {
                     kind: PixelEffectOpKind::RgbSplit(s),
                     region: fx.region,
-                    post_composite: false,
+                    post_composite: !fx.main_clip_only,
                 });
             }
             EffectKind::ColorShift => {
@@ -555,7 +557,7 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
                             tint_strength: tint,
                         },
                         region: fx.region,
-                        post_composite: true,
+                        post_composite: !fx.main_clip_only,
                     });
                 }
             }
@@ -565,7 +567,7 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
                 out.pixel_ops.push(PixelEffectOp {
                     kind: PixelEffectOpKind::Pixelate(blk),
                     region: fx.region,
-                    post_composite: false,
+                    post_composite: !fx.main_clip_only,
                 });
             }
             EffectKind::FilmGrain => {
@@ -574,41 +576,34 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
                 out.pixel_ops.push(PixelEffectOp {
                     kind: PixelEffectOpKind::FilmGrain(g),
                     region: fx.region,
-                    post_composite: false,
+                    post_composite: !fx.main_clip_only,
                 });
             }
             EffectKind::Nightmare => {
                 let ns = inten.clamp(0.1, 3.0);
                 out.nightmare_strength = (out.nightmare_strength + ns).clamp(0.0, 3.0);
-                out.vignette_alpha = out.vignette_alpha.max(0.86);
-                let amp = (0.028 * ns).min(0.32);
-                out.zoom_factor *= (1.06 + 0.05 * ns).clamp(1.06, 2.2);
-                out.shake_offset_norm.0 += (time_secs as f32 * 91.0).sin() * amp;
-                out.shake_offset_norm.1 += (time_secs as f32 * 113.0).cos() * amp;
                 out.pixel_ops.push(PixelEffectOp {
                     kind: PixelEffectOpKind::Nightmare(ns),
                     region: None,
-                    post_composite: true,
+                    post_composite: !fx.main_clip_only,
                 });
             }
             EffectKind::Heaven => {
                 let hs = inten.clamp(0.1, 3.0);
                 out.heaven_strength = (out.heaven_strength + hs).clamp(0.0, 3.0);
-                out.heaven_halo_alpha = out.heaven_halo_alpha.max((0.55 * hs).clamp(0.15, 0.90));
                 out.pixel_ops.push(PixelEffectOp {
                     kind: PixelEffectOpKind::Heaven(hs),
                     region: None,
-                    post_composite: true,
+                    post_composite: !fx.main_clip_only,
                 });
             }
             EffectKind::LostMedia => {
                 let ls = inten.clamp(0.1, 3.0);
                 out.lost_media_strength = (out.lost_media_strength + ls).clamp(0.0, 3.0);
-                out.vignette_alpha = out.vignette_alpha.max(0.45);
                 out.pixel_ops.push(PixelEffectOp {
                     kind: PixelEffectOpKind::LostMedia(ls),
                     region: None,
-                    post_composite: true,
+                    post_composite: !fx.main_clip_only,
                 });
             }
         }
@@ -999,9 +994,18 @@ pub fn apply_pixel_effects_preview(
     buf
 }
 
-/// Compile pre-composite `VideoEffect`s overlapping `[clip_start, clip_end]` into FFmpeg video filters.
-/// Post-composite effects (`ColorShift`, `Nightmare`, `Heaven`, `LostMedia`) are compiled via
-/// `compile_post_composite_effects_ffmpeg_filters` so they apply over overlays/sub-videos & text too!
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FxCompileStage {
+    /// Only effects with `main_clip_only == true` (applied to main video BEFORE overlays/text).
+    PreCompositeOnly,
+    /// Only effects with `main_clip_only == false` (applied AFTER overlays/text).
+    PostCompositeOnly,
+    /// All enabled effects (used for per-overlay item timelines).
+    All,
+}
+
+/// Compile pre-composite `VideoEffect`s (`main_clip_only == true`) overlapping `[clip_start, clip_end]`
+/// into FFmpeg video filters applied strictly to the main clip before overlays & text.
 pub fn compile_effects_ffmpeg_filters(
     effects: &[VideoEffect],
     clip_start: f64,
@@ -1010,11 +1014,20 @@ pub fn compile_effects_ffmpeg_filters(
     out_w: u32,
     out_h: u32,
 ) -> Vec<String> {
-    compile_effects_ffmpeg_filters_tagged(effects, clip_start, clip_end, speed, out_w, out_h, "fx", false)
+    compile_effects_ffmpeg_filters_tagged(
+        effects,
+        clip_start,
+        clip_end,
+        speed,
+        out_w,
+        out_h,
+        "fx",
+        FxCompileStage::PreCompositeOnly,
+    )
 }
 
-/// Compile ALL effects (including ColorShift, Nightmare, Heaven, LostMedia) for an individual overlay
-/// stream (using unique `tag_prefix` so filter labels never collide with main video!).
+/// Compile ALL effects for an individual overlay stream (using unique `tag_prefix` so filter labels
+/// never collide with main video).
 pub fn compile_item_effects_ffmpeg_filters(
     effects: &[VideoEffect],
     item_start: f64,
@@ -1024,7 +1037,16 @@ pub fn compile_item_effects_ffmpeg_filters(
     out_h: u32,
     tag_prefix: &str,
 ) -> Vec<String> {
-    compile_effects_ffmpeg_filters_tagged(effects, item_start, item_end, speed, out_w, out_h, tag_prefix, true)
+    compile_effects_ffmpeg_filters_tagged(
+        effects,
+        item_start,
+        item_end,
+        speed,
+        out_w,
+        out_h,
+        tag_prefix,
+        FxCompileStage::All,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1036,7 +1058,7 @@ fn compile_effects_ffmpeg_filters_tagged(
     out_w: u32,
     out_h: u32,
     tag_prefix: &str,
-    include_post_composite: bool,
+    stage: FxCompileStage,
 ) -> Vec<String> {
     let spd = speed.clamp(0.05, 100.0);
     let mut filters = Vec::new();
@@ -1047,8 +1069,10 @@ fn compile_effects_ffmpeg_filters_tagged(
         if !fx.enabled || fx.end_secs <= fx.start_secs + 0.005 {
             continue;
         }
-        if !include_post_composite && fx.kind.is_post_composite() {
-            continue;
+        match stage {
+            FxCompileStage::PreCompositeOnly if !fx.main_clip_only => continue,
+            FxCompileStage::PostCompositeOnly if fx.main_clip_only => continue,
+            _ => {}
         }
         let s = fx.start_secs.max(clip_start);
         let e = fx.end_secs.min(clip_end);
@@ -1291,18 +1315,16 @@ fn compile_effects_ffmpeg_filters_tagged(
                 ));
             }
             EffectKind::ColorShift | EffectKind::Nightmare | EffectKind::Heaven | EffectKind::LostMedia => {
-                if include_post_composite {
-                    if let Some(f) = compile_single_post_composite_filter(
-                        fx,
-                        fx_idx,
-                        tag_prefix,
-                        ow,
-                        oh,
-                        rs,
-                        re,
-                    ) {
-                        filters.push(f);
-                    }
+                if let Some(f) = compile_single_post_composite_filter(
+                    fx,
+                    fx_idx,
+                    tag_prefix,
+                    ow,
+                    oh,
+                    rs,
+                    re,
+                ) {
+                    filters.push(f);
                 }
             }
         }
@@ -1396,7 +1418,7 @@ fn compile_single_post_composite_filter(
             let noise_s = (36.0 * ns).round().clamp(14.0, 85.0) as u32;
             let tag = format!("{tag_prefix}nm{fx_idx}");
             let inner = format!(
-                "format=rgba,negate=negate_alpha=0,eq=contrast={contrast:.2}:brightness=-0.10:saturation={sat:.2},colorbalance=rs=0.80:gs=-0.42:bs=-0.46:rh=0.60:gh=-0.38:bh=-0.42,rgbashift=rh={shift}:bh=-{shift}:rv={vshift}:bv=-{vshift},noise=alls={noise_s}:allf=t+u,drawgrid=w=0:h=3:t=1:c=black@0.32,vignette=angle=1.42"
+                "format=rgba,negate=negate_alpha=0,eq=contrast={contrast:.2}:brightness=-0.10:saturation={sat:.2},colorbalance=rs=0.80:gs=-0.42:bs=-0.46:rh=0.60:gh=-0.38:bh=-0.42,rgbashift=rh={shift}:bh=-{shift}:rv={vshift}:bv=-{vshift},noise=alls={noise_s}:allf=t+u,drawgrid=w=0:h=3:t=1:c=black@0.32"
             );
             Some(format!(
                 "split[{tag}bg][{tag}fg];[{tag}fg]{inner}[{tag}p];[{tag}bg][{tag}p]overlay=x=0:y=0:format=auto:enable='between(t,{rs:.4},{re:.4})'"
@@ -1423,7 +1445,7 @@ fn compile_single_post_composite_filter(
             let blur_c = (3.0 * ls).round().clamp(1.0, ((ow.min(oh) / 6).max(1)) as f64) as u32;
             let tag = format!("{tag_prefix}lm{fx_idx}");
             let inner = format!(
-                "format=rgba,boxblur=luma_radius=1:luma_power=1:chroma_radius={blur_c}:chroma_power=2,rgbashift=rh={shift}:bh=-{shift}:rv=1:bv=-1,eq=saturation={sat:.2}:contrast=0.92:brightness=0.04:gamma=1.08,colorbalance=rs=0.14:gs=0.06:bs=-0.12:rm=0.08:bm=-0.08,noise=alls={noise_s}:allf=t+u,drawgrid=w=0:h=3:t=1:c=black@0.28,vignette=angle=0.85"
+                "format=rgba,boxblur=luma_radius=1:luma_power=1:chroma_radius={blur_c}:chroma_power=2,rgbashift=rh={shift}:bh=-{shift}:rv=1:bv=-1,eq=saturation={sat:.2}:contrast=0.92:brightness=0.04:gamma=1.08,colorbalance=rs=0.14:gs=0.06:bs=-0.12:rm=0.08:bm=-0.08,noise=alls={noise_s}:allf=t+u,drawgrid=w=0:h=3:t=1:c=black@0.28"
             );
             Some(format!(
                 "split[{tag}bg][{tag}fg];[{tag}fg]{inner}[{tag}p];[{tag}bg][{tag}p]overlay=x=0:y=0:format=auto:enable='between(t,{rs:.4},{re:.4})'"
@@ -1433,8 +1455,7 @@ fn compile_single_post_composite_filter(
     }
 }
 
-/// Post-composite visual FX applied AFTER all overlays/sub-videos & text are drawn
-/// (`ColorShift`, `Nightmare`, `Heaven`, `LostMedia`).
+/// Post-composite visual FX (`main_clip_only == false`) applied AFTER all overlays/sub-videos & text.
 pub fn compile_post_composite_effects_ffmpeg_filters(
     effects: &[VideoEffect],
     clip_start: f64,
@@ -1443,26 +1464,16 @@ pub fn compile_post_composite_effects_ffmpeg_filters(
     out_w: u32,
     out_h: u32,
 ) -> Vec<String> {
-    let spd = speed.clamp(0.05, 100.0);
-    let mut filters = Vec::new();
-    let ow = out_w.max(2);
-    let oh = out_h.max(2);
-    for (fx_idx, fx) in effects.iter().enumerate() {
-        if !fx.enabled || !fx.kind.is_post_composite() || fx.end_secs <= fx.start_secs + 0.005 {
-            continue;
-        }
-        let s = fx.start_secs.max(clip_start);
-        let e = fx.end_secs.min(clip_end);
-        if e <= s + 0.005 {
-            continue;
-        }
-        let rs = ((s - clip_start).max(0.0)) / spd;
-        let re = ((e - clip_start).max(0.005)) / spd;
-        if let Some(f) = compile_single_post_composite_filter(fx, fx_idx, "fxp", ow, oh, rs, re) {
-            filters.push(f);
-        }
-    }
-    filters
+    compile_effects_ffmpeg_filters_tagged(
+        effects,
+        clip_start,
+        clip_end,
+        speed,
+        out_w,
+        out_h,
+        "fxp",
+        FxCompileStage::PostCompositeOnly,
+    )
 }
 
 /// Compile audio FX filter chain for all audio-affecting VideoEffects (`Nightmare`, `Heaven`, `LostMedia`)
@@ -1475,6 +1486,32 @@ pub fn compile_effects_audio_filter(
     in_label: &str,
     out_label: &str,
 ) -> Option<String> {
+    compile_effects_audio_filter_scoped(
+        effects,
+        clip_start,
+        clip_end,
+        speed,
+        in_label,
+        out_label,
+        None,
+        "afx",
+    )
+}
+
+/// Scoped variant: `only_main_clip = Some(true)` compiles ONLY effects with `main_clip_only == true`
+/// (for `[abase]` before mixing), while `Some(false)` compiles effects with `main_clip_only == false`
+/// (for mixed audio after mixing).
+#[allow(clippy::too_many_arguments)]
+pub fn compile_effects_audio_filter_scoped(
+    effects: &[VideoEffect],
+    clip_start: f64,
+    clip_end: f64,
+    speed: f64,
+    in_label: &str,
+    out_label: &str,
+    only_main_clip: Option<bool>,
+    tag_prefix: &str,
+) -> Option<String> {
     let spd = speed.clamp(0.05, 100.0);
     let mut active_kinds: Vec<(EffectKind, Vec<String>)> = Vec::new();
 
@@ -1483,6 +1520,11 @@ pub fn compile_effects_audio_filter(
         for fx in effects {
             if !fx.enabled || fx.kind != kind || fx.end_secs <= fx.start_secs + 0.005 {
                 continue;
+            }
+            if let Some(want_main) = only_main_clip {
+                if fx.main_clip_only != want_main {
+                    continue;
+                }
             }
             let s = fx.start_secs.max(clip_start);
             let e = fx.end_secs.min(clip_end);
@@ -1509,10 +1551,10 @@ pub fn compile_effects_audio_filter(
         let stage_out = if is_last {
             out_label.to_string()
         } else {
-            format!("[afxst{stage_i}]")
+            format!("[{tag_prefix}st{stage_i}]")
         };
         let expr = windows.join("+");
-        let tag = format!("afx{stage_i}");
+        let tag = format!("{tag_prefix}{stage_i}");
         let chain = match kind {
             EffectKind::Nightmare => {
                 // Cursed demonic distortion: pitch drop (duration-preserving), heavy 4-bit crush,
@@ -1569,10 +1611,17 @@ mod tests {
         assert!(during.zoom_factor > 1.2);
         assert!(during.color_wash.is_some());
 
-        let filters = compile_effects_ffmpeg_filters(&[zoom, flash], 0.5, 4.0, 1.0, 640, 360);
+        let filters = compile_post_composite_effects_ffmpeg_filters(&[zoom.clone(), flash.clone()], 0.5, 4.0, 1.0, 640, 360);
         assert!(filters.len() >= 10);
         assert!(filters[0].contains("eval=frame") && filters[0].contains("crop="));
         assert!(filters[1].contains("drawbox="));
+
+        // Toggling `main_clip_only = true` routes the effect into pre-composite (`compile_effects_ffmpeg_filters`)
+        let mut main_zoom = zoom;
+        main_zoom.main_clip_only = true;
+        let pre_filters = compile_effects_ffmpeg_filters(&[main_zoom, flash], 0.5, 4.0, 1.0, 640, 360);
+        assert_eq!(pre_filters.len(), 1);
+        assert!(pre_filters[0].contains("crop="));
 
         // Invert Colors live preview pixel shader + FFmpeg filter
         let mut inv = VideoEffect::new(3, EffectKind::Invert, 0.5, 4.0);
@@ -1584,7 +1633,7 @@ mod tests {
         let dst = apply_pixel_effects_preview(&src, 2, 1, &eval_inv);
         assert_eq!(&dst[0..4], &[15, 235, 245, 255]);
         assert_eq!(&dst[4..8], &[255, 0, 127, 255]);
-        let inv_filters = compile_effects_ffmpeg_filters(&[inv], 0.0, 4.0, 1.0, 640, 360);
+        let inv_filters = compile_post_composite_effects_ffmpeg_filters(&[inv], 0.0, 4.0, 1.0, 640, 360);
         assert_eq!(inv_filters.len(), 1);
         assert!(
             inv_filters[0].contains("negate=negate_alpha=0")
@@ -1682,11 +1731,19 @@ mod tests {
         assert_eq!(post.len(), 4);
 
         // Heaven brightens a mid-gray frame; LostMedia introduces scanlines/warmth; Nightmare crushes/inverts
+        // None of Nightmare/Heaven/LostMedia draw center-box vignette overlays or shake the screen!
+        let ev_nm = evaluate_effects_preview(&[nm.clone()], 1.0);
+        assert_eq!(ev_nm.shake_offset_norm, (0.0, 0.0), "Nightmare must not shake the screen");
+        assert!((ev_nm.zoom_factor - 1.0).abs() < 1e-5, "Nightmare must not zoom the screen");
+        assert_eq!(ev_nm.vignette_alpha, 0.0, "Nightmare must not draw square vignette border");
+
         let ev_hv = evaluate_effects_preview(&[hv.clone()], 1.0);
+        assert_eq!(ev_hv.vignette_alpha, 0.0, "Heaven must not draw square vignette border");
         let out_hv = apply_pixel_effects_preview(&img, w, h, &ev_hv);
         assert!(out_hv[0] > 140, "Heaven should brighten frame, got {}", out_hv[0]);
 
         let ev_lm = evaluate_effects_preview(&[lm.clone()], 1.0);
+        assert_eq!(ev_lm.vignette_alpha, 0.0, "LostMedia must not draw square vignette border");
         let out_lm = apply_pixel_effects_preview(&img, w, h, &ev_lm);
         assert_ne!(out_lm, img, "LostMedia must transform frame");
 

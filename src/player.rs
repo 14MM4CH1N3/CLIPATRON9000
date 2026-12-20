@@ -119,6 +119,7 @@ impl PlaybackSession {
         playback_base_speed: f64,
         speed_regions: &[SpeedRegion],
         audio_effects: &[crate::effects::VideoEffect],
+        audio_effect_regions: &[crate::export::AudioEffectRegion],
         stream_handle: Option<&OutputStreamHandle>,
         effective_volume: f32,
         video_only: bool,
@@ -391,6 +392,9 @@ impl PlaybackSession {
         let has_audio_fx = audio_effects
             .iter()
             .any(|f| f.enabled && f.kind.affects_audio() && f.end_secs > start_secs + 0.005);
+        let has_timed_audio_fx = audio_effect_regions
+            .iter()
+            .any(|r| r.is_active() && r.end_secs > start_secs + 0.005);
 
         if wants_audio {
             if let Some(handle) = stream_handle {
@@ -405,6 +409,7 @@ impl PlaybackSession {
                         && !has_audio_speed
                         && !any_seg_speed
                         && !has_audio_fx
+                        && !has_timed_audio_fx
                     {
                         if let Some(track_idx) = audio_slices[0].valid_track {
                             a_cmd
@@ -462,9 +467,37 @@ impl PlaybackSession {
                                 base_chain.push(',');
                                 base_chain.push_str(f);
                             }
-                            base_chain.push_str("[abase]");
+                            base_chain.push_str("[abase_raw]");
                             fc_parts.push(base_chain);
-                            mix_labels.push("[abase]".to_string());
+                            let mut base_lbl = "[abase_raw]".to_string();
+                            let fx_end = total_dur.max(start_secs + 0.05);
+                            if let Some(mfx) = crate::export::compile_timed_audio_fx_regions(
+                                audio_effect_regions,
+                                crate::export::AudioEffectTarget::MainClipOnly,
+                                start_secs,
+                                fx_end,
+                                1.0,
+                                &base_lbl,
+                                "[abase_tfx]",
+                                "pmain",
+                            ) {
+                                fc_parts.push(mfx);
+                                base_lbl = "[abase_tfx]".to_string();
+                            }
+                            if let Some(mfx_v) = crate::effects::compile_effects_audio_filter_scoped(
+                                audio_effects,
+                                start_secs,
+                                fx_end,
+                                1.0,
+                                &base_lbl,
+                                "[abase_vfx]",
+                                Some(true),
+                                "pafxmain",
+                            ) {
+                                fc_parts.push(mfx_v);
+                                base_lbl = "[abase_vfx]".to_string();
+                            }
+                            mix_labels.push(base_lbl);
                         } else {
                             fc_parts.push(format!(
                                 "anullsrc=r={AUDIO_SAMPLE_RATE}:cl=stereo:d={remaining_dur:.6}[abase]"
@@ -516,16 +549,30 @@ impl PlaybackSession {
                             if le.delay_ms > 0 {
                                 chain.push_str(&format!(",adelay={0}|{0}", le.delay_ms));
                             }
-                            let lbl = format!("[ae{k}]");
+                            let mut lbl = format!("[ae{k}]");
                             chain.push_str(&lbl);
                             fc_parts.push(chain);
+                            let sub_target = if le.ext.id >= 1_000_000 {
+                                crate::export::AudioEffectTarget::OverlayAudio(le.ext.id - 1_000_000)
+                            } else {
+                                crate::export::AudioEffectTarget::ExternalAudio(le.ext.id)
+                            };
+                            if let Some(sub_fx) = crate::export::compile_timed_audio_fx_regions(
+                                audio_effect_regions,
+                                sub_target,
+                                start_secs,
+                                total_dur.max(start_secs + 0.05),
+                                1.0,
+                                &lbl,
+                                &format!("[aefx{k}]"),
+                                &format!("psub{k}"),
+                            ) {
+                                fc_parts.push(sub_fx);
+                                lbl = format!("[aefx{k}]");
+                            }
                             mix_labels.push(lbl);
                             next_in += 1;
                         }
-
-                        let any_main_only = speed_regions
-                            .iter()
-                            .any(|r| r.enabled && r.main_clip_only && r.end_secs > r.start_secs + 0.005);
 
                         let apply_speed_chain =
                             |fc: &mut Vec<String>, in_lbl: &str, out_lbl: &str, segs: &[(f64, f64, f64)], tag: &str| {
@@ -560,49 +607,48 @@ impl PlaybackSession {
                                 }
                             };
 
-                        let mut final_audio_label = if has_audio_speed && any_main_only && mix_labels.len() > 1 {
-                            // Main-clip-only speed: speed up ONLY `[abase]` so external/overlay audios stay 1×!
-                            apply_speed_chain(&mut fc_parts, "[abase]", "[abasespd]", &speed_segs, "amsp");
-                            let mut new_mix = mix_labels.clone();
-                            if let Some(first) = new_mix.first_mut() {
-                                if first == "[abase]" {
-                                    *first = "[abasespd]".to_string();
-                                }
-                            }
-                            let n_inputs = new_mix.len();
-                            fc_parts.push(format!(
-                                "{}amix=inputs={n_inputs}:duration=first:dropout_transition=0:normalize=0[aout]",
-                                new_mix.join("")
-                            ));
-                            "[aout]".to_string()
+                        let n_inputs = mix_labels.len();
+                        let pre_speed_label = if n_inputs == 1 {
+                            mix_labels[0].clone()
                         } else {
-                            let n_inputs = mix_labels.len();
-                            let pre_speed_label = if n_inputs == 1 {
-                                "[abase]".to_string()
-                            } else {
-                                fc_parts.push(format!(
-                                    "{}amix=inputs={n_inputs}:duration=first:dropout_transition=0:normalize=0[amixed]",
-                                    mix_labels.join("")
-                                ));
-                                "[amixed]".to_string()
-                            };
-                            if !has_audio_speed {
-                                pre_speed_label
-                            } else {
-                                apply_speed_chain(&mut fc_parts, &pre_speed_label, "[aout]", &speed_segs, "asp");
-                                "[aout]".to_string()
-                            }
+                            fc_parts.push(format!(
+                                "{}amix=inputs={n_inputs}:duration=first:dropout_transition=0:normalize=0[amixed]",
+                                mix_labels.join("")
+                            ));
+                            "[amixed]".to_string()
+                        };
+                        let mut final_audio_label = if !has_audio_speed {
+                            pre_speed_label
+                        } else {
+                            apply_speed_chain(&mut fc_parts, &pre_speed_label, "[aout]", &speed_segs, "asp");
+                            "[aout]".to_string()
                         };
 
+                        let avg_spd = playback_base_speed.clamp(0.05, 100.0);
+                        let fx_end = total_dur.max(start_secs + 0.05);
+                        if let Some(all_fx) = crate::export::compile_timed_audio_fx_regions(
+                            audio_effect_regions,
+                            crate::export::AudioEffectTarget::AllAudio,
+                            start_secs,
+                            fx_end,
+                            avg_spd,
+                            &final_audio_label,
+                            "[atallout]",
+                            "pall",
+                        ) {
+                            fc_parts.push(all_fx);
+                            final_audio_label = "[atallout]".to_string();
+                        }
                         if has_audio_fx {
-                            let avg_spd = playback_base_speed.clamp(0.05, 100.0);
-                            if let Some(afx) = crate::effects::compile_effects_audio_filter(
+                            if let Some(afx) = crate::effects::compile_effects_audio_filter_scoped(
                                 audio_effects,
                                 start_secs,
-                                total_dur.max(start_secs + 0.05),
+                                fx_end,
                                 avg_spd,
                                 &final_audio_label,
                                 "[afxout]",
+                                Some(false),
+                                "pafxall",
                             ) {
                                 fc_parts.push(afx);
                                 final_audio_label = "[afxout]".to_string();
@@ -1005,6 +1051,7 @@ pub struct VideoPlayer {
     playback_base_speed: f64,
     speed_regions: Vec<SpeedRegion>,
     audio_effects: Vec<crate::effects::VideoEffect>,
+    audio_effect_regions: Vec<crate::export::AudioEffectRegion>,
     selected_subtitle_track: Option<usize>,
 
     texture: Option<TextureHandle>,
@@ -1068,6 +1115,7 @@ impl VideoPlayer {
             playback_base_speed: 1.0,
             speed_regions: Vec::new(),
             audio_effects: Vec::new(),
+            audio_effect_regions: Vec::new(),
             selected_subtitle_track: None,
             texture: None,
             displayed_frame: None,
@@ -1491,6 +1539,31 @@ impl VideoPlayer {
         }
     }
 
+    pub fn set_playback_audio_effect_regions(
+        &mut self,
+        regions: &[crate::export::AudioEffectRegion],
+        ctx: &egui::Context,
+    ) {
+        let relevant: Vec<crate::export::AudioEffectRegion> = regions
+            .iter()
+            .filter(|r| r.is_active())
+            .cloned()
+            .collect();
+        if self.audio_effect_regions == relevant {
+            return;
+        }
+        self.audio_effect_regions = relevant;
+        if !self.has_media() {
+            return;
+        }
+        if self.playing {
+            let pos = self.current_pos_secs;
+            self.start_playback_at(pos, ctx);
+        } else {
+            self.session_desynced_by_step = true;
+        }
+    }
+
     pub fn set_segment_subtitle_track(
         &mut self,
         seg_idx: usize,
@@ -1647,6 +1720,7 @@ impl VideoPlayer {
                     &[],
                     None,
                     1.0,
+                    &[],
                     &[],
                     &[],
                     None,
@@ -1815,6 +1889,7 @@ impl VideoPlayer {
             self.playback_base_speed,
             &self.speed_regions,
             &self.audio_effects,
+            &self.audio_effect_regions,
             self.audio_handle.as_ref(),
             self.effective_volume(),
             false,
@@ -2493,6 +2568,7 @@ mod tests {
                 &[],
                 None,
                 1.0,
+                &[],
                 &[],
                 &[],
                 None,

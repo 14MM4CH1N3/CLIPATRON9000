@@ -32,10 +32,10 @@ Switch modes from the top navigation bar:
 - **Split, Cut Out & Insert**: Split the main clip at the playhead (`Split`), remove the `[Start..Finish]` selection as a jump cut (`Cut Out`), or insert another video/GIF/image directly between split halves (`Insert Clip`).
 - **Freeze Frames**: Enter a hold duration (up to `3600s`) and click `Freeze` to pause on the current frame and extend it seamlessly.
 - **Still Images as Clips**: Load PNG/JPG/WebP/BMP files as timeline clips with an editable `Duration (s)` input.
-- **Main-Clip-Only Speed Zones**: Toggle `Main clip only` on any Speed Zone (in the FX/Spd tab) to speed up/slow down just the main clip while keeping overlays, text, and external audio running at 1× speed.
-- **Snap Markers & Magnetic Snapping**: Press `M` or click `+ Marker` to place snap markers along the timeline. Dragging or resizing timeline bars magnetically snaps both left and right edges to the playhead, markers, trim bounds, and segment cuts (hold `Ctrl` to bypass).
-- **Direct Selection & Context Menus**:
-  - Click any timeline bar directly (overlays, audio, mute regions, text, effects, speed zones) to select it.
+- **Bake Speed Zones into Segments**: Click **Bake into Segment** on any Speed Zone (in the FX/Spd tab) to split the main clip at `[start, end]`, create a separate sped-up/slowed-down clip segment, and remove the speed zone from the timeline.
+- **Snap Markers & Magnetic Snapping**: Press `M` or click `+ Marker` to place snap markers along the timeline, and **right-click directly on a marker** to remove it. Dragging or resizing timeline bars magnetically snaps both left and right edges to the playhead, markers, trim bounds, and segment cuts (hold `Ctrl` to bypass).
+- **Direct Selection, Deselect & Context Menus**:
+  - Click any timeline bar directly (overlays, audio, mute regions, text, effects, speed zones, timed audio FX) to select it, or click **VIDEO** in the top-left of the timeline to deselect everything.
   - `Alt+Click` jumps the playhead to an item's **start** frame; `Shift+Alt+Click` jumps to its **end** frame.
   - Right-click video, overlay, or audio bars for quick Timeline Start/End/Length (`Now` buttons), Internal Source Start/End cropping, Speed, Duplicate, Delete, and **Open Item Timeline (Effects)...** for editing per-overlay effects directly.
   - Press `Backspace` / `Delete` to remove hovered or selected overlays, clips, effects, audio, or text items directly.
@@ -64,13 +64,15 @@ Every effect previews live in the viewport (including audio effects!) and matche
   - **Heaven Mode**: Radiant golden-white overexposed bloom and soft angelic halo paired with bright cathedral reverb/echo audio in both live preview and export.
   - **Lost Media**: Authentic degraded VHS/CRT archival broadcast look (chroma bleed, rolling tracking tear, scanlines, faded tint, static snow) paired with muffled warbled VHS tape audio in both live preview and export.
 - **Fade In / Fade Out**: Optional `Black out before/after fade` toggle (defaults OFF so pre/post frames remain normal video).
+- **Main Clip Only Toggle on All Effects**: Every visual & audio effect can be toggled between **All Layers** (default, affecting main clip + overlays + text) and **Main Clip Only** (leaving overlays/sub-clips and text untouched).
 - **All FX on Text & Overlays**: Apply visual effects and timed transforms directly to text layers and individual video/GIF/image overlays.
 
 ---
 
-## Audio Mixing FX
+## Audio Mixing FX (Paintable Timeline Sections + Whole-Track Racks)
 
-Available in collapsible **Audio Mixing FX** racks on **Source Audio**, **External Audio**, and **Video Overlay Audio**:
+- **Paintable Timed Audio FX on Timeline**: Create timed Audio FX sections (`Bass`, `Distort`, `Bitcrush`, `Echo`, `Radio`, `Pitch`, `Reverse`, `Flanger`, `Tremolo`, `Treble`) and drag/paint them directly on the timeline targeting **Main Clip Only**, **All Audio**, or any specific **Sub-Clip** (external audio track or video overlay) — working in both live preview and export.
+- **Whole-Track Audio Mixing FX**: Also available in collapsible **Audio Mixing FX** racks on **Source Audio**, **External Audio**, and **Video Overlay Audio**:
 - Volume boost (beyond 200%) & pitch shift (`-48` to `+48` semitones)
 - Bass / Treble EQ (`-24 dB` to `+36 dB`)
 - Echo (mix + delay ms)

@@ -273,9 +273,6 @@ pub struct SpeedRegion {
     /// Relative speed multiplier during `[start_secs, end_secs]` (e.g. 0.5 = half speed, 2.0 = 2x speed).
     pub speed: f64,
     pub enabled: bool,
-    /// When `true`, apply only to the main clip segment while keeping overlay/text/audio timing intact.
-    #[serde(default)]
-    pub main_clip_only: bool,
 }
 
 /// Partition `[clip_start, clip_end]` into contiguous `(src_start, src_end, effective_speed)`
@@ -533,6 +530,175 @@ pub fn build_audio_fx_filters(fx: &AudioFxSettings) -> Vec<String> {
         out.push("areverse".to_string());
     }
     out
+}
+
+/// Which audio track a timed paintable `AudioEffectRegion` applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AudioEffectTarget {
+    /// Apply ONLY to the main clip's source audio (leaving sub-clips untouched).
+    MainClipOnly,
+    /// Apply to all mixed audio (main clip + all sub-clips).
+    AllAudio,
+    /// Apply ONLY to a specific external audio sub-clip (`ExternalAudioConfig.id`).
+    ExternalAudio(u64),
+    /// Apply ONLY to a specific video overlay's audio (`ImageOverlay.id`).
+    OverlayAudio(u64),
+}
+
+impl Default for AudioEffectTarget {
+    fn default() -> Self {
+        Self::MainClipOnly
+    }
+}
+
+/// A timed, paintable audio effect section on the timeline (works for Main Clip Only, All Audio,
+/// or any individual external audio / video overlay sub-clip in both live preview and export).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioEffectRegion {
+    pub id: u64,
+    pub enabled: bool,
+    pub start_secs: f64,
+    pub end_secs: f64,
+    #[serde(default)]
+    pub target: AudioEffectTarget,
+    /// Pitch shift in semitones during `[start_secs, end_secs]` (`-24..=+24`, default `0.0`).
+    #[serde(default)]
+    pub pitch_semitones: f32,
+    #[serde(default)]
+    pub fx: AudioFxSettings,
+}
+
+impl AudioEffectRegion {
+    pub fn is_active(&self) -> bool {
+        self.enabled
+            && self.end_secs > self.start_secs + 0.005
+            && (self.fx.is_active() || self.pitch_semitones.abs() > 0.05)
+    }
+
+    pub fn summary_label(&self) -> String {
+        let mut tags: Vec<String> = Vec::new();
+        if self.pitch_semitones.abs() > 0.05 {
+            tags.push(format!("Pitch {:+.1}", self.pitch_semitones));
+        }
+        if self.fx.bass_db.abs() > 0.1 {
+            tags.push(format!("Bass {:+.0}dB", self.fx.bass_db));
+        }
+        if self.fx.treble_db.abs() > 0.1 {
+            tags.push(format!("Treble {:+.0}dB", self.fx.treble_db));
+        }
+        if self.fx.distortion > 0.01 {
+            tags.push("Distort".to_string());
+        }
+        if self.fx.bitcrush > 0.01 {
+            tags.push("Bitcrush".to_string());
+        }
+        if self.fx.echo_mix > 0.01 {
+            tags.push("Echo".to_string());
+        }
+        if self.fx.radio_filter {
+            tags.push("Radio".to_string());
+        }
+        if self.fx.flanger {
+            tags.push("Flanger".to_string());
+        }
+        if self.fx.tremolo_hz > 0.05 {
+            tags.push("Tremolo".to_string());
+        }
+        if self.fx.reverse {
+            tags.push("Reverse".to_string());
+        }
+        if tags.is_empty() {
+            "Audio FX".to_string()
+        } else {
+            tags.join(" + ")
+        }
+    }
+}
+
+/// Compile timed paintable `AudioEffectRegion`s matching `target` over `[clip_start, clip_end]` into
+/// a dry/wet gated FFmpeg filter graph stage — shared by BOTH live preview (`player.rs`) and export!
+#[allow(clippy::too_many_arguments)]
+pub fn compile_timed_audio_fx_regions(
+    regions: &[AudioEffectRegion],
+    target: AudioEffectTarget,
+    clip_start: f64,
+    clip_end: f64,
+    speed: f64,
+    in_label: &str,
+    out_label: &str,
+    tag_prefix: &str,
+) -> Option<String> {
+    let spd = speed.clamp(0.05, 100.0);
+    let mut matching: Vec<(f64, f64, &AudioEffectRegion)> = Vec::new();
+    for r in regions {
+        if !r.is_active() || r.target != target {
+            continue;
+        }
+        let s = r.start_secs.max(clip_start);
+        let e = r.end_secs.min(clip_end);
+        if e <= s + 0.005 {
+            continue;
+        }
+        let rs = ((s - clip_start).max(0.0)) / spd;
+        let re = ((e - clip_start).max(0.005)) / spd;
+        matching.push((rs, re, r));
+    }
+    if matching.is_empty() {
+        return None;
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur_in = in_label.to_string();
+    for (idx, (rs, re, reg)) in matching.iter().enumerate() {
+        let is_last = idx + 1 == matching.len();
+        let stage_out = if is_last {
+            out_label.to_string()
+        } else {
+            format!("[{tag_prefix}s{idx}]")
+        };
+        let tag = format!("{tag_prefix}r{idx}");
+        let mut fx_no_rev = reg.fx.clone();
+        let wants_reverse = fx_no_rev.reverse;
+        fx_no_rev.reverse = false;
+
+        let mut wet_filters: Vec<String> = Vec::new();
+        if let Some(ps) = build_pitch_and_speed_audio_filter(1.0, reg.pitch_semitones, 48000) {
+            wet_filters.push(ps);
+        }
+        wet_filters.extend(build_audio_fx_filters(&fx_no_rev));
+
+        let expr = format!("between(t,{rs:.4},{re:.4})");
+        if wants_reverse {
+            let delay_ms = (rs * 1000.0).round().max(0.0) as u64;
+            let mut seg_chain = format!(
+                "atrim=start={rs:.4}:end={re:.4},asetpts=PTS-STARTPTS,areverse"
+            );
+            if !wet_filters.is_empty() {
+                seg_chain.push(',');
+                seg_chain.push_str(&wet_filters.join(","));
+            }
+            if delay_ms > 0 {
+                seg_chain.push_str(&format!(",adelay={delay_ms}|{delay_ms}"));
+            }
+            parts.push(format!(
+                "{cur_in}asplit[{tag}a][{tag}b];[{tag}a]volume=enable='{expr}':volume=0[{tag}ac];[{tag}b]{seg_chain}[{tag}bc];[{tag}ac][{tag}bc]amix=inputs=2:duration=first:dropout_transition=0:normalize=0{stage_out}"
+            ));
+        } else if !wet_filters.is_empty() {
+            let chain = wet_filters.join(",");
+            parts.push(format!(
+                "{cur_in}asplit[{tag}a][{tag}b];[{tag}a]volume=enable='{expr}':volume=0[{tag}ac];[{tag}b]{chain},volume=enable='not({expr})':volume=0[{tag}bc];[{tag}ac][{tag}bc]amix=inputs=2:duration=first:dropout_transition=0:normalize=0{stage_out}"
+            ));
+        } else {
+            continue;
+        }
+        cur_in = stage_out;
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(";"))
+    }
 }
 
 impl SourceAudioSettings {
@@ -1065,6 +1231,8 @@ pub struct ExportRequest {
     pub overlays: Vec<ImageOverlay>,
     pub effects: Vec<crate::effects::VideoEffect>,
     pub speed_regions: Vec<SpeedRegion>,
+    /// Timed paintable audio effect regions targeting MainClipOnly, AllAudio, or individual sub-clips.
+    pub audio_effect_regions: Vec<AudioEffectRegion>,
     /// Optional explicit output framerate (None = auto/source, preserving high-FPS overlays).
     pub output_fps: Option<f64>,
     /// When `false`, exports audio only (no video stream) from the active audio tracks.
@@ -2526,6 +2694,7 @@ fn build_ffmpeg_command(
         pitch_semitones: f32,
         audio_fx: AudioFxSettings,
         atrim_dur: Option<f64>,
+        source_target: AudioEffectTarget,
     }
     let mut attached_exts: Vec<AttachedExtAudio> = Vec::new();
     if !is_pass1 {
@@ -2579,6 +2748,7 @@ fn build_ffmpeg_command(
                 pitch_semitones: ext.pitch_semitones.clamp(-48.0, 48.0),
                 audio_fx: ext.audio_fx.clone(),
                 atrim_dur: None,
+                source_target: AudioEffectTarget::ExternalAudio(ext.id),
             });
         }
 
@@ -2658,6 +2828,7 @@ fn build_ffmpeg_command(
                 pitch_semitones: ov.audio_pitch_semitones.clamp(-48.0, 48.0),
                 audio_fx: ov.audio_fx.clone(),
                 atrim_dur: needs_loop.then_some(src_read_dur),
+                source_target: AudioEffectTarget::OverlayAudio(ov.id),
             });
         }
     }
@@ -2704,10 +2875,20 @@ fn build_ffmpeg_command(
                 .audio_track
                 .is_some_and(|i| i < sl.seg.media.audio_tracks.len())
     });
+    let has_timed_audio_fx = req
+        .audio_effect_regions
+        .iter()
+        .any(|r| r.is_active() && r.end_secs > req.start_secs + 0.005 && r.start_secs < req.end_secs - 0.005);
+    let has_fx_audio = req
+        .effects
+        .iter()
+        .any(|f| f.enabled && f.kind.affects_audio() && f.end_secs > f.start_secs + 0.005);
     let needs_complex_audio = !attached_exts.is_empty()
         || mute_video_audio
         || is_multi_or_still
-        || req.source_audio.has_modifications();
+        || req.source_audio.has_modifications()
+        || has_timed_audio_fx
+        || has_fx_audio;
 
     let effect_filters = crate::effects::compile_effects_ffmpeg_filters(
         &req.effects,
@@ -2721,7 +2902,7 @@ fn build_ffmpeg_command(
     let has_post_effects = req
         .effects
         .iter()
-        .any(|f| f.enabled && f.kind.is_post_composite());
+        .any(|f| f.enabled && !f.main_clip_only && f.end_secs > f.start_secs + 0.005);
     let use_filter_complex = is_multi_or_still
         || has_visual_layers
         || has_bitmap_sub
@@ -3095,16 +3276,43 @@ fn build_ffmpeg_command(
                             seg_a_labels.push(lbl);
                         }
                         if seg_a_labels.len() == 1 {
-                            append_src_speed_audio(&mut fc_parts, &seg_a_labels[0], "[abase]");
+                            append_src_speed_audio(&mut fc_parts, &seg_a_labels[0], "[abase_raw]");
                         } else {
                             fc_parts.push(format!(
                                 "{}concat=n={}:v=0:a=1[aconcat]",
                                 seg_a_labels.join(""),
                                 seg_a_labels.len()
                             ));
-                            append_src_speed_audio(&mut fc_parts, "[aconcat]", "[abase]");
+                            append_src_speed_audio(&mut fc_parts, "[aconcat]", "[abase_raw]");
                         }
-                        mix_labels.push("[abase]".to_string());
+                        let mut base_lbl = "[abase_raw]".to_string();
+                        if let Some(mfx) = compile_timed_audio_fx_regions(
+                            &req.audio_effect_regions,
+                            AudioEffectTarget::MainClipOnly,
+                            req.start_secs,
+                            req.end_secs,
+                            speed,
+                            &base_lbl,
+                            "[abase_tfx]",
+                            "tmc",
+                        ) {
+                            fc_parts.push(mfx);
+                            base_lbl = "[abase_tfx]".to_string();
+                        }
+                        if let Some(mfx_v) = crate::effects::compile_effects_audio_filter_scoped(
+                            &req.effects,
+                            req.start_secs,
+                            req.end_secs,
+                            speed,
+                            &base_lbl,
+                            "[abase_vfx]",
+                            Some(true),
+                            "afxmain",
+                        ) {
+                            fc_parts.push(mfx_v);
+                            base_lbl = "[abase_vfx]".to_string();
+                        }
+                        mix_labels.push(base_lbl);
                     } else {
                         fc_parts.push(format!(
                             "anullsrc=r=48000:cl=stereo:d={output_duration:.6}[abase]"
@@ -3138,14 +3346,27 @@ fn build_ffmpeg_command(
                         if att.delay_ms > 0 {
                             e_chain.push_str(&format!(",adelay={0}|{0}", att.delay_ms));
                         }
-                        let lbl = format!("[ae{k}]");
+                        let mut lbl = format!("[ae{k}]");
                         e_chain.push_str(&lbl);
                         fc_parts.push(e_chain);
+                        if let Some(sub_fx) = compile_timed_audio_fx_regions(
+                            &req.audio_effect_regions,
+                            att.source_target,
+                            req.start_secs,
+                            req.end_secs,
+                            speed,
+                            &lbl,
+                            &format!("[aefx{k}]"),
+                            &format!("tsub{k}"),
+                        ) {
+                            fc_parts.push(sub_fx);
+                            lbl = format!("[aefx{k}]");
+                        }
                         mix_labels.push(lbl);
                     }
 
                     if mix_labels.len() == 1 {
-                        mapped_audio_label = Some("[abase]".to_string());
+                        mapped_audio_label = Some(mix_labels[0].clone());
                     } else {
                         let inputs_str = mix_labels.join("");
                         let n_inputs = mix_labels.len();
@@ -3168,8 +3389,35 @@ fn build_ffmpeg_command(
                         fc_parts.push(format!(
                             "[0:a:{v_track}]aformat=sample_rates=48000:channel_layouts=stereo,asetpts=PTS-STARTPTS[apre]"
                         ));
-                        append_src_speed_audio(&mut fc_parts, "[apre]", "[abase]");
-                        mix_labels.push("[abase]".to_string());
+                        append_src_speed_audio(&mut fc_parts, "[apre]", "[abase_raw]");
+                        let mut base_lbl = "[abase_raw]".to_string();
+                        if let Some(mfx) = compile_timed_audio_fx_regions(
+                            &req.audio_effect_regions,
+                            AudioEffectTarget::MainClipOnly,
+                            req.start_secs,
+                            req.end_secs,
+                            speed,
+                            &base_lbl,
+                            "[abase_tfx]",
+                            "tmc",
+                        ) {
+                            fc_parts.push(mfx);
+                            base_lbl = "[abase_tfx]".to_string();
+                        }
+                        if let Some(mfx_v) = crate::effects::compile_effects_audio_filter_scoped(
+                            &req.effects,
+                            req.start_secs,
+                            req.end_secs,
+                            speed,
+                            &base_lbl,
+                            "[abase_vfx]",
+                            Some(true),
+                            "afxmain",
+                        ) {
+                            fc_parts.push(mfx_v);
+                            base_lbl = "[abase_vfx]".to_string();
+                        }
+                        mix_labels.push(base_lbl);
                     } else {
                         // Silent base bed of exact clip duration anchors amix so multiple spaced SFX tracks stay aligned.
                         fc_parts.push(format!(
@@ -3204,9 +3452,22 @@ fn build_ffmpeg_command(
                         if att.delay_ms > 0 {
                             e_chain.push_str(&format!(",adelay={0}|{0}", att.delay_ms));
                         }
-                        let lbl = format!("[ae{k}]");
+                        let mut lbl = format!("[ae{k}]");
                         e_chain.push_str(&lbl);
                         fc_parts.push(e_chain);
+                        if let Some(sub_fx) = compile_timed_audio_fx_regions(
+                            &req.audio_effect_regions,
+                            att.source_target,
+                            req.start_secs,
+                            req.end_secs,
+                            speed,
+                            &lbl,
+                            &format!("[aefx{k}]"),
+                            &format!("tsub{k}"),
+                        ) {
+                            fc_parts.push(sub_fx);
+                            lbl = format!("[aefx{k}]");
+                        }
                         mix_labels.push(lbl);
                     }
 
@@ -3222,12 +3483,43 @@ fn build_ffmpeg_command(
                     ));
                     mapped_audio_label = Some("[aout]".to_string());
                 } else if let Some(v_track) = valid_video_audio {
-                    if !src_audio_suffix.is_empty() || has_speed_regions {
+                    if !src_audio_suffix.is_empty()
+                        || has_speed_regions
+                        || has_timed_audio_fx
+                        || has_fx_audio
+                    {
                         fc_parts.push(format!(
                             "[0:a:{v_track}]aformat=sample_rates=48000:channel_layouts=stereo,asetpts=PTS-STARTPTS[apre]"
                         ));
-                        append_src_speed_audio(&mut fc_parts, "[apre]", "[aout]");
-                        mapped_audio_label = Some("[aout]".to_string());
+                        append_src_speed_audio(&mut fc_parts, "[apre]", "[abase_raw]");
+                        let mut base_lbl = "[abase_raw]".to_string();
+                        if let Some(mfx) = compile_timed_audio_fx_regions(
+                            &req.audio_effect_regions,
+                            AudioEffectTarget::MainClipOnly,
+                            req.start_secs,
+                            req.end_secs,
+                            speed,
+                            &base_lbl,
+                            "[abase_tfx]",
+                            "tmc",
+                        ) {
+                            fc_parts.push(mfx);
+                            base_lbl = "[abase_tfx]".to_string();
+                        }
+                        if let Some(mfx_v) = crate::effects::compile_effects_audio_filter_scoped(
+                            &req.effects,
+                            req.start_secs,
+                            req.end_secs,
+                            speed,
+                            &base_lbl,
+                            "[abase_vfx]",
+                            Some(true),
+                            "afxmain",
+                        ) {
+                            fc_parts.push(mfx_v);
+                            base_lbl = "[abase_vfx]".to_string();
+                        }
+                        mapped_audio_label = Some(base_lbl);
                     } else {
                         mapped_audio_label = Some(format!("0:a:{v_track}"));
                     }
@@ -3235,33 +3527,57 @@ fn build_ffmpeg_command(
             }
         }
 
-        // 4b) Apply audio-affecting FX (Nightmare Mode, Heaven Mode, Lost Media)
-        if !is_pass1
-            && req
-                .effects
-                .iter()
-                .any(|f| f.enabled && f.kind.affects_audio())
-        {
+        // 4b) Apply post-mix All-Audio timed FX + non-main-clip-only VideoEffect audio FX
+        if !is_pass1 {
             if let Some(ref cur_a) = mapped_audio_label {
-                let norm_in = if cur_a.starts_with('[') {
-                    cur_a.clone()
-                } else {
-                    fc_parts.push(format!(
-                        "[{cur_a}]aformat=sample_rates=48000:channel_layouts=stereo[anmpre]"
-                    ));
-                    "[anmpre]".to_string()
+                let mut cur_lbl = cur_a.clone();
+                let ensure_norm = |parts: &mut Vec<String>, lbl: &mut String| {
+                    if !lbl.starts_with('[') {
+                        parts.push(format!(
+                            "[{lbl}]aformat=sample_rates=48000:channel_layouts=stereo[anmpre]"
+                        ));
+                        *lbl = "[anmpre]".to_string();
+                    }
                 };
-                if let Some(afx_filter) = crate::effects::compile_effects_audio_filter(
-                    &req.effects,
-                    req.start_secs,
-                    req.end_secs,
-                    speed,
-                    &norm_in,
-                    "[anmout]",
-                ) {
-                    fc_parts.push(afx_filter);
-                    mapped_audio_label = Some("[anmout]".to_string());
+                if req.audio_effect_regions.iter().any(|r| {
+                    r.is_active() && r.target == AudioEffectTarget::AllAudio
+                }) {
+                    ensure_norm(&mut fc_parts, &mut cur_lbl);
+                    if let Some(all_fx) = compile_timed_audio_fx_regions(
+                        &req.audio_effect_regions,
+                        AudioEffectTarget::AllAudio,
+                        req.start_secs,
+                        req.end_secs,
+                        speed,
+                        &cur_lbl,
+                        "[atallout]",
+                        "tall",
+                    ) {
+                        fc_parts.push(all_fx);
+                        cur_lbl = "[atallout]".to_string();
+                    }
                 }
+                if req
+                    .effects
+                    .iter()
+                    .any(|f| f.enabled && !f.main_clip_only && f.kind.affects_audio())
+                {
+                    ensure_norm(&mut fc_parts, &mut cur_lbl);
+                    if let Some(afx_filter) = crate::effects::compile_effects_audio_filter_scoped(
+                        &req.effects,
+                        req.start_secs,
+                        req.end_secs,
+                        speed,
+                        &cur_lbl,
+                        "[anmout]",
+                        Some(false),
+                        "afxall",
+                    ) {
+                        fc_parts.push(afx_filter);
+                        cur_lbl = "[anmout]".to_string();
+                    }
+                }
+                mapped_audio_label = Some(cur_lbl);
             }
         }
 
@@ -4098,6 +4414,7 @@ mod tests {
             web_optimize: false,
             effects: Vec::new(),
             speed_regions: Vec::new(),
+            audio_effect_regions: Vec::new(),
             include_video: true,
             target_size_mb: None,
             allow_resolution_resize: true,
@@ -4152,6 +4469,7 @@ mod tests {
             web_optimize: true,
             effects: Vec::new(),
             speed_regions: Vec::new(),
+            audio_effect_regions: Vec::new(),
             include_video: true,
             target_size_mb: Some(0.5),
             allow_resolution_resize: true,
@@ -4195,6 +4513,7 @@ mod tests {
                 web_optimize: true,
             effects: Vec::new(),
                 speed_regions: Vec::new(),
+            audio_effect_regions: Vec::new(),
                 include_video: true,
                 target_size_mb: Some(0.5),
                 allow_resolution_resize: true,
@@ -4235,6 +4554,7 @@ mod tests {
                 web_optimize: false,
             effects: Vec::new(),
                 speed_regions: Vec::new(),
+            audio_effect_regions: Vec::new(),
                 include_video: true,
                 target_size_mb: None,
                 allow_resolution_resize: true,
@@ -4348,6 +4668,7 @@ mod tests {
             web_optimize: false,
             effects: Vec::new(),
             speed_regions: Vec::new(),
+            audio_effect_regions: Vec::new(),
             include_video: true,
             target_size_mb: None,
             allow_resolution_resize: true,
@@ -4472,6 +4793,7 @@ mod tests {
             web_optimize: false,
             effects: Vec::new(),
             speed_regions: Vec::new(),
+            audio_effect_regions: Vec::new(),
             include_video: true,
             target_size_mb: None,
             allow_resolution_resize: true,
@@ -4709,6 +5031,7 @@ mod tests {
             web_optimize: false,
             effects: Vec::new(),
             speed_regions: Vec::new(),
+            audio_effect_regions: Vec::new(),
             include_video: true,
             target_size_mb: None,
             allow_resolution_resize: true,
@@ -4877,6 +5200,7 @@ mod tests {
             web_optimize: false,
             effects: Vec::new(),
             speed_regions: Vec::new(),
+            audio_effect_regions: Vec::new(),
             include_video: true,
             target_size_mb: None,
             allow_resolution_resize: true,
@@ -5068,6 +5392,7 @@ mod tests {
             web_optimize: false,
             target_size_mb: None,
             speed_regions: Vec::new(),
+            audio_effect_regions: Vec::new(),
             include_video: true,
             allow_resolution_resize: true,
             output_fps: None,
@@ -5179,6 +5504,7 @@ mod tests {
             web_optimize: false,
             target_size_mb: None,
             speed_regions: Vec::new(),
+            audio_effect_regions: Vec::new(),
             include_video: true,
             allow_resolution_resize: true,
             output_fps: None,
@@ -5276,9 +5602,10 @@ mod tests {
         );
         assert!(ov.has_motion_animation());
 
-        // Invert Colors FX active ONLY from 0.8s to 1.8s
+        // Invert Colors FX active ONLY from 0.8s to 1.8s on Main Clip Only (leaving green overlay untouched!)
         let mut inv_fx = crate::effects::VideoEffect::new(1, crate::effects::EffectKind::Invert, 0.8, 2.0);
         inv_fx.end_secs = 1.8;
+        inv_fx.main_clip_only = true;
 
         let req = ExportRequest {
             media: base_media,
@@ -5309,6 +5636,7 @@ mod tests {
             web_optimize: false,
             target_size_mb: None,
             speed_regions: Vec::new(),
+            audio_effect_regions: Vec::new(),
             include_video: true,
             allow_resolution_resize: true,
             output_fps: None,
@@ -5435,6 +5763,7 @@ mod tests {
             web_optimize: false,
             target_size_mb: None,
             speed_regions: Vec::new(),
+            audio_effect_regions: Vec::new(),
             include_video: true,
             allow_resolution_resize: true,
             output_fps: None,
@@ -5558,6 +5887,7 @@ mod tests {
             overlays: vec![ov.clone()],
             effects: Vec::new(),
             speed_regions: Vec::new(),
+            audio_effect_regions: Vec::new(),
             include_video: true,
             web_optimize: false,
             target_size_mb: None,
@@ -5629,7 +5959,6 @@ mod tests {
             end_secs: 1.5,
             speed: 2.0,
             enabled: true,
-                main_clip_only: false,
         }];
         req.web_optimize = true;
         req.target_size_mb = Some(0.08);
@@ -5659,7 +5988,6 @@ mod tests {
                 end_secs: 4.0,
                 speed: 2.0,
                 enabled: true,
-                main_clip_only: false,
             },
             SpeedRegion {
                 id: 2,
@@ -5667,7 +5995,6 @@ mod tests {
                 end_secs: 8.0,
                 speed: 0.5,
                 enabled: true,
-                main_clip_only: false,
             },
         ];
         // Global speed 1.0x:
@@ -5688,21 +6015,6 @@ mod tests {
         assert!((map_output_elapsed_to_src_time(1.0, 0.0, 10.0, 2.0, &[]) - 2.0).abs() < 1e-4);
         assert!((effective_speed_at(3.0, 1.5, &regions) - 3.0).abs() < 1e-4);
         assert!((effective_speed_at(7.0, 2.0, &regions) - 1.0).abs() < 1e-4);
-
-        // Main-clip-only speed region MUST still speed up the main clip (never turn off!)
-        let main_only = vec![SpeedRegion {
-            id: 3,
-            start_secs: 1.0,
-            end_secs: 3.0,
-            speed: 2.0,
-            enabled: true,
-            main_clip_only: true,
-        }];
-        let segs = build_speed_segments(0.0, 4.0, 1.0, &main_only);
-        assert_eq!(segs.len(), 3, "main_clip_only speed region must stay active");
-        assert!((effective_speed_at(2.0, 1.0, &main_only) - 2.0).abs() < 1e-4);
-        let out_d = compute_output_duration_with_speed_regions(0.0, 4.0, 1.0, &main_only);
-        assert!((out_d - 3.0).abs() < 1e-4);
     }
 
     #[test]
@@ -5772,6 +6084,33 @@ mod tests {
         let mut fx_cs = crate::effects::VideoEffect::new(4, crate::effects::EffectKind::ColorShift, 0.0, 2.0);
         fx_cs.tint_strength = 0.25;
         fx_cs.region = None;
+        fx_cs.main_clip_only = true;
+
+        let mut afx_main = AudioFxSettings::default();
+        afx_main.bass_db = 12.0;
+        afx_main.distortion = 0.5;
+        let mut afx_rev = AudioFxSettings::default();
+        afx_rev.reverse = true;
+        let audio_fx_regions = vec![
+            AudioEffectRegion {
+                id: 1,
+                enabled: true,
+                start_secs: 0.2,
+                end_secs: 0.9,
+                target: AudioEffectTarget::MainClipOnly,
+                pitch_semitones: 3.0,
+                fx: afx_main,
+            },
+            AudioEffectRegion {
+                id: 2,
+                enabled: true,
+                start_secs: 1.0,
+                end_secs: 1.6,
+                target: AudioEffectTarget::AllAudio,
+                pitch_semitones: 0.0,
+                fx: afx_rev,
+            },
+        ];
 
         let out_mp4 = dir.path().join("out_v21.mp4");
         let avail = AvailableEncoders::detect();
@@ -5806,6 +6145,7 @@ mod tests {
             overlays: vec![ov],
             effects: vec![fx_nm, fx_hv, fx_lm, fx_cs],
             speed_regions: Vec::new(),
+            audio_effect_regions: audio_fx_regions,
             output_fps: Some(24.0),
         };
         let cancel = Arc::new(AtomicBool::new(false));
