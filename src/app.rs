@@ -12114,6 +12114,7 @@ impl ClipatronApp {
                         );
                         let video_rail_rect = rail_rect;
 
+                        let mut vid_gutter_alt_seek: Option<f64> = None;
                         if show_video_gutter {
                             let gutter_rect = egui::Rect::from_min_max(
                                 row_rect.min,
@@ -12125,12 +12126,29 @@ impl ClipatronApp {
                                     Id::new("tl_video_top_left_deselect"),
                                     Sense::click(),
                                 )
-                                .on_hover_text("Click to deselect all selected timeline & viewport items");
+                                .on_hover_text(
+                                    "Click to deselect all items • Alt+Click = Clip Start • Shift+Alt+Click = Clip End",
+                                );
                             if vid_g_resp.hovered() {
                                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
                             if vid_g_resp.clicked() {
-                                self.deselect_all_timeline_items(ctx);
+                                let (g_alt, g_shift) =
+                                    ctx.input(|i| (i.modifiers.alt, i.modifiers.shift));
+                                if g_alt && has_media && duration > 0.0 {
+                                    let clip_e = if self.trim_end_secs > self.trim_start_secs {
+                                        self.trim_end_secs
+                                    } else {
+                                        duration
+                                    };
+                                    vid_gutter_alt_seek = Some(if g_shift {
+                                        clip_e
+                                    } else {
+                                        self.trim_start_secs
+                                    });
+                                } else {
+                                    self.deselect_all_timeline_items(ctx);
+                                }
                             }
                             ui.painter().rect(
                                 gutter_rect,
@@ -12329,7 +12347,7 @@ impl ClipatronApp {
                         let (alt_held, shift_held, ctrl_held) =
                             ctx.input(|i| (i.modifiers.alt, i.modifiers.shift, i.modifiers.ctrl));
                         let _ = ctrl_held;
-                        let mut alt_seek_target: Option<f64> = None;
+                        let mut alt_seek_target: Option<f64> = vid_gutter_alt_seek;
                         // Draw magnetic snap markers across main rail (right-click directly on a marker to remove it!)
                         let mut right_clicked_marker_idx: Option<usize> = None;
                         if has_media && duration > 0.0 && !self.timeline_markers.is_empty() {
@@ -12459,11 +12477,44 @@ impl ClipatronApp {
 
                             if video_resp.clicked() && alt_held && self.timeline_drag.is_none() {
                                 if let Some(pos) = pointer_pos {
-                                    let ex = time_to_x(rail_rect, self.trim_end_secs);
-                                    let target = if (pos.x - ex).abs() <= 10.0 {
-                                        self.trim_end_secs
+                                    let click_t = x_to_time(rail_rect, pos.x);
+                                    let target = if self.segments.len() > 1 {
+                                        let spans = sequence_spans(&self.segments);
+                                        if let Some((seg_idx, seg_s, seg_e)) = spans
+                                            .iter()
+                                            .copied()
+                                            .find(|(_, s, e)| click_t >= *s - 1e-4 && click_t <= *e + 1e-4)
+                                            .or_else(|| {
+                                                spans.iter().copied().min_by(|(_, s1, e1), (_, s2, e2)| {
+                                                    let d1 = if click_t < *s1 { *s1 - click_t } else { (click_t - *e1).max(0.0) };
+                                                    let d2 = if click_t < *s2 { *s2 - click_t } else { (click_t - *e2).max(0.0) };
+                                                    d1.total_cmp(&d2)
+                                                })
+                                            })
+                                        {
+                                            self.selected_segment_idx = seg_idx;
+                                            if shift_held { seg_e } else { seg_s }
+                                        } else if shift_held {
+                                            if self.trim_end_secs > self.trim_start_secs {
+                                                self.trim_end_secs
+                                            } else {
+                                                duration
+                                            }
+                                        } else {
+                                            self.trim_start_secs
+                                        }
                                     } else {
-                                        self.trim_start_secs
+                                        let clip_e = if self.trim_end_secs > self.trim_start_secs {
+                                            self.trim_end_secs
+                                        } else {
+                                            duration
+                                        };
+                                        let ex = time_to_x(rail_rect, clip_e);
+                                        if shift_held || (pos.x - ex).abs() <= 10.0 {
+                                            clip_e
+                                        } else {
+                                            self.trim_start_secs
+                                        }
                                     };
                                     alt_seek_target = Some(target);
                                 }
@@ -16426,7 +16477,7 @@ impl ClipatronApp {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(
                                         RichText::new(
-                                            "Space: Play/Pause  •  , / .: ±1f  •  I / O: Set Start/Finish  •  M: Marker  •  Ctrl+O: Open",
+                                            "Space: Play/Pause  •  , / .: ±1f  •  I / O: Set Start/End  •  M: Marker  •  Ctrl+O: Open",
                                         )
                                         .size(11.0)
                                         .color(theme::TEXT_SECONDARY),
@@ -16626,9 +16677,12 @@ impl ClipatronApp {
                     } else {
                         raw_tex_id
                     };
-                    let vid_uv = if fx_eval.zoom_factor > 1.005
-                        || fx_eval.shake_offset_norm.0.abs() > 1e-4
-                        || fx_eval.shake_offset_norm.1.abs() > 1e-4
+                    let picking_viewport_target = self.viewport_focus_pick_effect_id.is_some()
+                        || self.viewport_zone_select_effect_id.is_some();
+                    let vid_uv = if !picking_viewport_target
+                        && (fx_eval.zoom_factor > 1.005
+                            || fx_eval.shake_offset_norm.0.abs() > 1e-4
+                            || fx_eval.shake_offset_norm.1.abs() > 1e-4)
                     {
                         let z = fx_eval.zoom_factor.clamp(1.0, 5.0);
                         let span = 1.0 / z;
@@ -16909,9 +16963,10 @@ impl ClipatronApp {
                             }
                         }
 
-                        let has_post_xf = fx_eval.post_zoom_factor > 1.005
-                            || fx_eval.post_shake_offset_norm.0.abs() > 1e-4
-                            || fx_eval.post_shake_offset_norm.1.abs() > 1e-4;
+                        let has_post_xf = !picking_viewport_target
+                            && (fx_eval.post_zoom_factor > 1.005
+                                || fx_eval.post_shake_offset_norm.0.abs() > 1e-4
+                                || fx_eval.post_shake_offset_norm.1.abs() > 1e-4);
                         let (post_z, post_u0, post_v0, post_span) = if has_post_xf {
                             let z = fx_eval.post_zoom_factor.clamp(1.0, 5.0);
                             let sp = 1.0 / z;
@@ -16987,9 +17042,10 @@ impl ClipatronApp {
                     // 4. Paint OnContent / Free Floating text overlay above image overlays
                     //    (transformed by global Zoom / Shake / Bounce when `Main clip only` is OFF!)
                     if let Some(cap_tex) = self.caption_preview_texture.as_ref() {
-                        let cap_uv = if fx_eval.post_zoom_factor > 1.005
-                            || fx_eval.post_shake_offset_norm.0.abs() > 1e-4
-                            || fx_eval.post_shake_offset_norm.1.abs() > 1e-4
+                        let cap_uv = if !picking_viewport_target
+                            && (fx_eval.post_zoom_factor > 1.005
+                                || fx_eval.post_shake_offset_norm.0.abs() > 1e-4
+                                || fx_eval.post_shake_offset_norm.1.abs() > 1e-4)
                         {
                             let z = fx_eval.post_zoom_factor.clamp(1.0, 5.0);
                             let span = 1.0 / z;
@@ -17316,24 +17372,53 @@ impl ClipatronApp {
                             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
                         }
                         if let Some(fx_id) = self.viewport_focus_pick_effect_id {
+                            if let Some(hp) = pick_resp.hover_pos() {
+                                if vid_rect.contains(hp) {
+                                    let hnx = ((hp.x - vid_rect.left()) / vid_rect.width().max(1.0))
+                                        .clamp(0.0, 1.0);
+                                    let hny = ((hp.y - vid_rect.top()) / vid_rect.height().max(1.0))
+                                        .clamp(0.0, 1.0);
+                                    painter.circle_stroke(hp, 10.0, Stroke::new(1.6_f32, theme::AMBER));
+                                    painter.line_segment(
+                                        [hp - Vec2::new(16.0, 0.0), hp + Vec2::new(16.0, 0.0)],
+                                        Stroke::new(1.4_f32, theme::AMBER),
+                                    );
+                                    painter.line_segment(
+                                        [hp - Vec2::new(0.0, 16.0), hp + Vec2::new(0.0, 16.0)],
+                                        Stroke::new(1.4_f32, theme::AMBER),
+                                    );
+                                    paint_transform_hud_badge(
+                                        &painter,
+                                        hp + Vec2::new(14.0, -22.0),
+                                        &format!("Focus ({:.0}%, {:.0}%)", hnx * 100.0, hny * 100.0),
+                                    );
+                                }
+                            }
                             paint_transform_hud_badge(
                                 &painter,
                                 egui::pos2(vid_rect.left() + 8.0, vid_rect.bottom() - 28.0),
                                 "Click on video to set Zoom Focus Point (Esc to cancel)",
                             );
-                            if pick_resp.clicked() || pick_resp.drag_started() {
-                                if let Some(p) = pick_resp.interact_pointer_pos() {
-                                    let nx = ((p.x - vid_rect.left()) / vid_rect.width().max(1.0))
-                                        .clamp(0.0, 1.0);
-                                    let ny = ((p.y - vid_rect.top()) / vid_rect.height().max(1.0))
-                                        .clamp(0.0, 1.0);
-                                    if let Some(fx) = self.effects.iter_mut().find(|e| e.id == fx_id)
-                                    {
-                                        fx.center_x = nx;
-                                        fx.center_y = ny;
-                                    }
-                                    self.viewport_focus_pick_effect_id = None;
+                            let picked_pos = if pick_resp.clicked() || pick_resp.drag_started() {
+                                pick_resp.interact_pointer_pos().or_else(|| {
+                                    ctx.input(|i| i.pointer.press_origin().or_else(|| i.pointer.interact_pos()))
+                                })
+                            } else if ctx.input(|i| i.pointer.primary_pressed()) {
+                                ctx.input(|i| i.pointer.interact_pos()).filter(|p| vid_rect.contains(*p))
+                            } else {
+                                None
+                            };
+                            if let Some(p) = picked_pos {
+                                let nx = ((p.x - vid_rect.left()) / vid_rect.width().max(1.0))
+                                    .clamp(0.0, 1.0);
+                                let ny = ((p.y - vid_rect.top()) / vid_rect.height().max(1.0))
+                                    .clamp(0.0, 1.0);
+                                if let Some(fx) = self.effects.iter_mut().find(|e| e.id == fx_id)
+                                {
+                                    fx.center_x = nx;
+                                    fx.center_y = ny;
                                 }
+                                self.viewport_focus_pick_effect_id = None;
                             }
                         } else if let Some(fx_id) = self.viewport_zone_select_effect_id {
                             paint_transform_hud_badge(
@@ -17988,7 +18073,7 @@ impl ClipatronApp {
                                 },
                             }
                         }
-                    } else {
+                    } else if !zone_pick_active && !focus_pick_active {
                         let click_resp = ui.interact(
                             outer_rect,
                             Id::new("video_viewport_click"),
