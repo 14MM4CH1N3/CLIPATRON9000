@@ -60,9 +60,9 @@ Every effect previews live in the viewport (including audio effects!) and matche
   - **Pixelate**: Adjustable mosaic block size (full screen or targeted region).
   - **Film Grain**: Animated analog film noise.
   - **Bounce**: Smooth vertical bounce motion (global or per-item).
-  - **Nightmare Mode**: Extreme post-composite cursed visuals applied over video, overlays, and text, paired with cursed distorted audio (pitch drop, bitcrush, overdrive, bass slam, vibrato, echo) in both live preview and export.
-  - **Heaven Mode**: Radiant golden-white overexposed bloom and soft angelic halo paired with bright cathedral reverb/echo audio in both live preview and export.
-  - **Lost Media**: Authentic degraded VHS/CRT archival broadcast look (chroma bleed, rolling tracking tear, scanlines, faded tint, static snow) paired with muffled warbled VHS tape audio in both live preview and export.
+  - **Nightmare Mode**: Extreme post-composite cursed visuals applied over video, overlays, and text, paired with intensity-scaled cursed distorted audio (pitch drop, bitcrush, overdrive, bass slam, vibrato, echo) in both live preview and export.
+  - **Heaven Mode**: Radiant golden-white bloom scaling smoothly all the way past 300% into blinding divine overexposure, paired with intensity-scaled cathedral reverb/chorus/shimmer audio in both live preview and export.
+  - **Lost Media**: Authentic degraded VHS/CRT archival broadcast look (color-under chroma bleed, faded tint, lifted blacks) with individual toggles for **Scanlines**, **Video Artifacts** (bottom head-switching skew band, top flagging, timebase wobble, tracking tears, and random horizontal tape oxide dropouts), and **Random Noise** (luminance + multicolored chroma snow), paired with intensity-scaled muffled warbled VHS tape audio in both live preview and export.
 - **Fade In / Fade Out**: Optional `Black out before/after fade` toggle (defaults OFF so pre/post frames remain normal video).
 - **Main Clip Only Toggle on All Effects**: Every visual & audio effect can be toggled between **All Layers** (default, affecting main clip + overlays + text) and **Main Clip Only** (leaving overlays/sub-clips and text untouched).
 - **All FX on Text & Overlays**: Apply visual effects and timed transforms directly to text layers and individual video/GIF/image overlays.

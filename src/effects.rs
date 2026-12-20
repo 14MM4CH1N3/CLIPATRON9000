@@ -129,6 +129,10 @@ fn default_zoom_ramp() -> f32 {
     0.35
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoEffect {
     pub id: u64,
@@ -171,6 +175,15 @@ pub struct VideoEffect {
     /// When `false` (default), apply post-composite over the main clip, overlays/sub-clips, and text.
     #[serde(default)]
     pub main_clip_only: bool,
+    /// Lost Media: draw CRT/interlace horizontal scanlines (default `true`).
+    #[serde(default = "default_true")]
+    pub lost_media_scanlines: bool,
+    /// Lost Media: authentic VHS tape dropouts, head-switching noise band, flagging & tracking glitches (default `true`).
+    #[serde(default = "default_true")]
+    pub lost_media_artifacts: bool,
+    /// Lost Media: analog luminance + multicolored chroma tape noise/snow (default `true`).
+    #[serde(default = "default_true")]
+    pub lost_media_noise: bool,
 }
 
 impl VideoEffect {
@@ -197,6 +210,9 @@ impl VideoEffect {
             hue_deg: 0.0,
             tint_strength: if kind == EffectKind::ColorShift { 0.30 } else { 0.0 },
             main_clip_only: false,
+            lost_media_scanlines: true,
+            lost_media_artifacts: true,
+            lost_media_noise: true,
         }
     }
 
@@ -238,7 +254,12 @@ pub enum PixelEffectOpKind {
     FilmGrain(f32),
     Nightmare(f32),
     Heaven(f32),
-    LostMedia(f32),
+    LostMedia {
+        strength: f32,
+        scanlines: bool,
+        artifacts: bool,
+        noise: bool,
+    },
 }
 
 /// Live preview visual evaluation of all active effects at a given timestamp.
@@ -387,10 +408,20 @@ impl EvaluatedEffectsPreview {
                     ((s * 100.0).round() as u32).hash(&mut h);
                     time_dependent = true;
                 }
-                PixelEffectOpKind::LostMedia(s) => {
+                PixelEffectOpKind::LostMedia {
+                    strength,
+                    scanlines,
+                    artifacts,
+                    noise,
+                } => {
                     10u8.hash(&mut h);
-                    ((s * 100.0).round() as u32).hash(&mut h);
-                    time_dependent = true;
+                    ((strength * 100.0).round() as u32).hash(&mut h);
+                    scanlines.hash(&mut h);
+                    artifacts.hash(&mut h);
+                    noise.hash(&mut h);
+                    if artifacts || noise {
+                        time_dependent = true;
+                    }
                 }
             }
         }
@@ -488,26 +519,28 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
                 }
             }
             EffectKind::Shake => {
-                let amp = (0.022 * inten).min(0.45);
-                let sx = (time_secs as f32 * 53.0).sin() * amp;
-                let sy = (time_secs as f32 * 67.0).cos() * amp;
-                out.zoom_factor *= (1.08 + 0.045 * inten).clamp(1.08, 2.5);
+                let amp = (0.022 * inten).min(0.48);
+                let freq = (1.0 + 0.18 * (inten - 1.0).max(0.0)).min(5.0);
+                let sx = (time_secs as f32 * 53.0 * freq).sin() * amp;
+                let sy = (time_secs as f32 * 67.0 * freq).cos() * amp;
+                out.zoom_factor *= (1.08 + 0.045 * inten).clamp(1.08, 4.0);
                 out.shake_offset_norm.0 += sx;
                 out.shake_offset_norm.1 += sy;
             }
             EffectKind::Bounce => {
-                let amp = (0.08 * inten).min(0.42);
-                let by = -(time_secs as f32 * 8.0).sin().abs() * amp;
-                out.zoom_factor *= (1.06 + 0.06 * inten).clamp(1.06, 2.0);
+                let amp = (0.08 * inten).min(0.48);
+                let freq = (1.0 + 0.22 * (inten - 1.0).max(0.0)).min(6.0);
+                let by = -(time_secs as f32 * 8.0 * freq).sin().abs() * amp;
+                out.zoom_factor *= (1.06 + 0.06 * inten).clamp(1.06, 3.5);
                 out.shake_offset_norm.1 += by;
             }
             EffectKind::Vignette => {
-                out.vignette_alpha = (out.vignette_alpha + 0.45 * inten).clamp(0.0, 0.95);
+                out.vignette_alpha = (out.vignette_alpha + 0.45 * inten).clamp(0.0, 0.98);
                 out.vignette_post_composite |= !fx.main_clip_only;
             }
             EffectKind::Grayscale => {
-                let amt = inten.clamp(0.0, 1.0);
-                out.grayscale = (out.grayscale + amt).clamp(0.0, 1.0);
+                let amt = inten.clamp(0.0, 100.0);
+                out.grayscale = (out.grayscale + amt).clamp(0.0, 100.0);
                 out.pixel_ops.push(PixelEffectOp {
                     kind: PixelEffectOpKind::Grayscale(amt),
                     region: fx.region,
@@ -523,7 +556,7 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
                 });
             }
             EffectKind::Blur => {
-                let r = (6.0 * inten).round().clamp(1.0, 120.0) as u32;
+                let r = (6.0 * inten).round().clamp(1.0, 1000.0) as u32;
                 out.blur_radius = out.blur_radius.max(r);
                 out.pixel_ops.push(PixelEffectOp {
                     kind: PixelEffectOpKind::Blur(r),
@@ -532,7 +565,7 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
                 });
             }
             EffectKind::RgbSplit => {
-                let s = (10.0 * inten).round().clamp(2.0, 300.0) as i32;
+                let s = (10.0 * inten).round().clamp(1.0, 4000.0) as i32;
                 out.rgb_split_px = out.rgb_split_px.max(s);
                 out.pixel_ops.push(PixelEffectOp {
                     kind: PixelEffectOpKind::RgbSplit(s),
@@ -541,10 +574,10 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
                 });
             }
             EffectKind::ColorShift => {
-                let temp = (fx.color_temp * inten).clamp(-1.0, 1.0);
+                let temp = (fx.color_temp * inten).clamp(-5.0, 5.0);
                 let hue = fx.hue_deg * inten;
                 let tint = (fx.tint_strength * inten).clamp(0.0, 1.0);
-                out.color_temp = (out.color_temp + temp).clamp(-1.0, 1.0);
+                out.color_temp = (out.color_temp + temp).clamp(-5.0, 5.0);
                 out.hue_deg += hue;
                 out.tint_color = fx.color;
                 out.tint_strength = (out.tint_strength + tint).clamp(0.0, 1.0);
@@ -562,7 +595,7 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
                 }
             }
             EffectKind::Pixelate => {
-                let blk = (12.0 * inten).round().clamp(2.0, 96.0) as u32;
+                let blk = (12.0 * inten).round().clamp(2.0, 2048.0) as u32;
                 out.pixelate_block = out.pixelate_block.max(blk);
                 out.pixel_ops.push(PixelEffectOp {
                     kind: PixelEffectOpKind::Pixelate(blk),
@@ -571,8 +604,8 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
                 });
             }
             EffectKind::FilmGrain => {
-                let g = (0.28 * inten).clamp(0.0, 1.0);
-                out.grain_amount = (out.grain_amount + g).clamp(0.0, 1.0);
+                let g = (0.28 * inten).clamp(0.01, 10.0);
+                out.grain_amount = (out.grain_amount + g).clamp(0.0, 10.0);
                 out.pixel_ops.push(PixelEffectOp {
                     kind: PixelEffectOpKind::FilmGrain(g),
                     region: fx.region,
@@ -580,8 +613,8 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
                 });
             }
             EffectKind::Nightmare => {
-                let ns = inten.clamp(0.1, 3.0);
-                out.nightmare_strength = (out.nightmare_strength + ns).clamp(0.0, 3.0);
+                let ns = inten.clamp(0.01, 100.0);
+                out.nightmare_strength = (out.nightmare_strength + ns).clamp(0.0, 100.0);
                 out.pixel_ops.push(PixelEffectOp {
                     kind: PixelEffectOpKind::Nightmare(ns),
                     region: None,
@@ -589,8 +622,8 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
                 });
             }
             EffectKind::Heaven => {
-                let hs = inten.clamp(0.1, 3.0);
-                out.heaven_strength = (out.heaven_strength + hs).clamp(0.0, 3.0);
+                let hs = inten.clamp(0.01, 100.0);
+                out.heaven_strength = (out.heaven_strength + hs).clamp(0.0, 100.0);
                 out.pixel_ops.push(PixelEffectOp {
                     kind: PixelEffectOpKind::Heaven(hs),
                     region: None,
@@ -598,10 +631,15 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
                 });
             }
             EffectKind::LostMedia => {
-                let ls = inten.clamp(0.1, 3.0);
-                out.lost_media_strength = (out.lost_media_strength + ls).clamp(0.0, 3.0);
+                let ls = inten.clamp(0.01, 100.0);
+                out.lost_media_strength = (out.lost_media_strength + ls).clamp(0.0, 100.0);
                 out.pixel_ops.push(PixelEffectOp {
-                    kind: PixelEffectOpKind::LostMedia(ls),
+                    kind: PixelEffectOpKind::LostMedia {
+                        strength: ls,
+                        scanlines: fx.lost_media_scanlines,
+                        artifacts: fx.lost_media_artifacts,
+                        noise: fx.lost_media_noise,
+                    },
                     region: None,
                     post_composite: !fx.main_clip_only,
                 });
@@ -686,14 +724,22 @@ fn apply_single_pixel_op(
     let before = op.region.map(|_| buf[..expected].to_vec());
 
     match op.kind {
-        PixelEffectOpKind::Grayscale(amt) => {
-            let amt = amt.clamp(0.0, 1.0);
+        PixelEffectOpKind::Grayscale(raw_amt) => {
+            let amt = raw_amt.clamp(0.0, 1.0);
             let inv = 1.0 - amt;
+            let contrast = if raw_amt > 1.0 {
+                (1.0 + (raw_amt - 1.0) * 0.55).min(25.0)
+            } else {
+                1.0
+            };
             for px in buf.chunks_exact_mut(4) {
                 let r = px[0] as f32;
                 let g = px[1] as f32;
                 let b = px[2] as f32;
-                let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                let mut luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                if contrast > 1.001 {
+                    luma = ((luma - 127.5) * contrast + 127.5).clamp(0.0, 255.0);
+                }
                 px[0] = (r * inv + luma * amt).round().clamp(0.0, 255.0) as u8;
                 px[1] = (g * inv + luma * amt).round().clamp(0.0, 255.0) as u8;
                 px[2] = (b * inv + luma * amt).round().clamp(0.0, 255.0) as u8;
@@ -735,8 +781,14 @@ fn apply_single_pixel_op(
         }
         PixelEffectOpKind::Blur(radius) => {
             let width_scale = (width as f32 / 640.0).clamp(0.5, 4.0);
-            let r = ((radius as f32) * width_scale).round() as i32;
-            let blurred = box_blur_rgba(buf, width, height, r, 2);
+            let raw_r = ((radius as f32) * width_scale).round().max(1.0) as i32;
+            let max_safe = ((width.min(height) / 3).max(1)).min(160) as i32;
+            let passes = if raw_r > max_safe {
+                (2 + (raw_r / max_safe).min(6)) as usize
+            } else {
+                2
+            };
+            let blurred = box_blur_rgba(buf, width, height, raw_r, passes);
             buf.copy_from_slice(&blurred);
         }
         PixelEffectOpKind::ColorShift {
@@ -745,7 +797,7 @@ fn apply_single_pixel_op(
             tint_color,
             tint_strength,
         } => {
-            let temp = temp.clamp(-1.0, 1.0);
+            let temp = temp.clamp(-5.0, 5.0);
             let rad = hue_deg.to_radians();
             let cos_h = rad.cos();
             let sin_h = rad.sin();
@@ -789,7 +841,7 @@ fn apply_single_pixel_op(
             }
         }
         PixelEffectOpKind::Pixelate(block) => {
-            let blk = block.clamp(2, 96) as usize;
+            let blk = (block as usize).clamp(2, width.max(height).max(2));
             let mut by = 0;
             while by < height {
                 let y_end = (by + blk).min(height);
@@ -825,7 +877,7 @@ fn apply_single_pixel_op(
             }
         }
         PixelEffectOpKind::FilmGrain(amount) => {
-            let amp = (amount * 70.0).clamp(1.0, 85.0);
+            let amp = (amount * 70.0).clamp(1.0, 255.0);
             let mut rng = frame_seed.wrapping_mul(747796405).wrapping_add(2891336453);
             for px in buf.chunks_exact_mut(4) {
                 rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -837,23 +889,32 @@ fn apply_single_pixel_op(
         }
         PixelEffectOpKind::Nightmare(ns) => {
             // Unhinged cursed blood-red/black horror: violent tearing, inverted contrast crush,
-            // heavy chromatic split, scanline burn, and jagged static.
-            let ns = ns.clamp(0.1, 3.0);
-            let shift = (16.0 * ns).round().clamp(6.0, (width / 3).max(6) as f32) as i32;
+            // heavy chromatic split, scanline burn, and jagged static (scales past 300% -> 10000%).
+            let ns = ns.clamp(0.01, 100.0);
+            let max_shift = ((width / 2).saturating_sub(1)).max(2) as f32;
+            let shift = (16.0 * ns).round().clamp(2.0, max_shift) as i32;
             let src = buf.to_vec();
             let wi = width as i32;
             let mut rng = frame_seed.wrapping_mul(2246822519).wrapping_add(3266489917);
             let phase = (frame_seed % 11) as usize;
+            let band_h = (11.0 / (1.0 + 0.12 * (ns - 1.0).max(0.0)))
+                .round()
+                .clamp(2.0, 11.0) as usize;
+            let noise_scale = (30.0 * ns).min(255.0);
+            let r_contrast = (2.35 + 0.85 * ns).min(40.0);
+            let g_contrast = (1.85 + 0.65 * ns).min(30.0);
+            let b_contrast = (1.95 + 0.65 * ns).min(30.0);
+            let scan_dark = (0.68 - 0.05 * (ns - 1.0).max(0.0)).clamp(0.20, 0.88);
             for y in 0..height {
                 let row = y * width * 4;
-                let band = (y + phase * 7) / 11;
+                let band = (y + phase * 7) / band_h;
                 let tear = match band % 4 {
                     0 => shift,
                     1 => -shift,
                     2 => shift / 2,
                     _ => -(shift * 3 / 4),
                 };
-                let scan_mul = if y % 3 == 0 { 0.68 } else { 1.08 };
+                let scan_mul = if y % 3 == 0 { scan_dark } else { 1.08 };
                 for x in 0..width {
                     let o = row + x * 4;
                     let rx = (x as i32 - tear).clamp(0, wi - 1) as usize;
@@ -863,12 +924,12 @@ fn apply_single_pixel_op(
                     let ig = (255 - src[row + gx * 4 + 1]) as f32;
                     let ib = (255 - src[row + bx * 4 + 2]) as f32;
                     rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
-                    let g = (((rng >> 24) as f32 / 127.5) - 1.0) * 30.0 * ns;
-                    let r_out = (((ir - 72.0) * (2.35 + 0.55 * ns) + 185.0 + g) * scan_mul)
+                    let g = (((rng >> 24) as f32 / 127.5) - 1.0) * noise_scale;
+                    let r_out = (((ir - 72.0) * r_contrast + 185.0 + g) * scan_mul)
                         .clamp(0.0, 255.0) as u8;
-                    let g_out = (((ig - 148.0) * (1.85 + 0.4 * ns) + 28.0 + g * 0.35) * scan_mul)
+                    let g_out = (((ig - 148.0) * g_contrast + 28.0 + g * 0.35) * scan_mul)
                         .clamp(0.0, 255.0) as u8;
-                    let b_out = (((ib - 152.0) * (1.95 + 0.4 * ns) + 24.0 + g * 0.4) * scan_mul)
+                    let b_out = (((ib - 152.0) * b_contrast + 24.0 + g * 0.4) * scan_mul)
                         .clamp(0.0, 255.0) as u8;
                     buf[o] = r_out;
                     buf[o + 1] = g_out;
@@ -878,81 +939,175 @@ fn apply_single_pixel_op(
         }
         PixelEffectOpKind::Heaven(hs) => {
             // Radiant angelic bloom: soft glowing blur screen-blended with warm gold/white lift
-            // and gentle ethereal shimmer.
-            let hs = hs.clamp(0.1, 3.0);
+            // and gentle ethereal shimmer — scales smoothly past 300% all the way to blinding supernova!
+            let hs = hs.clamp(0.01, 100.0);
             let width_scale = (width as f32 / 640.0).clamp(0.5, 4.0);
-            let rad = ((7.0 * hs).clamp(2.0, 24.0) * width_scale).round() as i32;
-            let bloom = box_blur_rgba(buf, width, height, rad, 2);
+            let rad = ((7.0 * hs).clamp(2.0, 160.0) * width_scale).round() as i32;
+            let passes = if hs > 6.0 { 4 } else if hs > 2.5 { 3 } else { 2 };
+            let bloom = box_blur_rgba(buf, width, height, rad, passes);
             let shimmer = 1.0 + 0.04 * (frame_seed as f32 * 0.14).sin();
-            let blend_amt = (0.58 * hs).clamp(0.25, 0.88);
-            let lift_r = (36.0 * hs * shimmer).min(110.0);
-            let lift_g = (32.0 * hs * shimmer).min(102.0);
-            let lift_b = (20.0 * hs * shimmer).min(86.0);
+            let blend_amt = (0.58 * hs).clamp(0.05, 1.0);
+            let glow_boost = (1.0 + 0.18 * (hs - 1.0).max(0.0)).min(4.0);
+            let exposure_gain = (1.0 + 0.20 * (hs - 1.0).max(0.0)).min(8.0);
+            let lift_r = (36.0 * hs * shimmer).min(255.0);
+            let lift_g = (32.0 * hs * shimmer).min(252.0);
+            let lift_b = (20.0 * hs * shimmer).min(242.0);
             for (px, bpx) in buf.chunks_exact_mut(4).zip(bloom.chunks_exact(4)) {
                 let r = px[0] as f32 / 255.0;
                 let g = px[1] as f32 / 255.0;
                 let b = px[2] as f32 / 255.0;
-                let br = (bpx[0] as f32 / 255.0 * 1.18).min(1.0);
-                let bg = (bpx[1] as f32 / 255.0 * 1.15).min(1.0);
-                let bb = (bpx[2] as f32 / 255.0 * 1.08).min(1.0);
+                let br = (bpx[0] as f32 / 255.0 * 1.18 * glow_boost).min(1.0);
+                let bg = (bpx[1] as f32 / 255.0 * 1.15 * glow_boost).min(1.0);
+                let bb = (bpx[2] as f32 / 255.0 * 1.08 * glow_boost).min(1.0);
                 // Screen blend with dreamy bloom + warm golden-white angelic radiance
                 let sr = 1.0 - (1.0 - r) * (1.0 - br * blend_amt);
                 let sg = 1.0 - (1.0 - g) * (1.0 - bg * blend_amt);
                 let sb = 1.0 - (1.0 - b) * (1.0 - bb * blend_amt);
-                px[0] = (sr * 255.0 + lift_r).clamp(0.0, 255.0) as u8;
-                px[1] = (sg * 255.0 + lift_g).clamp(0.0, 255.0) as u8;
-                px[2] = (sb * 255.0 + lift_b).clamp(0.0, 255.0) as u8;
+                px[0] = (sr * 255.0 * exposure_gain + lift_r).clamp(0.0, 255.0) as u8;
+                px[1] = (sg * 255.0 * exposure_gain + lift_g).clamp(0.0, 255.0) as u8;
+                px[2] = (sb * 255.0 * exposure_gain + lift_b).clamp(0.0, 255.0) as u8;
             }
         }
-        PixelEffectOpKind::LostMedia(ls) => {
-            // Authentic VHS / degraded 90s analog broadcast tape:
-            // soft horizontal smear, chroma bleed, CRT scanlines, tracking tear bar, warm faded tint & tape snow.
-            let ls = ls.clamp(0.1, 3.0);
-            let blurred = box_blur_rgba(buf, width, height, (1.5 * ls).round() as i32, 1);
+        PixelEffectOpKind::LostMedia {
+            strength,
+            scanlines,
+            artifacts,
+            noise,
+        } => {
+            // Authentic VHS / degraded archival tape:
+            // - Base: color-under chroma bleed, soft horizontal smear, faded desaturated warm tint & lifted blacks
+            // - `artifacts`: bottom head-switching skew+static band, top-edge flagging, timebase line wobble,
+            //   rolling tracking error tear, and random horizontal white/black tape oxide dropout streaks!
+            // - `noise`: independent luminance snow + multicolored VHS chroma noise speckles
+            // - `scanlines`: CRT / interlace horizontal scanlines
+            let ls = strength.clamp(0.01, 100.0);
+            let blur_r = (1.5 * ls).round().clamp(1.0, 60.0) as i32;
+            let blurred = box_blur_rgba(buf, width, height, blur_r, 1);
             let wi = width as i32;
-            let chroma_shift = (3.0 * ls).round().clamp(2.0, 18.0) as i32;
+            let max_cshift = ((width / 2).saturating_sub(1)).max(2) as f32;
+            let chroma_shift = (3.0 * ls).round().clamp(1.0, max_cshift) as i32;
             let tear_y = ((frame_seed as usize * 13) % height.max(1)) as isize;
+            let tear_half = (5.0 + 2.0 * (ls - 1.0).max(0.0))
+                .round()
+                .clamp(5.0, (height / 3).max(5) as f32) as isize;
             let mut rng = frame_seed.wrapping_mul(1103515245).wrapping_add(12345);
-            let snow_amp = (26.0 * ls).clamp(8.0, 68.0);
+            let snow_amp = (26.0 * ls).clamp(4.0, 255.0);
+            let chroma_noise_amp = (34.0 * ls).clamp(6.0, 255.0);
+            let scan_dark = (0.80 - 0.06 * (ls - 1.0).max(0.0)).clamp(0.25, 0.95);
+            let jitter_mult = (3.0 * ls.sqrt()).round().clamp(2.0, 48.0) as i32;
+            let head_switch_h = ((height as f32 * 0.045).round() as usize).clamp(3, (height / 4).max(3));
+            let flag_h = ((height as f32 * 0.05).round() as usize).clamp(3, (height / 5).max(3));
 
             for y in 0..height {
                 let row = y * width * 4;
+                let mut line_shift: i32 = 0;
+                let mut in_head_switch = false;
                 let dist_tear = (y as isize - tear_y).abs();
-                let track_jitter = if dist_tear < 5 {
-                    ((5 - dist_tear) as i32) * (if y % 2 == 0 { 3 } else { -3 })
+
+                if artifacts {
+                    // 1) Bottom head-switching skew & static band (classic un-overscanned VHS capture)
+                    if y + head_switch_h >= height {
+                        in_head_switch = true;
+                        let depth = (y + head_switch_h - height + 1) as i32;
+                        line_shift += depth * (4 + (ls * 2.0).round() as i32).min(24)
+                            * if (y + frame_seed as usize) % 2 == 0 { 1 } else { -1 };
+                    }
+                    // 2) Top-edge VHS flagging pull
+                    if y < flag_h {
+                        let t_flag = (flag_h - y) as f32 / flag_h as f32;
+                        let flag_pull = (t_flag * t_flag * (6.0 * ls.sqrt()).min(36.0)).round() as i32;
+                        line_shift += flag_pull;
+                    }
+                    // 3) Subtle timebase horizontal line wobble
+                    let tb = ((y as f32 * 0.19 + frame_seed as f32 * 0.7).sin()
+                        * (1.5 * ls.sqrt()).min(14.0))
+                    .round() as i32;
+                    line_shift += tb;
+                    // 4) Rolling tracking error band
+                    if dist_tear < tear_half {
+                        line_shift += ((tear_half - dist_tear) as i32)
+                            * (if y % 2 == 0 { jitter_mult } else { -jitter_mult });
+                    }
+                }
+
+                let scan = if scanlines && y % 3 == 0 {
+                    scan_dark
                 } else {
-                    0
+                    1.0
                 };
-                let scan = if y % 3 == 0 { 0.80 } else { 1.0 };
+
                 for x in 0..width {
                     let o = row + x * 4;
-                    let sx = (x as i32 + track_jitter).clamp(0, wi - 1) as usize;
+                    let sx = (x as i32 + line_shift).clamp(0, wi - 1) as usize;
                     let rx = (sx as i32 - chroma_shift).clamp(0, wi - 1) as usize;
                     let bx = (sx as i32 + chroma_shift).clamp(0, wi - 1) as usize;
-                    // Blend crisp luma + smeared VHS chroma bleed
+                    // Color-under chroma bleed
                     let r = blurred[row + rx * 4] as f32;
                     let g = blurred[row + sx * 4 + 1] as f32;
                     let b = blurred[row + bx * 4 + 2] as f32;
                     let luma = 0.299 * r + 0.587 * g + 0.114 * b;
-                    // Faded desaturated warm broadcast color + lifted milky VHS blacks
-                    let sat = (0.58 / ls.sqrt()).clamp(0.25, 0.72);
+                    let sat = (0.58 / ls.sqrt().max(0.5)).clamp(0.05, 0.85);
                     let mut nr = luma + (r - luma) * sat + 14.0;
                     let mut ng = luma + (g - luma) * sat + 10.0;
                     let mut nb = luma + (b - luma) * sat - 4.0;
+
                     rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
-                    let noise = (((rng >> 24) as f32 / 127.5) - 1.0) * snow_amp;
-                    // White tape dropout speckle inside the tracking tear band
-                    let tear_spark = if dist_tear < 2 && ((rng >> 16) & 7) == 0 {
-                        95.0
-                    } else {
-                        0.0
-                    };
-                    nr = (nr + noise + tear_spark) * scan;
-                    ng = (ng + noise + tear_spark) * scan;
-                    nb = (nb + noise + tear_spark) * scan;
-                    buf[o] = nr.clamp(0.0, 255.0) as u8;
-                    buf[o + 1] = ng.clamp(0.0, 255.0) as u8;
-                    buf[o + 2] = nb.clamp(0.0, 255.0) as u8;
+                    if noise {
+                        let luma_n = (((rng >> 24) as f32 / 127.5) - 1.0) * snow_amp;
+                        rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                        let cr_n = (((rng >> 24) as f32 / 127.5) - 1.0) * chroma_noise_amp * 0.45;
+                        let cb_n = ((((rng >> 16) & 0xFF) as f32 / 127.5) - 1.0) * chroma_noise_amp * 0.45;
+                        nr += luma_n + cr_n;
+                        ng += luma_n - (cr_n + cb_n) * 0.25;
+                        nb += luma_n + cb_n;
+                    }
+                    if artifacts {
+                        if in_head_switch {
+                            let hs_n = ((((rng >> 16) & 0xFF) as f32 / 127.5) - 1.0) * (75.0 * ls.sqrt()).min(220.0);
+                            nr += hs_n;
+                            ng += hs_n;
+                            nb += hs_n;
+                        } else if dist_tear < (tear_half / 2).max(2) && ((rng >> 16) & 7) == 0 {
+                            let spark = (95.0 * ls.sqrt()).min(255.0);
+                            nr += spark;
+                            ng += spark;
+                            nb += spark;
+                        }
+                    }
+                    buf[o] = (nr * scan).clamp(0.0, 255.0) as u8;
+                    buf[o + 1] = (ng * scan).clamp(0.0, 255.0) as u8;
+                    buf[o + 2] = (nb * scan).clamp(0.0, 255.0) as u8;
+                }
+            }
+
+            // 5) Random horizontal VHS tape dropout streaks (bright white & dark black oxide flakes)
+            //    + occasional horizontal glitch blocks when `artifacts == true`
+            if artifacts && width >= 16 && height >= 8 {
+                let mut drng = frame_seed.wrapping_mul(2654435761).wrapping_add(97);
+                let n_dropouts = (6.0 * ls.sqrt()).round().clamp(3.0, 64.0) as usize;
+                for _ in 0..n_dropouts {
+                    drng = drng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let dy = ((drng >> 16) as usize) % height;
+                    drng = drng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let dx0 = ((drng >> 16) as usize) % width;
+                    drng = drng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let max_len = ((width as f32 * 0.28).max(10.0) * ls.sqrt().min(2.5)) as usize;
+                    let dlen = (8 + ((drng >> 16) as usize) % max_len.max(8)).min(width - dx0);
+                    let is_white = (drng & 3) != 0; // ~75% bright white dropouts, ~25% dark black dropouts
+                    let thick = if (drng & 7) == 0 { 2 } else { 1 };
+                    for ty in 0..thick {
+                        let yy = (dy + ty).min(height - 1);
+                        let row = yy * width * 4;
+                        for k in 0..dlen {
+                            // Comet tail fade along the dropout streak
+                            let fade = 1.0 - (k as f32 / dlen.max(1) as f32) * 0.72;
+                            let o = row + (dx0 + k) * 4;
+                            let target = if is_white { 248.0 } else { 8.0 };
+                            buf[o] = (buf[o] as f32 * (1.0 - fade) + target * fade).clamp(0.0, 255.0) as u8;
+                            buf[o + 1] = (buf[o + 1] as f32 * (1.0 - fade) + target * fade).clamp(0.0, 255.0) as u8;
+                            buf[o + 2] = (buf[o + 2] as f32 * (1.0 - fade) + target * fade).clamp(0.0, 255.0) as u8;
+                        }
+                    }
                 }
             }
         }
@@ -1130,13 +1285,14 @@ fn compile_effects_ffmpeg_filters_tagged(
                 }
             }
             EffectKind::Bounce => {
-                let zoom_pad = (1.08 + 0.06 * inten).clamp(1.08, 2.0);
+                let zoom_pad = (1.08 + 0.06 * inten).clamp(1.08, 3.5);
                 let max_pad_y = ((oh as f64) * (zoom_pad - 1.0) * 0.48).max(2.0);
-                let amp_y = (oh as f64 * (0.08 * inten).min(0.42)).clamp(2.0, max_pad_y);
+                let amp_y = (oh as f64 * (0.08 * inten).min(0.48)).clamp(2.0, max_pad_y);
+                let freq = (8.0 * (1.0 + 0.22 * (inten - 1.0).max(0.0)).min(6.0)).clamp(8.0, 48.0);
                 let sw = format!("if(between(t\\,{rs:.4}\\,{re:.4})\\,trunc({ow}*{zoom_pad:.4}/2)*2\\,{ow})");
                 let sh = format!("if(between(t\\,{rs:.4}\\,{re:.4})\\,trunc({oh}*{zoom_pad:.4}/2)*2\\,{oh})");
                 filters.push(format!(
-                    "scale=w='{sw}':h='{sh}':eval=frame:flags=bilinear,crop=w={ow}:h={oh}:x='(iw-{ow})/2':y='if(between(t\\,{rs:.4}\\,{re:.4})\\,max(0\\,(ih-{oh})/2-abs(sin(t*8))*{amp_y:.2})\\,0)':exact=1,setsar=1"
+                    "scale=w='{sw}':h='{sh}':eval=frame:flags=bilinear,crop=w={ow}:h={oh}:x='(iw-{ow})/2':y='if(between(t\\,{rs:.4}\\,{re:.4})\\,max(0\\,(ih-{oh})/2-abs(sin(t*{freq:.2}))*{amp_y:.2})\\,0)':exact=1,setsar=1"
                 ));
             }
             EffectKind::ZoomIn | EffectKind::ZoomOut => {
@@ -1169,15 +1325,18 @@ fn compile_effects_ffmpeg_filters_tagged(
                 }
             }
             EffectKind::Shake => {
-                let zoom_pad = (1.08 + 0.045 * inten).clamp(1.08, 2.5);
+                let zoom_pad = (1.08 + 0.045 * inten).clamp(1.08, 4.0);
                 let max_pad_x = ((ow as f64) * (zoom_pad - 1.0) * 0.48).max(2.0);
                 let max_pad_y = ((oh as f64) * (zoom_pad - 1.0) * 0.48).max(2.0);
-                let amp_x = (ow as f64 * (0.022 * inten).min(0.45)).clamp(2.0, max_pad_x);
-                let amp_y = (oh as f64 * (0.022 * inten).min(0.45)).clamp(2.0, max_pad_y);
+                let amp_x = (ow as f64 * (0.022 * inten).min(0.48)).clamp(2.0, max_pad_x);
+                let amp_y = (oh as f64 * (0.022 * inten).min(0.48)).clamp(2.0, max_pad_y);
+                let freq = (1.0 + 0.18 * (inten - 1.0).max(0.0)).min(5.0);
+                let fx_s = 53.0 * freq;
+                let fy_s = 67.0 * freq;
                 let sw = format!("if(between(t\\,{rs:.4}\\,{re:.4})\\,trunc({ow}*{zoom_pad:.4}/2)*2\\,{ow})");
                 let sh = format!("if(between(t\\,{rs:.4}\\,{re:.4})\\,trunc({oh}*{zoom_pad:.4}/2)*2\\,{oh})");
                 filters.push(format!(
-                    "scale=w='{sw}':h='{sh}':eval=frame:flags=bilinear,crop=w={ow}:h={oh}:x='if(between(t\\,{rs:.4}\\,{re:.4})\\,(iw-{ow})/2+sin(t*53)*{amp_x:.2}\\,0)':y='if(between(t\\,{rs:.4}\\,{re:.4})\\,(ih-{oh})/2+cos(t*67)*{amp_y:.2}\\,0)':exact=1,setsar=1"
+                    "scale=w='{sw}':h='{sh}':eval=frame:flags=bilinear,crop=w={ow}:h={oh}:x='if(between(t\\,{rs:.4}\\,{re:.4})\\,(iw-{ow})/2+sin(t*{fx_s:.2})*{amp_x:.2}\\,0)':y='if(between(t\\,{rs:.4}\\,{re:.4})\\,(ih-{oh})/2+cos(t*{fy_s:.2})*{amp_y:.2}\\,0)':exact=1,setsar=1"
                 ));
             }
             EffectKind::Flash => {
@@ -1225,8 +1384,14 @@ fn compile_effects_ffmpeg_filters_tagged(
             }
             EffectKind::Grayscale => {
                 let sat = (1.0 - inten).clamp(0.0, 1.0);
+                let inner = if inten > 1.0 {
+                    let c = (1.0 + (inten - 1.0) * 0.55).min(25.0);
+                    format!("hue=s=0.000,eq=contrast={c:.2}")
+                } else {
+                    format!("hue=s={sat:.3}")
+                };
                 filters.push(wrap_with_optional_region(
-                    &format!("hue=s={sat:.3}"),
+                    &inner,
                     fx.region,
                     &format!("{tag_prefix}g{fx_idx}"),
                     ow,
@@ -1248,12 +1413,17 @@ fn compile_effects_ffmpeg_filters_tagged(
             }
             EffectKind::Blur => {
                 let width_scale = (ow as f64 / 640.0).clamp(0.5, 4.0);
-                let max_safe = ((ow.min(oh) / 3).max(1)).min(160);
-                let radius = (((6.0 * inten).round().clamp(1.0, 120.0) * width_scale).round() as u32)
-                    .clamp(1, max_safe);
+                let max_safe = ((ow.min(oh) / 2).saturating_sub(1)).max(1).min(240);
+                let raw_r = ((6.0 * inten).round().clamp(1.0, 1000.0) * width_scale).round() as u32;
+                let radius = raw_r.clamp(1, max_safe);
+                let power = if raw_r > max_safe {
+                    (2 + (raw_r / max_safe).min(8)).min(10)
+                } else {
+                    2
+                };
                 filters.push(wrap_with_optional_region(
                     &format!(
-                        "format=rgba,boxblur=luma_radius={radius}:luma_power=2:chroma_radius={radius}:chroma_power=2"
+                        "format=rgba,boxblur=luma_radius={radius}:luma_power={power}:chroma_radius={radius}:chroma_power={power}"
                     ),
                     fx.region,
                     &format!("{tag_prefix}b{fx_idx}"),
@@ -1266,13 +1436,12 @@ fn compile_effects_ffmpeg_filters_tagged(
             EffectKind::RgbSplit => {
                 let width_scale = (ow as f64 / 640.0).clamp(0.5, 4.0);
                 let max_shift = ((ow / 2).saturating_sub(1) as i32).max(2);
-                let shift = (((10.0 * inten).round().clamp(2.0, 300.0) * width_scale).round() as i32)
-                    .clamp(2, max_shift);
+                let shift = (((10.0 * inten).round().clamp(1.0, 4000.0) * width_scale).round() as i32)
+                    .clamp(1, max_shift);
                 let vshift = (shift / 2).max(1);
+                let rgbs = build_safe_rgbashift_chain(shift, vshift);
                 filters.push(wrap_with_optional_region(
-                    &format!(
-                        "format=rgba,rgbashift=rh={shift}:bh=-{shift}:rv={vshift}:bv=-{vshift}"
-                    ),
+                    &format!("format=rgba,{rgbs}"),
                     fx.region,
                     &format!("{tag_prefix}r{fx_idx}"),
                     ow,
@@ -1282,7 +1451,7 @@ fn compile_effects_ffmpeg_filters_tagged(
                 ));
             }
             EffectKind::Pixelate => {
-                let blk = (12.0 * inten).round().clamp(2.0, 96.0) as u32;
+                let blk = (12.0 * inten).round().clamp(2.0, 2048.0) as u32;
                 let tag = format!("{tag_prefix}px{fx_idx}");
                 if let Some([rx, ry, rw, rh]) = fx.region {
                     let x = ((rx.clamp(0.0, 0.99) * ow as f32).round() as u32).min(ow - 2);
@@ -1303,9 +1472,10 @@ fn compile_effects_ffmpeg_filters_tagged(
                 }
             }
             EffectKind::FilmGrain => {
-                let g = (24.0 * inten).round().clamp(4.0, 90.0) as u32;
+                let raw_g = (24.0 * inten).round().max(2.0) as u32;
+                let noise_chain = build_safe_noise_chain(raw_g);
                 filters.push(wrap_with_optional_region(
-                    &format!("noise=alls={g}:allf=t+u"),
+                    &noise_chain,
                     fx.region,
                     &format!("{tag_prefix}fg{fx_idx}"),
                     ow,
@@ -1361,6 +1531,45 @@ fn wrap_with_optional_region(
     }
 }
 
+/// Chain `rgbashift` passes safely within FFmpeg's strict `-255..=255` per-pass parameter range.
+fn build_safe_rgbashift_chain(shift_h: i32, shift_v: i32) -> String {
+    let sh = shift_h.abs().max(1);
+    let sv = shift_v.abs().max(1);
+    let max_dim = sh.max(sv);
+    let passes = ((max_dim + 254) / 255).clamp(1, 6);
+    let mut parts = Vec::with_capacity(passes as usize);
+    let mut rem_h = sh;
+    let mut rem_v = sv;
+    for i in 0..passes {
+        let left = passes - i;
+        let ph = ((rem_h + left - 1) / left).clamp(0, 255);
+        let pv = ((rem_v + left - 1) / left).clamp(0, 255);
+        rem_h = (rem_h - ph).max(0);
+        rem_v = (rem_v - pv).max(0);
+        parts.push(format!("rgbashift=rh={ph}:bh=-{ph}:rv={pv}:bv=-{pv}"));
+    }
+    parts.join(",")
+}
+
+/// Chain `noise` passes safely within FFmpeg's `alls=0..=100` parameter range for extreme strengths.
+fn build_safe_noise_chain(total_strength: u32) -> String {
+    let s = total_strength.clamp(1, 300);
+    if s <= 100 {
+        return format!("noise=alls={s}:allf=t+u");
+    }
+    let passes = ((s + 99) / 100).clamp(2, 3);
+    let mut parts = Vec::with_capacity(passes as usize);
+    let mut rem = s;
+    for _ in 0..passes {
+        let p = rem.min(100);
+        rem = rem.saturating_sub(p);
+        if p > 0 {
+            parts.push(format!("noise=alls={p}:allf=t+u"));
+        }
+    }
+    parts.join(",")
+}
+
 fn compile_single_post_composite_filter(
     fx: &VideoEffect,
     fx_idx: usize,
@@ -1383,11 +1592,11 @@ fn compile_single_post_composite_filter(
             if hue.abs() > 0.5 {
                 inner_parts.push(format!("hue=h={hue:.2}"));
             }
-            let temp = (fx.color_temp as f64 * inten).clamp(-1.0, 1.0);
+            let temp = (fx.color_temp as f64 * inten).clamp(-5.0, 5.0);
             if temp.abs() > 0.01 {
                 let rs_cb = (temp * 0.35).clamp(-1.0, 1.0);
                 let bs_cb = (-temp * 0.35).clamp(-1.0, 1.0);
-                inner_parts.push(format!("colorbalance=rs={rs_cb:.3}:bs={bs_cb:.3}"));
+                inner_parts.push(format!("colorbalance=rs={rs_cb:.3}:bs={bs_cb:.3}:rm={rs_cb:.3}:bm={bs_cb:.3}"));
             }
             let tint_a = (fx.tint_strength as f64 * inten).clamp(0.0, 1.0);
             if tint_a > 0.01 {
@@ -1410,45 +1619,125 @@ fn compile_single_post_composite_filter(
             }
         }
         EffectKind::Nightmare => {
-            let ns = inten.clamp(0.1, 3.0);
-            let shift = (16.0 * ns).round().clamp(6.0, (ow / 3).max(6) as f64) as i32;
-            let vshift = (shift / 3).max(2);
-            let contrast = (2.1 + 0.55 * ns).clamp(1.4, 3.0);
-            let sat = (2.2 + 0.5 * ns).clamp(1.2, 3.0);
-            let noise_s = (36.0 * ns).round().clamp(14.0, 85.0) as u32;
+            let ns = inten.clamp(0.01, 100.0);
+            let max_shift = ((ow / 2).saturating_sub(1) as f64).max(2.0);
+            let shift = (16.0 * ns).round().clamp(2.0, max_shift) as i32;
+            let vshift = (shift / 3).max(1);
+            let rgbs = build_safe_rgbashift_chain(shift, vshift);
+            let contrast = (2.1 + 0.85 * ns).clamp(1.1, 40.0);
+            let sat = (2.2 + 0.5 * ns).clamp(1.0, 3.0);
+            let noise_chain = build_safe_noise_chain((36.0 * ns).round().max(4.0) as u32);
+            let scan_alpha = (0.32 + 0.05 * (ns - 1.0).max(0.0)).clamp(0.15, 0.85);
             let tag = format!("{tag_prefix}nm{fx_idx}");
             let inner = format!(
-                "format=rgba,negate=negate_alpha=0,eq=contrast={contrast:.2}:brightness=-0.10:saturation={sat:.2},colorbalance=rs=0.80:gs=-0.42:bs=-0.46:rh=0.60:gh=-0.38:bh=-0.42,rgbashift=rh={shift}:bh=-{shift}:rv={vshift}:bv=-{vshift},noise=alls={noise_s}:allf=t+u,drawgrid=w=0:h=3:t=1:c=black@0.32"
+                "format=rgba,negate=negate_alpha=0,eq=contrast={contrast:.2}:brightness=-0.10:saturation={sat:.2},colorbalance=rs=0.80:gs=-0.42:bs=-0.46:rh=0.60:gh=-0.38:bh=-0.42,{rgbs},{noise_chain},drawgrid=w=0:h=3:t=1:c=black@{scan_alpha:.2}"
             );
             Some(format!(
                 "split[{tag}bg][{tag}fg];[{tag}fg]{inner}[{tag}p];[{tag}bg][{tag}p]overlay=x=0:y=0:format=auto:enable='between(t,{rs:.4},{re:.4})'"
             ))
         }
         EffectKind::Heaven => {
-            let hs = inten.clamp(0.1, 3.0);
+            let hs = inten.clamp(0.01, 100.0);
             let width_scale = (ow as f64 / 640.0).clamp(0.5, 4.0);
-            let max_safe = ((ow.min(oh) / 4).max(1)).min(48);
-            let rad = (((7.0 * hs).clamp(2.0, 22.0) * width_scale).round() as u32).clamp(1, max_safe);
-            let bright = (0.14 + 0.08 * hs).clamp(0.08, 0.42);
-            let gamma = (1.15 + 0.14 * hs).clamp(1.05, 1.80);
-            let op = (0.55 * hs).clamp(0.25, 0.85);
+            let max_safe = ((ow.min(oh) / 2).saturating_sub(1)).max(1).min(160);
+            let rad = (((7.0 * hs).clamp(2.0, 160.0) * width_scale).round() as u32).clamp(1, max_safe);
+            let power = if hs > 6.0 { 4 } else if hs > 2.5 { 3 } else { 2 };
+            let bright = (0.14 * hs).clamp(0.02, 1.0);
+            let gamma = (1.0 + 0.28 * hs).clamp(1.01, 10.0);
+            let op = (0.55 * hs).clamp(0.05, 1.0);
+            let cb_rs = (0.22 * hs).clamp(0.02, 1.0);
+            let cb_gs = (0.14 * hs).clamp(0.01, 0.90);
+            let cb_rh = (0.28 * hs).clamp(0.02, 1.0);
+            let cb_gh = (0.22 * hs).clamp(0.02, 0.95);
+            let wash_suffix = if hs > 1.8 {
+                let wash = ((hs - 1.8) * 0.09).clamp(0.0, 0.95);
+                format!(",drawbox=x=0:y=0:w=iw:h=ih:color=0xFFF6DC@{wash:.3}:t=fill")
+            } else {
+                String::new()
+            };
             let tag = format!("{tag_prefix}hv{fx_idx}");
             Some(format!(
-                "split[{tag}bg][{tag}fg];[{tag}fg]format=rgba,split[{tag}s1][{tag}s2];[{tag}s2]boxblur=luma_radius={rad}:luma_power=2:chroma_radius={rad}:chroma_power=2,eq=brightness={bright:.2}:saturation=1.22[{tag}bl];[{tag}s1][{tag}bl]blend=all_mode=screen:all_opacity={op:.2},colorbalance=rs=0.22:gs=0.14:bs=-0.04:rh=0.28:gh=0.22:bh=0.06,eq=brightness={bright:.2}:gamma={gamma:.2}[{tag}p];[{tag}bg][{tag}p]overlay=x=0:y=0:format=auto:enable='between(t,{rs:.4},{re:.4})'"
+                "split[{tag}bg][{tag}fg];[{tag}fg]format=rgba,split[{tag}s1][{tag}s2];[{tag}s2]boxblur=luma_radius={rad}:luma_power={power}:chroma_radius={rad}:chroma_power={power},eq=brightness={bright:.2}:saturation=1.22[{tag}bl];[{tag}s1][{tag}bl]blend=all_mode=screen:all_opacity={op:.2},colorbalance=rs={cb_rs:.2}:gs={cb_gs:.2}:bs=-0.04:rh={cb_rh:.2}:gh={cb_gh:.2}:bh=0.06,eq=brightness={bright:.2}:gamma={gamma:.2}{wash_suffix}[{tag}p];[{tag}bg][{tag}p]overlay=x=0:y=0:format=auto:enable='between(t,{rs:.4},{re:.4})'"
             ))
         }
         EffectKind::LostMedia => {
-            let ls = inten.clamp(0.1, 3.0);
-            let shift = (3.5 * ls).round().clamp(2.0, 18.0) as i32;
-            let noise_s = (26.0 * ls).round().clamp(10.0, 72.0) as u32;
-            let sat = (0.58 / ls.sqrt()).clamp(0.25, 0.72);
-            let blur_c = (3.0 * ls).round().clamp(1.0, ((ow.min(oh) / 6).max(1)) as f64) as u32;
+            let ls = inten.clamp(0.01, 100.0);
+            let max_shift = ((ow / 2).saturating_sub(1) as f64).max(2.0);
+            let shift = (3.5 * ls).round().clamp(1.0, max_shift) as i32;
+            let vshift = (shift / 3).max(1);
+            let rgbs = build_safe_rgbashift_chain(shift, vshift);
+            let sat = (0.58 / ls.sqrt().max(0.5)).clamp(0.05, 0.85);
+            let max_blur = ((ow.min(oh) / 4).max(1)).min(80) as f64;
+            let blur_c = (3.0 * ls).round().clamp(1.0, max_blur) as u32;
+            let blur_l = (1.5 * ls).round().clamp(1.0, (max_blur / 2.0).max(1.0)) as u32;
             let tag = format!("{tag_prefix}lm{fx_idx}");
-            let inner = format!(
-                "format=rgba,boxblur=luma_radius=1:luma_power=1:chroma_radius={blur_c}:chroma_power=2,rgbashift=rh={shift}:bh=-{shift}:rv=1:bv=-1,eq=saturation={sat:.2}:contrast=0.92:brightness=0.04:gamma=1.08,colorbalance=rs=0.14:gs=0.06:bs=-0.12:rm=0.08:bm=-0.08,noise=alls={noise_s}:allf=t+u,drawgrid=w=0:h=3:t=1:c=black@0.28"
-            );
+
+            let mut chain_parts: Vec<String> = vec![format!(
+                "format=rgba,boxblur=luma_radius={blur_l}:luma_power=1:chroma_radius={blur_c}:chroma_power=2,{rgbs},eq=saturation={sat:.2}:contrast=0.92:brightness=0.04:gamma=1.08,colorbalance=rs=0.14:gs=0.06:bs=-0.12:rm=0.08:bm=-0.08"
+            )];
+
+            if fx.lost_media_noise {
+                let luma_n = (26.0 * ls).round().clamp(4.0, 100.0) as u32;
+                let chroma_n = (34.0 * ls).round().clamp(6.0, 100.0) as u32;
+                chain_parts.push(format!(
+                    "format=yuv420p,noise=c0s={luma_n}:c0f=t+u:c1s={chroma_n}:c1f=t+u:c2s={chroma_n}:c2f=t+u,format=rgba"
+                ));
+                if ls > 4.0 {
+                    let extra_n = ((ls - 4.0) * 18.0).round().clamp(8.0, 100.0) as u32;
+                    chain_parts.push(format!("noise=alls={extra_n}:allf=t+u"));
+                }
+            }
+
+            let base_inner = chain_parts.join(",");
+            let mut post_stages: Vec<String> = Vec::new();
+            let mut post_in = format!("[{tag}base]");
+
+            // Authentic VHS artifacts: bottom head-switching skew+static band + random flashing tape dropouts
+            if fx.lost_media_artifacts {
+                let hs_h = (((oh as f64) * 0.045).round() as u32).clamp(4, (oh / 4).max(4));
+                let hs_scroll = (0.025 * ls.sqrt()).clamp(0.01, 0.25);
+                let hs_noise = (68.0 * ls.sqrt()).round().clamp(25.0, 100.0) as u32;
+                post_stages.push(format!(
+                    "{post_in}split[{tag}hb][{tag}hf];[{tag}hf]crop=w=iw:h={hs_h}:x=0:y=ih-{hs_h},noise=alls={hs_noise}:allf=t+u,scroll=horizontal={hs_scroll:.4}[{tag}hs];[{tag}hb][{tag}hs]overlay=x=0:y=H-{hs_h}:format=auto[{tag}art0]"
+                ));
+                post_in = format!("[{tag}art0]");
+
+                // Deterministic pseudo-random flashing white/black tape dropout streaks & tracking bar
+                let mut drop_filters: Vec<String> = Vec::new();
+                let n_streaks = (8.0 * ls.sqrt()).round().clamp(4.0, 18.0) as usize;
+                let mut seed: u32 = (fx.id as u32).wrapping_mul(2654435761).wrapping_add(17);
+                let primes = [5u32, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71];
+                for k in 0..n_streaks {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let dx = (seed >> 16) % ow.saturating_sub(24).max(1);
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let dy = (seed >> 16) % oh.saturating_sub(4).max(1);
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let dw = (14 + ((seed >> 16) % (ow / 3).max(16))).min(ow.saturating_sub(dx).max(2));
+                    let dh = if k % 4 == 0 { 2 } else { 1 };
+                    let p = primes[k % primes.len()];
+                    let phase = k as u32 % p;
+                    let col = if k % 4 == 3 { "black@0.82" } else { "white@0.86" };
+                    drop_filters.push(format!(
+                        "drawbox=x={dx}:y={dy}:w={dw}:h={dh}:color={col}:t=fill:enable='eq(mod(n+{phase},{p}),0)'"
+                    ));
+                }
+                post_stages.push(format!("{post_in}{}[{tag}art1]", drop_filters.join(",")));
+                post_in = format!("[{tag}art1]");
+            }
+
+            if fx.lost_media_scanlines {
+                let scan_alpha = (0.28 + 0.06 * (ls - 1.0).max(0.0)).clamp(0.12, 0.85);
+                post_stages.push(format!(
+                    "{post_in}drawgrid=w=0:h=3:t=1:c=black@{scan_alpha:.2}[{tag}p]"
+                ));
+            } else {
+                post_stages.push(format!("{post_in}null[{tag}p]"));
+            }
+
             Some(format!(
-                "split[{tag}bg][{tag}fg];[{tag}fg]{inner}[{tag}p];[{tag}bg][{tag}p]overlay=x=0:y=0:format=auto:enable='between(t,{rs:.4},{re:.4})'"
+                "split[{tag}bg][{tag}fg];[{tag}fg]{base_inner}[{tag}base];{};[{tag}bg][{tag}p]overlay=x=0:y=0:format=auto:enable='between(t,{rs:.4},{re:.4})'",
+                post_stages.join(";")
             ))
         }
         _ => None,
@@ -1513,61 +1802,97 @@ pub fn compile_effects_audio_filter_scoped(
     tag_prefix: &str,
 ) -> Option<String> {
     let spd = speed.clamp(0.05, 100.0);
-    let mut active_kinds: Vec<(EffectKind, Vec<String>)> = Vec::new();
+    let mut active_stages: Vec<(EffectKind, f64, String)> = Vec::new();
 
-    for kind in [EffectKind::Nightmare, EffectKind::Heaven, EffectKind::LostMedia] {
-        let mut windows = Vec::new();
-        for fx in effects {
-            if !fx.enabled || fx.kind != kind || fx.end_secs <= fx.start_secs + 0.005 {
+    for fx in effects {
+        if !fx.enabled || !fx.kind.affects_audio() || fx.end_secs <= fx.start_secs + 0.005 {
+            continue;
+        }
+        if let Some(want_main) = only_main_clip {
+            if fx.main_clip_only != want_main {
                 continue;
             }
-            if let Some(want_main) = only_main_clip {
-                if fx.main_clip_only != want_main {
-                    continue;
-                }
-            }
-            let s = fx.start_secs.max(clip_start);
-            let e = fx.end_secs.min(clip_end);
-            if e <= s + 0.005 {
-                continue;
-            }
-            let rs = ((s - clip_start).max(0.0)) / spd;
-            let re = ((e - clip_start).max(0.005)) / spd;
-            windows.push(format!("between(t,{rs:.4},{re:.4})"));
         }
-        if !windows.is_empty() {
-            active_kinds.push((kind, windows));
+        let s = fx.start_secs.max(clip_start);
+        let e = fx.end_secs.min(clip_end);
+        if e <= s + 0.005 {
+            continue;
         }
+        let rs = ((s - clip_start).max(0.0)) / spd;
+        let re = ((e - clip_start).max(0.005)) / spd;
+        let inten = (fx.intensity as f64).clamp(0.01, 100.0);
+        active_stages.push((fx.kind, inten, format!("between(t,{rs:.4},{re:.4})")));
     }
 
-    if active_kinds.is_empty() {
+    if active_stages.is_empty() {
         return None;
     }
 
     let mut parts = Vec::new();
     let mut cur_in = in_label.to_string();
-    for (stage_i, (kind, windows)) in active_kinds.iter().enumerate() {
-        let is_last = stage_i + 1 == active_kinds.len();
+    for (stage_i, (kind, inten, expr)) in active_stages.iter().enumerate() {
+        let is_last = stage_i + 1 == active_stages.len();
         let stage_out = if is_last {
             out_label.to_string()
         } else {
             format!("[{tag_prefix}st{stage_i}]")
         };
-        let expr = windows.join("+");
         let tag = format!("{tag_prefix}{stage_i}");
+        let s = *inten;
         let chain = match kind {
             EffectKind::Nightmare => {
-                // Cursed demonic distortion: pitch drop (duration-preserving), heavy 4-bit crush,
-                // thunderous sub-bass boost, eerie rapid vibrato, haunted cave slapback echo.
-                "asetrate=48000*0.82,aresample=48000,atempo=1.2195,acrusher=bits=4:mode=log:mix=0.85,bass=g=15:f=95,vibrato=f=13:d=0.65,aecho=0.8:0.75:45|95:0.55|0.35,alimiter=limit=0.92"
+                // Cursed demonic distortion scaled dynamically by `fx.intensity`:
+                // deeper pitch drop, harsher bitcrush, heavier overdrive & sub-bass, faster vibrato & haunted echo!
+                let pitch_ratio = (0.92 - 0.10 * s.min(4.2)).clamp(0.45, 0.96);
+                let atempo_chain = crate::export::build_atempo_chain(1.0 / pitch_ratio);
+                let overdrive = (1.0 + 0.85 * (s - 1.0).max(0.0)).clamp(1.0, 20.0);
+                let bits = (10.0 - 6.0 * s.sqrt()).round().clamp(1.0, 12.0) as u32;
+                let samples = (1.0 + 8.0 * (s - 0.5).max(0.0)).round().clamp(1.0, 64.0) as u32;
+                let crush_mix = (0.55 + 0.30 * s).clamp(0.10, 1.0);
+                let bass_g = (15.0 * s).clamp(2.0, 40.0);
+                let vib_f = (13.0 * (0.7 + 0.3 * s)).clamp(2.0, 180.0);
+                let vib_d = (0.45 + 0.20 * s).clamp(0.05, 1.0);
+                let d1 = (0.55 + 0.08 * (s - 1.0).max(0.0)).clamp(0.15, 0.88);
+                let d2 = (0.35 + 0.08 * (s - 1.0).max(0.0)).clamp(0.10, 0.78);
+                format!(
+                    "asetrate=48000*{pitch_ratio:.4},aresample=48000,{atempo_chain},volume={overdrive:.2},acrusher=bits={bits}:samples={samples}:mode=log:mix={crush_mix:.2},bass=g={bass_g:.1}:f=95,vibrato=f={vib_f:.2}:d={vib_d:.2},aecho=0.8:0.78:45|95:{d1:.2}|{d2:.2},alimiter=limit=0.92"
+                )
             }
             EffectKind::Heaven => {
-                // Ethereal angelic cathedral shimmer: lush multi-tap reverb + airy high-shelf + dreamy chorus.
-                "aecho=0.8:0.88:60|120|180:0.48|0.36|0.24,treble=g=6:f=4200,chorus=0.7:0.9:45|65:0.42|0.35:0.25|0.3:2|2.3,alimiter=limit=0.94"
+                // Ethereal angelic cathedral shimmer scaled dynamically by `fx.intensity`:
+                // deeper cathedral reverb, brighter heavenly treble sheen, lusher chorus, and subtle upward angelic pitch shimmer!
+                let pitch_prefix = if s > 1.3 {
+                    let ratio = (1.0 + 0.04 * (s - 1.3).min(7.0)).clamp(1.0, 1.30);
+                    let atempo_chain = crate::export::build_atempo_chain(1.0 / ratio);
+                    format!("asetrate=48000*{ratio:.4},aresample=48000,{atempo_chain},")
+                } else {
+                    String::new()
+                };
+                let m1 = (0.48 + 0.09 * (s - 1.0).max(0.0)).clamp(0.12, 0.88);
+                let m2 = (0.36 + 0.08 * (s - 1.0).max(0.0)).clamp(0.08, 0.78);
+                let m3 = (0.24 + 0.07 * (s - 1.0).max(0.0)).clamp(0.05, 0.68);
+                let del1 = (60.0 + 12.0 * (s - 1.0).max(0.0)).round().clamp(30.0, 200.0) as u32;
+                let del2 = (120.0 + 24.0 * (s - 1.0).max(0.0)).round().clamp(60.0, 420.0) as u32;
+                let del3 = (180.0 + 36.0 * (s - 1.0).max(0.0)).round().clamp(90.0, 680.0) as u32;
+                let treble_g = (6.0 * s).clamp(1.0, 28.0);
+                let ch_d1 = (0.42 + 0.10 * (s - 1.0).max(0.0)).clamp(0.10, 0.90);
+                let ch_d2 = (0.35 + 0.10 * (s - 1.0).max(0.0)).clamp(0.10, 0.85);
+                format!(
+                    "{pitch_prefix}aecho=0.8:0.88:{del1}|{del2}|{del3}:{m1:.2}|{m2:.2}|{m3:.2},treble=g={treble_g:.1}:f=4200,chorus=0.7:0.9:45|65:{ch_d1:.2}|{ch_d2:.2}:0.25|0.3:2|2.3,alimiter=limit=0.94"
+                )
             }
             EffectKind::LostMedia => {
-                // Muffled degraded VHS/broadcast tape: narrow analog bandpass + wow/flutter pitch warble + lo-fi warmth.
-                "highpass=f=220,lowpass=f=3400,vibrato=f=2.8:d=0.14,acrusher=bits=10:mode=lin:mix=0.22"
+                // Muffled degraded VHS/broadcast tape scaled dynamically by `fx.intensity`:
+                // narrower telephone/VHS bandpass, wilder tape wow/flutter warble, and heavier lo-fi grit!
+                let hp = (220.0 + 75.0 * (s - 1.0).max(0.0)).clamp(100.0, 720.0);
+                let lp = (3400.0 / (1.0 + 0.32 * (s - 1.0).max(0.0))).clamp(hp + 350.0, 5600.0);
+                let vib_f = (2.8 + 1.1 * (s - 1.0).max(0.0)).clamp(0.5, 24.0);
+                let vib_d = (0.14 * s).clamp(0.02, 0.95);
+                let bits = (12.0 - 2.0 * s.sqrt()).round().clamp(2.0, 14.0) as u32;
+                let crush_mix = (0.22 * s).clamp(0.04, 0.95);
+                format!(
+                    "highpass=f={hp:.0},lowpass=f={lp:.0},vibrato=f={vib_f:.2}:d={vib_d:.2},acrusher=bits={bits}:mode=lin:mix={crush_mix:.2}"
+                )
             }
             _ => continue,
         };
@@ -1749,7 +2074,7 @@ mod tests {
 
         // Audio filter compiles for Nightmare, Heaven, and LostMedia
         let afx = compile_effects_audio_filter(
-            &[nm, hv, lm],
+            &[nm.clone(), hv.clone(), lm.clone()],
             0.0,
             4.0,
             1.0,
@@ -1759,6 +2084,54 @@ mod tests {
         .expect("audio FX must compile");
         assert!(afx.contains("acrusher"));
         assert!(afx.contains("aecho"));
-        assert!(afx.contains("lowpass=f=3400"));
+        assert!(afx.contains("lowpass=f="));
+
+        // 1) Extreme strength scaling (> 300%): Heaven gets strictly brighter at 600% than at 300%,
+        //    and Nightmare/Heaven/LostMedia audio chains scale dynamically with intensity!
+        let dark_img: Vec<u8> = [22u8, 22, 22, 255].repeat(w * h);
+        let mut hv3 = hv.clone();
+        hv3.intensity = 3.0;
+        let mut hv8 = hv.clone();
+        hv8.intensity = 8.0;
+        let out_hv3 = apply_pixel_effects_preview(&dark_img, w, h, &evaluate_effects_preview(&[hv3.clone()], 1.0));
+        let out_hv8 = apply_pixel_effects_preview(&dark_img, w, h, &evaluate_effects_preview(&[hv8.clone()], 1.0));
+        assert!(
+            out_hv8[0] > out_hv3[0] + 30,
+            "Heaven at 800% ({}) must be noticeably brighter than at 300% ({})",
+            out_hv8[0],
+            out_hv3[0]
+        );
+
+        // High-strength audio filter scaling check for Nightmare, Heaven, and LostMedia
+        let mut nm_hi = nm.clone();
+        nm_hi.intensity = 6.0;
+        let afx_nm_1 = compile_effects_audio_filter(&[nm], 0.0, 4.0, 1.0, "[a]", "[b]").unwrap();
+        let afx_nm_6 = compile_effects_audio_filter(&[nm_hi], 0.0, 4.0, 1.0, "[a]", "[b]").unwrap();
+        assert_ne!(afx_nm_1, afx_nm_6, "Nightmare audio FX must scale with strength");
+
+        let afx_hv_1 = compile_effects_audio_filter(&[hv], 0.0, 4.0, 1.0, "[a]", "[b]").unwrap();
+        let afx_hv_8 = compile_effects_audio_filter(&[hv8], 0.0, 4.0, 1.0, "[a]", "[b]").unwrap();
+        assert_ne!(afx_hv_1, afx_hv_8, "Heaven audio FX must scale with strength");
+
+        let mut lm_hi = lm.clone();
+        lm_hi.intensity = 5.0;
+        let afx_lm_1 = compile_effects_audio_filter(&[lm.clone()], 0.0, 4.0, 1.0, "[a]", "[b]").unwrap();
+        let afx_lm_5 = compile_effects_audio_filter(&[lm_hi], 0.0, 4.0, 1.0, "[a]", "[b]").unwrap();
+        assert_ne!(afx_lm_1, afx_lm_5, "Lost Media audio FX must scale with strength");
+
+        // 2) Lost Media toggles (Scanlines, Video Artifacts, Random Noise) each toggle distinct behavior
+        let mut lm_clean = lm.clone();
+        lm_clean.lost_media_scanlines = false;
+        lm_clean.lost_media_artifacts = false;
+        lm_clean.lost_media_noise = false;
+        let out_lm_clean = apply_pixel_effects_preview(&img, w, h, &evaluate_effects_preview(&[lm_clean.clone()], 1.0));
+        let out_lm_full = apply_pixel_effects_preview(&img, w, h, &evaluate_effects_preview(&[lm.clone()], 1.0));
+        assert_ne!(out_lm_clean, out_lm_full, "Disabling Lost Media toggles must change output");
+        let f_clean = compile_post_composite_effects_ffmpeg_filters(&[lm_clean], 0.0, 4.0, 1.0, 320, 180);
+        let f_full = compile_post_composite_effects_ffmpeg_filters(&[lm], 0.0, 4.0, 1.0, 320, 180);
+        assert!(!f_clean[0].contains("drawgrid="), "scanlines=false must omit drawgrid");
+        assert!(!f_clean[0].contains("drawbox="), "artifacts=false must omit dropout drawboxes");
+        assert!(!f_clean[0].contains("noise="), "noise=false must omit tape noise");
+        assert!(f_full[0].contains("drawgrid=") && f_full[0].contains("drawbox=") && f_full[0].contains("noise="));
     }
 }

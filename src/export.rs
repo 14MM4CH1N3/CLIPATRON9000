@@ -6077,10 +6077,13 @@ mod tests {
 
         let mut fx_nm = crate::effects::VideoEffect::new(1, crate::effects::EffectKind::Nightmare, 0.0, 2.0);
         fx_nm.end_secs = 0.6;
+        fx_nm.intensity = 4.5;
         let mut fx_hv = crate::effects::VideoEffect::new(2, crate::effects::EffectKind::Heaven, 0.6, 2.0);
         fx_hv.end_secs = 1.2;
+        fx_hv.intensity = 6.0;
         let mut fx_lm = crate::effects::VideoEffect::new(3, crate::effects::EffectKind::LostMedia, 1.2, 2.0);
         fx_lm.end_secs = 1.9;
+        fx_lm.intensity = 3.5;
         let mut fx_cs = crate::effects::VideoEffect::new(4, crate::effects::EffectKind::ColorShift, 0.0, 2.0);
         fx_cs.tint_strength = 0.25;
         fx_cs.region = None;

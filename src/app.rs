@@ -4155,6 +4155,9 @@ impl ClipatronApp {
             fx.hue_deg.to_bits().hash(&mut h);
             fx.tint_strength.to_bits().hash(&mut h);
             fx.main_clip_only.hash(&mut h);
+            fx.lost_media_scanlines.hash(&mut h);
+            fx.lost_media_artifacts.hash(&mut h);
+            fx.lost_media_noise.hash(&mut h);
             if let Some(r) = fx.region {
                 1u8.hash(&mut h);
                 for v in r {
@@ -7812,6 +7815,16 @@ impl ClipatronApp {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label("Tint");
                                 ui.add(egui::Slider::new(&mut fx.tint_strength, 0.0..=1.0));
+                            });
+                        }
+                        if fx.kind == EffectKind::LostMedia {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(&mut fx.lost_media_scanlines, "Scanlines")
+                                    .on_hover_text("Toggle CRT / interlace horizontal scanlines");
+                                ui.checkbox(&mut fx.lost_media_artifacts, "Video Artifacts")
+                                    .on_hover_text("Toggle authentic VHS tape dropouts, bottom head-switching noise band, flagging, and tracking glitches");
+                                ui.checkbox(&mut fx.lost_media_noise, "Random Noise")
+                                    .on_hover_text("Toggle analog luminance snow and multicolored chroma noise");
                             });
                         }
                         ui.horizontal_wrapped(|ui| {
@@ -22822,14 +22835,14 @@ impl ClipatronApp {
                                         if ui
                                             .add(
                                                 egui::DragValue::new(&mut pct)
-                                                    .range(1.0..=5000.0)
+                                                    .range(1.0..=10000.0)
                                                     .speed(2.0)
                                                     .fixed_decimals(0)
                                                     .suffix("%"),
                                             )
                                             .changed()
                                         {
-                                            fx.intensity = (pct / 100.0).clamp(0.01, 50.0);
+                                            fx.intensity = (pct / 100.0).clamp(0.01, 100.0);
                                         }
                                         ui.label("Time");
                                         ui.add(
@@ -24502,7 +24515,12 @@ fn render_item_internal_timeline(
                         ui.selectable_value(&mut fx.kind, k, k.label());
                     }
                 });
-            ui.add(egui::Slider::new(&mut fx.intensity, 0.1..=3.0).text("Strength"));
+            ui.add(
+                egui::Slider::new(&mut fx.intensity, 0.1..=5.0)
+                    .clamping(egui::SliderClamping::Never)
+                    .text("Strength"),
+            );
+            fx.intensity = fx.intensity.clamp(0.01, 100.0);
             if ui.button(RichText::new("Delete").color(Color32::from_rgb(239, 68, 68))).clicked() {
                 del_fx = Some(fi);
                 ui.close_menu();
