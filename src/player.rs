@@ -391,7 +391,7 @@ impl PlaybackSession {
 
         let has_audio_fx = audio_effects
             .iter()
-            .any(|f| f.enabled && f.kind.affects_audio() && f.end_secs > start_secs + 0.005);
+            .any(|f| f.has_active_audio_filter() && f.end_secs > start_secs + 0.005);
         let has_timed_audio_fx = audio_effect_regions
             .iter()
             .any(|r| r.is_active() && r.end_secs > start_secs + 0.005);
@@ -1521,7 +1521,7 @@ impl VideoPlayer {
     ) {
         let relevant: Vec<crate::effects::VideoEffect> = effects
             .iter()
-            .filter(|f| f.enabled && f.kind.affects_audio())
+            .filter(|f| f.has_active_audio_filter())
             .cloned()
             .collect();
         if self.audio_effects == relevant {

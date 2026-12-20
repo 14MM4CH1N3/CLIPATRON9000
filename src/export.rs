@@ -2904,7 +2904,7 @@ fn build_ffmpeg_command(
     let has_fx_audio = req
         .effects
         .iter()
-        .any(|f| f.enabled && f.kind.affects_audio() && f.end_secs > f.start_secs + 0.005);
+        .any(|f| f.has_active_audio_filter() && f.end_secs > f.start_secs + 0.005);
     let needs_complex_audio = !attached_exts.is_empty()
         || mute_video_audio
         || is_multi_or_still
@@ -3590,7 +3590,7 @@ fn build_ffmpeg_command(
                 if req
                     .effects
                     .iter()
-                    .any(|f| f.enabled && !f.main_clip_only && f.kind.affects_audio())
+                    .any(|f| !f.main_clip_only && f.has_active_audio_filter())
                 {
                     ensure_norm(&mut fc_parts, &mut cur_lbl);
                     if let Some(afx_filter) = crate::effects::compile_effects_audio_filter_scoped(

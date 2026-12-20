@@ -9603,17 +9603,60 @@ impl ClipatronApp {
                                     .on_hover_text("Toggle analog luminance snow and multicolored chroma noise");
                             });
                         }
+                        if fx.kind == EffectKind::Phonk {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(&mut fx.phonk_pulse, "Beat Pump")
+                                    .on_hover_text("Toggle rhythmic 130 BPM bass-pump zoom & chromatic split pulse");
+                                ui.checkbox(&mut fx.phonk_grain, "Grain & Vignette")
+                                    .on_hover_text("Toggle gritty drift-phonk grain and moody dark vignette");
+                                if ui.small_button("Purple").clicked() {
+                                    fx.color = [196, 48, 255];
+                                }
+                                if ui.small_button("Crimson").clicked() {
+                                    fx.color = [235, 28, 64];
+                                }
+                                if ui.small_button("B&W").clicked() {
+                                    fx.color = [215, 215, 222];
+                                }
+                            });
+                        }
+                        if fx.kind == EffectKind::Tuff {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Grade:").size(11.0).color(theme::text_secondary()));
+                                if ui.small_button("Steel").clicked() {
+                                    fx.color = [140, 195, 255];
+                                }
+                                if ui.small_button("Crimson").clicked() {
+                                    fx.color = [235, 64, 78];
+                                }
+                                if ui.small_button("B&W").clicked() {
+                                    fx.color = [210, 215, 220];
+                                }
+                            });
+                        }
+                        if fx.kind.affects_audio() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(&mut fx.audio_enabled, "Apply Audio Filter")
+                                    .on_hover_text(
+                                        "Uncheck to disable the audio filter for this effect and keep only the visual video filter",
+                                    );
+                            });
+                        }
                         ui.horizontal_wrapped(|ui| {
                             ui.checkbox(&mut fx.main_clip_only, "Main clip only")
                                 .on_hover_text(
-                                    "Checked: applies ONLY to the main clip (and main clip audio), leaving overlays, sub-clips, and text untouched. Unchecked: applies over ALL layers.",
+                                    "Checked: applies ONLY to the main clip (and main clip audio if audio filter is enabled), leaving overlays, sub-clips, and text untouched. Unchecked: applies over ALL layers.",
                                 );
                             let scope_lbl = if fx.main_clip_only {
-                                "MAIN CLIP ONLY"
-                            } else if fx.kind.affects_audio() {
+                                if fx.has_active_audio_filter() {
+                                    "MAIN CLIP + AUDIO"
+                                } else {
+                                    "MAIN CLIP ONLY"
+                                }
+                            } else if fx.has_active_audio_filter() {
                                 "ALL LAYERS + AUDIO"
                             } else {
-                                "ALL LAYERS"
+                                "ALL LAYERS (VIDEO ONLY)"
                             };
                             ui.label(
                                 RichText::new(scope_lbl)
@@ -26767,6 +26810,12 @@ impl ClipatronApp {
                                             ui.checkbox(&mut fx.lost_media_glitch_lines, "Glitch Lines");
                                             ui.checkbox(&mut fx.lost_media_noise, "Random Noise");
                                         });
+                                    } else if fx.kind == EffectKind::Phonk {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.checkbox(&mut fx.phonk_pulse, "Beat Pump");
+                                            ui.checkbox(&mut fx.phonk_grain, "Grain & Vignette");
+                                            ui.color_edit_button_srgb(&mut fx.color);
+                                        });
                                     } else if fx.kind.uses_color() {
                                         ui.horizontal(|ui| {
                                             ui.label("Color");
@@ -28427,6 +28476,13 @@ fn render_item_internal_timeline(
                 ui.checkbox(&mut fx.lost_media_bottom_bar, "Bottom Noise Bar");
                 ui.checkbox(&mut fx.lost_media_glitch_lines, "Glitch Lines");
                 ui.checkbox(&mut fx.lost_media_noise, "Random Noise");
+            }
+            if fx.kind == EffectKind::Phonk {
+                ui.checkbox(&mut fx.phonk_pulse, "Beat Pump");
+                ui.checkbox(&mut fx.phonk_grain, "Grain & Vignette");
+            }
+            if fx.kind.affects_audio() {
+                ui.checkbox(&mut fx.audio_enabled, "Apply Audio Filter");
             }
             if ui.button(RichText::new("Delete").color(Color32::from_rgb(239, 68, 68))).clicked() {
                 del_fx = Some(fi);

@@ -21,10 +21,12 @@ pub enum EffectKind {
     Nightmare,
     Heaven,
     LostMedia,
+    Phonk,
+    Tuff,
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 17] = [
+    pub const ALL: [EffectKind; 19] = [
         EffectKind::Zoom,
         EffectKind::Flash,
         EffectKind::Shake,
@@ -42,6 +44,8 @@ impl EffectKind {
         EffectKind::LostMedia,
         EffectKind::Nightmare,
         EffectKind::Heaven,
+        EffectKind::Phonk,
+        EffectKind::Tuff,
     ];
 
     pub fn label(self) -> &'static str {
@@ -65,6 +69,8 @@ impl EffectKind {
             EffectKind::LostMedia => "Lost Media",
             EffectKind::Nightmare => "Nightmare Mode",
             EffectKind::Heaven => "Heaven Mode",
+            EffectKind::Phonk => "Phonk",
+            EffectKind::Tuff => "Tuff",
         }
     }
 
@@ -86,6 +92,8 @@ impl EffectKind {
             EffectKind::Nightmare => [220, 0, 20],
             EffectKind::Heaven => [255, 242, 196],
             EffectKind::LostMedia => [210, 188, 150],
+            EffectKind::Phonk => [196, 48, 255],
+            EffectKind::Tuff => [140, 195, 255],
             _ => [255, 255, 255],
         }
     }
@@ -93,7 +101,12 @@ impl EffectKind {
     pub fn uses_color(self) -> bool {
         matches!(
             self,
-            EffectKind::Flash | EffectKind::FadeIn | EffectKind::FadeOut | EffectKind::ColorShift
+            EffectKind::Flash
+                | EffectKind::FadeIn
+                | EffectKind::FadeOut
+                | EffectKind::ColorShift
+                | EffectKind::Phonk
+                | EffectKind::Tuff
         )
     }
 
@@ -116,11 +129,15 @@ impl EffectKind {
         )
     }
 
-    /// Effects that also transform the audio track in both live preview and export.
+    /// Effects that also transform the audio track in both live preview and export (unless disabled via `audio_enabled`).
     pub fn affects_audio(self) -> bool {
         matches!(
             self,
-            EffectKind::Nightmare | EffectKind::Heaven | EffectKind::LostMedia
+            EffectKind::Nightmare
+                | EffectKind::Heaven
+                | EffectKind::LostMedia
+                | EffectKind::Phonk
+                | EffectKind::Tuff
         )
     }
 }
@@ -190,6 +207,16 @@ pub struct VideoEffect {
     /// Lost Media: analog luminance + multicolored chroma tape noise/snow (default `true`).
     #[serde(default = "default_true")]
     pub lost_media_noise: bool,
+    /// Apply the accompanying audio filter for audio-affecting video filters
+    /// (`Nightmare`, `Heaven`, `Lost Media`, `Phonk`, `Tuff`). Set `false` for video-only.
+    #[serde(default = "default_true")]
+    pub audio_enabled: bool,
+    /// Phonk: rhythmic 130 BPM bass-pump micro-zoom & chromatic split pulse (default `true`).
+    #[serde(default = "default_true")]
+    pub phonk_pulse: bool,
+    /// Phonk: gritty drift-phonk grain & moody edge vignette (default `true`).
+    #[serde(default = "default_true")]
+    pub phonk_grain: bool,
 }
 
 impl VideoEffect {
@@ -221,7 +248,15 @@ impl VideoEffect {
             lost_media_bottom_bar: true,
             lost_media_glitch_lines: true,
             lost_media_noise: true,
+            audio_enabled: true,
+            phonk_pulse: true,
+            phonk_grain: true,
         }
+    }
+
+    /// True when this effect is enabled, supports an audio filter, and has its audio filter turned on.
+    pub fn has_active_audio_filter(&self) -> bool {
+        self.enabled && self.audio_enabled && self.kind.affects_audio()
     }
 
     /// Progress in `0.0..=1.0` if active at `time_secs`, else `None`.
@@ -269,6 +304,18 @@ pub enum PixelEffectOpKind {
         bottom_bar: bool,
         glitch_lines: bool,
         noise: bool,
+    },
+    Phonk {
+        strength: f32,
+        tint_color: [u8; 3],
+        beat_hit: f32,
+        pulse: bool,
+        grain: bool,
+    },
+    Tuff {
+        strength: f32,
+        tint_color: [u8; 3],
+        impact: f32,
     },
 }
 
@@ -458,6 +505,33 @@ impl EvaluatedEffectsPreview {
                     if tracking_bar || bottom_bar || glitch_lines || noise {
                         time_dependent = true;
                     }
+                }
+                PixelEffectOpKind::Phonk {
+                    strength,
+                    tint_color,
+                    beat_hit,
+                    pulse,
+                    grain,
+                } => {
+                    11u8.hash(&mut h);
+                    ((strength * 100.0).round() as u32).hash(&mut h);
+                    tint_color.hash(&mut h);
+                    ((beat_hit * 100.0).round() as u32).hash(&mut h);
+                    pulse.hash(&mut h);
+                    grain.hash(&mut h);
+                    if pulse || grain {
+                        time_dependent = true;
+                    }
+                }
+                PixelEffectOpKind::Tuff {
+                    strength,
+                    tint_color,
+                    impact,
+                } => {
+                    12u8.hash(&mut h);
+                    ((strength * 100.0).round() as u32).hash(&mut h);
+                    tint_color.hash(&mut h);
+                    ((impact * 100.0).round() as u32).hash(&mut h);
                 }
             }
         }
@@ -706,6 +780,59 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
                         bottom_bar: fx.lost_media_bottom_bar,
                         glitch_lines: fx.lost_media_glitch_lines,
                         noise: fx.lost_media_noise,
+                    },
+                    region: None,
+                    post_composite: !fx.main_clip_only,
+                });
+            }
+            EffectKind::Phonk => {
+                let ps = inten.clamp(0.01, 100.0);
+                let elapsed = (time_secs - fx.start_secs).max(0.0);
+                // 130 BPM drift-phonk cowbell/808 thump cadence (~2.1667 Hz)
+                let beat_phase = ((elapsed * 2.1667) % 1.0) as f32;
+                let beat_hit = if fx.phonk_pulse {
+                    (-beat_phase * 7.5).exp()
+                } else {
+                    0.0
+                };
+                if fx.phonk_pulse && beat_hit > 0.02 {
+                    let punch_zoom = 1.0 + 0.065 * beat_hit * ps.sqrt().clamp(0.3, 3.0);
+                    if fx.main_clip_only {
+                        out.zoom_factor = (out.zoom_factor * punch_zoom).clamp(1.0, 12.0);
+                    } else {
+                        out.post_zoom_factor = (out.post_zoom_factor * punch_zoom).clamp(1.0, 12.0);
+                    }
+                }
+                out.pixel_ops.push(PixelEffectOp {
+                    kind: PixelEffectOpKind::Phonk {
+                        strength: ps,
+                        tint_color: fx.color,
+                        beat_hit,
+                        pulse: fx.phonk_pulse,
+                        grain: fx.phonk_grain,
+                    },
+                    region: None,
+                    post_composite: !fx.main_clip_only,
+                });
+            }
+            EffectKind::Tuff => {
+                let ts = inten.clamp(0.01, 100.0);
+                let elapsed = (time_secs - fx.start_secs).max(0.0) as f32;
+                // Dramatic hard-edit entry impact punch (~0.24s crisp decay)
+                let impact = (-elapsed * 13.5).exp();
+                if impact > 0.03 {
+                    let punch_zoom = 1.0 + 0.075 * impact * ts.sqrt().clamp(0.3, 2.5);
+                    if fx.main_clip_only {
+                        out.zoom_factor = (out.zoom_factor * punch_zoom).clamp(1.0, 12.0);
+                    } else {
+                        out.post_zoom_factor = (out.post_zoom_factor * punch_zoom).clamp(1.0, 12.0);
+                    }
+                }
+                out.pixel_ops.push(PixelEffectOp {
+                    kind: PixelEffectOpKind::Tuff {
+                        strength: ts,
+                        tint_color: fx.color,
+                        impact,
                     },
                     region: None,
                     post_composite: !fx.main_clip_only,
@@ -1178,6 +1305,151 @@ fn apply_single_pixel_op(
                 }
             }
         }
+        PixelEffectOpKind::Phonk {
+            strength,
+            tint_color,
+            beat_hit,
+            pulse,
+            grain,
+        } => {
+            // Drift Phonk / Brazilian Phonk edit look:
+            // - Pulsing RGB chromatic aberration split (widens on the 130 BPM beat!)
+            // - Crushed deep shadows + aggressive high-contrast neon purple/magenta/custom grade
+            // - Beat-synced micro-flash brightness punch + smooth dark radial vignette + gritty grain
+            let ps = strength.clamp(0.01, 100.0);
+            let src = buf[..width * height * 4].to_vec();
+            let wi = width as i32;
+            let hi = height as i32;
+            let max_shift = ((width / 2).saturating_sub(1)).max(2) as f32;
+            let base_shift = 4.0 * ps;
+            let pulse_shift = if pulse { beat_hit * 10.0 * ps.sqrt() } else { 0.0 };
+            let shift = (base_shift + pulse_shift).round().clamp(1.0, max_shift) as i32;
+            let vshift = (shift / 3).max(1);
+            let contrast = (1.42 + 0.36 * ps).clamp(1.05, 8.0);
+            let flash_boost = if pulse { beat_hit * 26.0 * ps.sqrt().min(3.0) } else { 0.0 };
+            let tr = tint_color[0] as f32 / 255.0;
+            let tg = tint_color[1] as f32 / 255.0;
+            let tb = tint_color[2] as f32 / 255.0;
+            let tint_amt = (0.34 + 0.16 * (ps - 1.0).max(0.0)).clamp(0.10, 0.85);
+            let grain_amp = if grain { (22.0 * ps.sqrt()).clamp(4.0, 95.0) } else { 0.0 };
+            let vig_strength = if grain { (0.48 + 0.10 * (ps - 1.0).max(0.0)).clamp(0.15, 0.85) } else { 0.22 };
+            let cx = (width as f32 - 1.0).max(1.0) * 0.5;
+            let cy = (height as f32 - 1.0).max(1.0) * 0.5;
+            let mut rng = frame_seed.wrapping_mul(2246822519).wrapping_add(3266489917);
+
+            for y in 0..height {
+                let row = y * width * 4;
+                let ry = (y as i32 - vshift).clamp(0, hi - 1) as usize * width * 4;
+                let by = (y as i32 + vshift).clamp(0, hi - 1) as usize * width * 4;
+                let dy = (y as f32 - cy) / cy.max(1.0);
+                for x in 0..width {
+                    let o = row + x * 4;
+                    let rx = (x as i32 - shift).clamp(0, wi - 1) as usize;
+                    let bx = (x as i32 + shift).clamp(0, wi - 1) as usize;
+                    let r0 = src[ry + rx * 4] as f32;
+                    let g0 = src[row + x * 4 + 1] as f32;
+                    let b0 = src[by + bx * 4 + 2] as f32;
+
+                    // Crush blacks & punch highlights with S-curve contrast
+                    let luma = (0.299 * r0 + 0.587 * g0 + 0.114 * b0) / 255.0;
+                    let mut nr = (r0 - 118.0) * contrast + 110.0 + flash_boost;
+                    let mut ng = (g0 - 126.0) * (contrast * 0.96) + 98.0 + flash_boost * 0.72;
+                    let mut nb = (b0 - 114.0) * contrast + 122.0 + flash_boost * 1.1;
+
+                    // Drift-phonk tint: deep purple/custom shadow-midtone wash + neon highlight pop
+                    let hi_w = (luma * luma * 0.75 + 0.25) * tint_amt;
+                    nr = nr * (1.0 - hi_w) + (luma * 255.0 * tr * 1.45 + tr * 38.0) * hi_w;
+                    ng = ng * (1.0 - hi_w) + (luma * 255.0 * tg * 1.15 + tg * 14.0) * hi_w;
+                    nb = nb * (1.0 - hi_w) + (luma * 255.0 * tb * 1.50 + tb * 44.0) * hi_w;
+
+                    // Smooth radial dark vignette
+                    let dx = (x as f32 - cx) / cx.max(1.0);
+                    let dist2 = (dx * dx + dy * dy).min(2.0);
+                    let vig = (1.0 - vig_strength * (dist2 * 0.48)).clamp(0.18, 1.0);
+                    nr *= vig;
+                    ng *= vig;
+                    nb *= vig;
+
+                    if grain {
+                        rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                        let gn = (((rng >> 24) as f32 / 127.5) - 1.0) * grain_amp;
+                        nr += gn;
+                        ng += gn * 0.85;
+                        nb += gn * 1.1;
+                    }
+
+                    buf[o] = nr.clamp(0.0, 255.0) as u8;
+                    buf[o + 1] = ng.clamp(0.0, 255.0) as u8;
+                    buf[o + 2] = nb.clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        PixelEffectOpKind::Tuff {
+            strength,
+            tint_color,
+            impact,
+        } => {
+            // Ultra-hard "Tuff" / skull-edit look:
+            // - Razor-sharp unsharp-mask local clarity pop
+            // - Bleach-bypass desaturated cold steel-silver / crushed pitch-black contrast
+            // - Dramatic cold impact flash on entry + crisp dark cinematic radial vignette
+            let ts = strength.clamp(0.01, 100.0);
+            let src = buf[..width * height * 4].to_vec();
+            let blur_r = (2.0 * ts.sqrt()).round().clamp(1.0, 12.0) as i32;
+            let blurred = box_blur_rgba(&src, width, height, blur_r, 1);
+            let sharp_amt = (1.35 + 0.65 * (ts - 1.0).max(0.0)).clamp(0.25, 6.0);
+            let contrast = (1.58 + 0.42 * (ts - 1.0).max(0.0)).clamp(1.08, 8.0);
+            let sat = (0.34 / ts.sqrt().max(0.6)).clamp(0.04, 0.72);
+            let tr = tint_color[0] as f32 / 255.0;
+            let tg = tint_color[1] as f32 / 255.0;
+            let tb = tint_color[2] as f32 / 255.0;
+            let tint_amt = (0.24 + 0.10 * (ts - 1.0).max(0.0)).clamp(0.08, 0.72);
+            let flash_add = impact * 68.0 * ts.sqrt().min(2.5);
+            let vig_strength = (0.52 + 0.10 * (ts - 1.0).max(0.0)).clamp(0.18, 0.88);
+            let cx = (width as f32 - 1.0).max(1.0) * 0.5;
+            let cy = (height as f32 - 1.0).max(1.0) * 0.5;
+
+            for y in 0..height {
+                let row = y * width * 4;
+                let dy = (y as f32 - cy) / cy.max(1.0);
+                for x in 0..width {
+                    let o = row + x * 4;
+                    let r0 = src[o] as f32;
+                    let g0 = src[o + 1] as f32;
+                    let b0 = src[o + 2] as f32;
+
+                    // Local unsharp clarity pop
+                    let r_sh = r0 + (r0 - blurred[o] as f32) * sharp_amt;
+                    let g_sh = g0 + (g0 - blurred[o + 1] as f32) * sharp_amt;
+                    let b_sh = b0 + (b0 - blurred[o + 2] as f32) * sharp_amt;
+
+                    // Bleach-bypass desaturation + pitch-crushed shadows + blazing metallic highlights
+                    let luma = 0.299 * r_sh + 0.587 * g_sh + 0.114 * b_sh;
+                    let dr = luma + (r_sh - luma) * sat;
+                    let dg = luma + (g_sh - luma) * sat;
+                    let db = luma + (b_sh - luma) * sat;
+
+                    let mut nr = (dr - 122.0) * contrast + 114.0 + flash_add;
+                    let mut ng = (dg - 122.0) * contrast + 116.0 + flash_add;
+                    let mut nb = (db - 120.0) * contrast + 122.0 + flash_add * 1.08;
+
+                    // Cool metallic steel / custom highlight tint
+                    let l_norm = (luma / 255.0).clamp(0.0, 1.0);
+                    let tw = (0.35 + 0.65 * l_norm) * tint_amt;
+                    nr = nr * (1.0 - tw) + (nr * (0.65 + 0.55 * tr)) * tw;
+                    ng = ng * (1.0 - tw) + (ng * (0.65 + 0.55 * tg)) * tw;
+                    nb = nb * (1.0 - tw) + (nb * (0.65 + 0.55 * tb)) * tw;
+
+                    // Smooth dark radial vignette
+                    let dx = (x as f32 - cx) / cx.max(1.0);
+                    let dist2 = (dx * dx + dy * dy).min(2.0);
+                    let vig = (1.0 - vig_strength * (dist2 * 0.45)).clamp(0.14, 1.0);
+                    buf[o] = (nr * vig).clamp(0.0, 255.0) as u8;
+                    buf[o + 1] = (ng * vig).clamp(0.0, 255.0) as u8;
+                    buf[o + 2] = (nb * vig).clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
     }
 
     if let (Some([rx, ry, rw, rh]), Some(orig)) = (op.region, before) {
@@ -1551,7 +1823,12 @@ fn compile_effects_ffmpeg_filters_tagged(
                     re,
                 ));
             }
-            EffectKind::ColorShift | EffectKind::Nightmare | EffectKind::Heaven | EffectKind::LostMedia => {
+            EffectKind::ColorShift
+            | EffectKind::Nightmare
+            | EffectKind::Heaven
+            | EffectKind::LostMedia
+            | EffectKind::Phonk
+            | EffectKind::Tuff => {
                 if let Some(f) = compile_single_post_composite_filter(
                     fx,
                     fx_idx,
@@ -1821,6 +2098,73 @@ fn compile_single_post_composite_filter(
                 post_stages.join(";")
             ))
         }
+        EffectKind::Phonk => {
+            // Drift Phonk / Brazilian Phonk edit FFmpeg video filter:
+            // RGB chromatic split + crushed high-contrast neon tint + optional grain + dark vignette
+            let ps = inten.clamp(0.01, 100.0);
+            let max_shift = ((ow / 2).saturating_sub(1) as f64).max(2.0);
+            let shift = ((5.5 + if fx.phonk_pulse { 3.5 } else { 0.0 }) * ps.sqrt())
+                .round()
+                .clamp(1.0, max_shift) as i32;
+            let vshift = (shift / 3).max(1);
+            let rgbs = build_safe_rgbashift_chain(shift, vshift);
+            let contrast = (1.42 + 0.36 * ps).clamp(1.05, 5.0);
+            let sat = (1.28 + 0.25 * ps).clamp(1.0, 3.0);
+            let gamma = (0.86 / (1.0 + 0.08 * (ps - 1.0).max(0.0))).clamp(0.35, 0.96);
+            let tr = ((fx.color[0] as f64 / 255.0) - 0.5) * (0.72 * ps.sqrt().min(2.2));
+            let tg = ((fx.color[1] as f64 / 255.0) - 0.5) * (0.72 * ps.sqrt().min(2.2));
+            let tb = ((fx.color[2] as f64 / 255.0) - 0.5) * (0.72 * ps.sqrt().min(2.2));
+            let cb_r = tr.clamp(-0.9, 0.9);
+            let cb_g = tg.clamp(-0.9, 0.9);
+            let cb_b = tb.clamp(-0.9, 0.9);
+            let vig_angle = if fx.phonk_grain {
+                (0.95 + 0.12 * (ps - 1.0).max(0.0)).clamp(0.45, 1.45)
+            } else {
+                0.55
+            };
+            let grain_part = if fx.phonk_grain {
+                let g = (18.0 * ps.sqrt()).round().clamp(4.0, 72.0) as u32;
+                format!(",{}", build_safe_noise_chain(g))
+            } else {
+                String::new()
+            };
+            let pulse_part = if fx.phonk_pulse {
+                // Rhythmic 130 BPM subtle flash pulse synchronized with the beat
+                let fa = (0.14 * ps.sqrt()).clamp(0.04, 0.38);
+                format!(
+                    ",drawbox=x=0:y=0:w=iw:h=ih:color=0x{:02X}{:02X}{:02X}@{fa:.3}:t=fill:enable='lt(mod(t-{rs:.4},0.4615),0.09)'",
+                    fx.color[0], fx.color[1], fx.color[2]
+                )
+            } else {
+                String::new()
+            };
+            let tag = format!("{tag_prefix}ph{fx_idx}");
+            Some(format!(
+                "split[{tag}bg][{tag}fg];[{tag}fg]format=rgba,{rgbs},eq=contrast={contrast:.2}:saturation={sat:.2}:brightness=-0.04:gamma={gamma:.2},colorbalance=rs={cb_r:.2}:gs={cb_g:.2}:bs={cb_b:.2}:rm={cb_r:.2}:gm={cb_g:.2}:bm={cb_b:.2}:rh={cb_r:.2}:gh={cb_g:.2}:bh={cb_b:.2},vignette=angle={vig_angle:.3}{grain_part}{pulse_part}[{tag}p];[{tag}bg][{tag}p]overlay=x=0:y=0:format=auto:enable='between(t,{rs:.4},{re:.4})'"
+            ))
+        }
+        EffectKind::Tuff => {
+            // Ultra-hard "Tuff" edit FFmpeg video filter:
+            // Unsharp-mask local clarity pop + bleach-bypass crushed contrast + cool steel metallic tint + vignette + entry impact flash
+            let ts = inten.clamp(0.01, 100.0);
+            let luma_amount = (1.8 + 0.9 * (ts - 1.0).max(0.0)).clamp(0.4, 5.0);
+            let contrast = (1.58 + 0.40 * (ts - 1.0).max(0.0)).clamp(1.1, 5.0);
+            let sat = (0.34 / ts.sqrt().max(0.6)).clamp(0.04, 0.72);
+            let gamma = (0.84 / (1.0 + 0.08 * (ts - 1.0).max(0.0))).clamp(0.35, 0.95);
+            let tr = ((fx.color[0] as f64 / 255.0) - 0.5) * (0.48 * ts.sqrt().min(2.0));
+            let tg = ((fx.color[1] as f64 / 255.0) - 0.5) * (0.48 * ts.sqrt().min(2.0));
+            let tb = ((fx.color[2] as f64 / 255.0) - 0.5) * (0.48 * ts.sqrt().min(2.0));
+            let cb_r = tr.clamp(-0.85, 0.85);
+            let cb_g = tg.clamp(-0.85, 0.85);
+            let cb_b = tb.clamp(-0.85, 0.85);
+            let vig_angle = (1.0 + 0.12 * (ts - 1.0).max(0.0)).clamp(0.5, 1.48);
+            let flash_end = (rs + 0.14).min(re);
+            let flash_alpha = (0.32 * ts.sqrt()).clamp(0.10, 0.72);
+            let tag = format!("{tag_prefix}tf{fx_idx}");
+            Some(format!(
+                "split[{tag}bg][{tag}fg];[{tag}fg]format=rgba,unsharp=5:5:{luma_amount:.2}:5:5:0.0,eq=contrast={contrast:.2}:saturation={sat:.2}:brightness=-0.03:gamma={gamma:.2},colorbalance=rm={cb_r:.2}:gm={cb_g:.2}:bm={cb_b:.2}:rh={cb_r:.2}:gh={cb_g:.2}:bh={cb_b:.2},vignette=angle={vig_angle:.3},drawbox=x=0:y=0:w=iw:h=ih:color=white@{flash_alpha:.3}:t=fill:enable='between(t,{rs:.4},{flash_end:.4})'[{tag}p];[{tag}bg][{tag}p]overlay=x=0:y=0:format=auto:enable='between(t,{rs:.4},{re:.4})'"
+            ))
+        }
         _ => None,
     }
 }
@@ -1886,7 +2230,7 @@ pub fn compile_effects_audio_filter_scoped(
     let mut active_stages: Vec<(EffectKind, f64, String)> = Vec::new();
 
     for fx in effects {
-        if !fx.enabled || !fx.kind.affects_audio() || fx.end_secs <= fx.start_secs + 0.005 {
+        if !fx.has_active_audio_filter() || fx.end_secs <= fx.start_secs + 0.005 {
             continue;
         }
         if let Some(want_main) = only_main_clip {
@@ -1973,6 +2317,32 @@ pub fn compile_effects_audio_filter_scoped(
                 let crush_mix = (0.22 * s).clamp(0.04, 0.95);
                 format!(
                     "highpass=f={hp:.0},lowpass=f={lp:.0},vibrato=f={vib_f:.2}:d={vib_d:.2},acrusher=bits={bits}:mode=lin:mix={crush_mix:.2}"
+                )
+            }
+            EffectKind::Phonk => {
+                // Drift Phonk / Brazilian Phonk audio chain scaled dynamically by `fx.intensity`:
+                // massive 808 sub-bass slam, crisp cowbell treble bite, gritty phonk overdrive/tape crush, and dark warehouse echo!
+                let bass_g = (14.0 * s.sqrt()).clamp(3.0, 36.0);
+                let treble_g = (5.5 * s.sqrt()).clamp(1.0, 22.0);
+                let drive = (1.35 + 0.65 * (s - 1.0).max(0.0)).clamp(1.0, 12.0);
+                let bits = (11.0 - 3.0 * s.sqrt()).round().clamp(2.0, 14.0) as u32;
+                let crush_mix = (0.26 * s.sqrt()).clamp(0.06, 0.85);
+                let e1 = (0.34 + 0.08 * (s - 1.0).max(0.0)).clamp(0.10, 0.78);
+                let e2 = (0.20 + 0.07 * (s - 1.0).max(0.0)).clamp(0.06, 0.66);
+                format!(
+                    "bass=g={bass_g:.1}:f=75:w=0.6,treble=g={treble_g:.1}:f=3200,volume={drive:.2},acrusher=bits={bits}:mode=log:mix={crush_mix:.2},aecho=0.8:0.82:55|110:{e1:.2}|{e2:.2},alimiter=limit=0.92"
+                )
+            }
+            EffectKind::Tuff => {
+                // Hard "Tuff" edit audio chain scaled dynamically by `fx.intensity`:
+                // deep sub-bass punch, crisp presence edge, hard limiting, and dark stadium reverb tail!
+                let bass_g = (11.5 * s.sqrt()).clamp(2.5, 32.0);
+                let treble_g = (4.5 * s.sqrt()).clamp(1.0, 18.0);
+                let drive = (1.25 + 0.45 * (s - 1.0).max(0.0)).clamp(1.0, 10.0);
+                let e1 = (0.38 + 0.09 * (s - 1.0).max(0.0)).clamp(0.12, 0.82);
+                let e2 = (0.24 + 0.08 * (s - 1.0).max(0.0)).clamp(0.08, 0.72);
+                format!(
+                    "bass=g={bass_g:.1}:f=65:w=0.7,treble=g={treble_g:.1}:f=4500,volume={drive:.2},aecho=0.85:0.85:70|150:{e1:.2}|{e2:.2},alimiter=limit=0.95"
                 )
             }
             _ => continue,
@@ -2241,5 +2611,84 @@ mod tests {
         lm_gl.lost_media_glitch_lines = true;
         let f_gl = compile_post_composite_effects_ffmpeg_filters(&[lm_gl], 0.0, 4.0, 1.0, 320, 180);
         assert!(f_gl[0].contains("drawbox=") && !f_gl[0].contains("mod(n*13,H)") && !f_gl[0].contains("y=H-"));
+    }
+
+    #[test]
+    fn phonk_and_tuff_filters_and_audio_disable_toggle_work_in_preview_and_ffmpeg() {
+        let (w, h) = (32, 32);
+        let mut img = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let o = (y * w + x) * 4;
+                img[o] = ((x * 8) as u8).clamp(20, 220);
+                img[o + 1] = ((y * 8) as u8).clamp(20, 220);
+                img[o + 2] = 128;
+                img[o + 3] = 255;
+            }
+        }
+
+        let ph = VideoEffect::new(10, EffectKind::Phonk, 0.0, 2.0);
+        let tf = VideoEffect::new(11, EffectKind::Tuff, 0.0, 2.0);
+
+        // Live preview pixel transforms & beat/impact zoom
+        let ev_ph = evaluate_effects_preview(&[ph.clone()], 0.02);
+        assert!(ev_ph.post_zoom_factor > 1.01, "Phonk beat pump must punch zoom on beat");
+        let out_ph = apply_pixel_effects_preview(&img, w, h, &ev_ph);
+        assert_ne!(out_ph, img, "Phonk must transform frame");
+
+        let ev_tf = evaluate_effects_preview(&[tf.clone()], 0.02);
+        assert!(ev_tf.post_zoom_factor > 1.01, "Tuff entry impact must punch zoom");
+        let out_tf = apply_pixel_effects_preview(&img, w, h, &ev_tf);
+        assert_ne!(out_tf, img, "Tuff must transform frame");
+        assert_ne!(out_ph, out_tf, "Phonk and Tuff must produce distinct visual looks");
+
+        // Audio disable toggle works for ALL 5 audio-affecting video filters
+        for kind in [
+            EffectKind::Nightmare,
+            EffectKind::Heaven,
+            EffectKind::LostMedia,
+            EffectKind::Phonk,
+            EffectKind::Tuff,
+        ] {
+            let mut fx = VideoEffect::new(20, kind, 0.0, 2.0);
+            assert!(fx.audio_enabled, "{kind:?} should enable audio filter by default");
+            assert!(
+                compile_effects_audio_filter(&[fx.clone()], 0.0, 2.0, 1.0, "[0:a]", "[aout]").is_some(),
+                "{kind:?} must compile audio filter when audio_enabled=true"
+            );
+            fx.audio_enabled = false;
+            assert!(!fx.has_active_audio_filter());
+            assert!(
+                compile_effects_audio_filter(&[fx.clone()], 0.0, 2.0, 1.0, "[0:a]", "[aout]").is_none(),
+                "{kind:?} must skip audio filter when audio_enabled=false"
+            );
+            // Video filter still compiles when audio is disabled
+            let vf = compile_post_composite_effects_ffmpeg_filters(&[fx], 0.0, 2.0, 1.0, 160, 120);
+            assert!(!vf.is_empty(), "{kind:?} video filter must remain active when audio_enabled=false");
+        }
+
+        // End-to-end FFmpeg validation of Phonk and Tuff video + audio filtergraphs
+        for (name, fx) in [("phonk", ph), ("tuff", tf)] {
+            let vf = compile_post_composite_effects_ffmpeg_filters(&[fx.clone()], 0.0, 1.0, 1.0, 160, 120);
+            let af = compile_effects_audio_filter(&[fx], 0.0, 1.0, 1.0, "[1:a]", "[aout]")
+                .expect("audio filter");
+            let filter_complex = format!("[0:v]{}[vout];{af}", vf.join(","));
+            let out = crate::platform::tool_command("ffmpeg")
+                .args([
+                    "-v", "error", "-y",
+                    "-f", "lavfi", "-i", "testsrc=size=160x120:rate=24:duration=1",
+                    "-f", "lavfi", "-i", "sine=frequency=220:sample_rate=48000:duration=1",
+                    "-filter_complex", &filter_complex,
+                    "-map", "[vout]", "-map", "[aout]",
+                    "-f", "null", "-",
+                ])
+                .output()
+                .expect("run ffmpeg filter validation");
+            assert!(
+                out.status.success(),
+                "{name} FFmpeg filtergraph failed: {}\nfilter_complex={filter_complex}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }
