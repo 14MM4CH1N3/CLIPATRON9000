@@ -343,9 +343,11 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub default_allow_resize: bool,
 
-    // Customizable UI Theme Colors
+    // Customizable UI Theme Colors & Layout Mode
     #[serde(default)]
     pub theme_colors: crate::theme::ThemeColors,
+    #[serde(default)]
+    pub ui_layout: crate::theme::UiLayoutMode,
 }
 
 impl Default for AppSettings {
@@ -366,6 +368,7 @@ impl Default for AppSettings {
             default_target_mb: default_target_mb_str(),
             default_allow_resize: true,
             theme_colors: crate::theme::ThemeColors::default(),
+            ui_layout: crate::theme::UiLayoutMode::Standard,
         }
     }
 }

@@ -125,6 +125,66 @@ fn classify_single_clip_drop(has_loaded_source: bool, paths: &[PathBuf]) -> Sing
     }
 }
 
+/// Classify files dropped directly onto an "+ Add Clip" drop zone (bottom sequence strip or Project Bin).
+/// Returns `(clip_media_paths, audio_paths)`.
+fn classify_add_clip_drop(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut clips = Vec::new();
+    let mut audios = Vec::new();
+    for p in paths {
+        let lower = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(
+            lower.as_str(),
+            "mp3" | "wav" | "flac" | "ogg" | "opus" | "m4a" | "aac" | "wma"
+        ) {
+            audios.push(p.clone());
+        } else if OVERLAY_MEDIA_EXTENSIONS.contains(&lower.as_str())
+            || DROP_IMAGE_EXTENSIONS.contains(&lower.as_str())
+        {
+            clips.push(p.clone());
+        }
+    }
+    (clips, audios)
+}
+
+/// Extract a specific audio stream (`0:a:<audio_track_idx>`) from `media_path` into a standalone
+/// 48kHz stereo PCM WAV file at `dest_wav` using the bundled FFmpeg so it becomes an independent
+/// editable timeline audio track.
+fn extract_segment_audio_to_wav(
+    media_path: &Path,
+    audio_track_idx: usize,
+    dest_wav: &Path,
+) -> Result<(), String> {
+    if let Some(parent) = dest_wav.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating audio output folder: {e}"))?;
+    }
+    let map_arg = format!("0:a:{audio_track_idx}");
+    let out = crate::platform::tool_command("ffmpeg")
+        .args(["-v", "error", "-y", "-i"])
+        .arg(media_path)
+        .args([
+            "-map", &map_arg, "-vn", "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2",
+        ])
+        .arg(dest_wav)
+        .output()
+        .map_err(|e| format!("Failed to run FFmpeg to decouple audio: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "Failed to decouple audio track: {}",
+            stderr.trim()
+        ));
+    }
+    if !dest_wav.is_file() || std::fs::metadata(dest_wav).map(|m| m.len()).unwrap_or(0) < 64 {
+        return Err("Decoupled audio extraction produced an empty file.".to_string());
+    }
+    Ok(())
+}
+
 enum BannerState {
     Hidden,
     Loading { message: String, progress: Option<f32> },
@@ -180,6 +240,21 @@ enum TimelinePaintTarget {
     Effect(u64),
     SpeedRegion(u64),
     AudioEffect(u64),
+    CutOut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KdenliveLeftTab {
+    ProjectBin,
+    Effects,
+    Titles,
+    Overlays,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KdenliveTimelineTool {
+    Select,
+    Razor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -263,6 +338,10 @@ enum TimelineDragOp {
     },
     ClipStart,
     ClipEnd,
+    CutOutPaint {
+        anchor_secs: f64,
+        cur_secs: f64,
+    },
     AudioMove {
         id: u64,
         grab_offset_secs: f64,
@@ -659,6 +738,14 @@ pub struct ClipatronApp {
     global_output_dir_dialog_rx: Option<mpsc::Receiver<Option<PathBuf>>>,
     show_output_dir_window: bool,
 
+    // Drop-zone rects for appending clips directly to sequence ("+ Add Clip" & Kdenlive Project Bin)
+    add_clip_drop_rects: Vec<egui::Rect>,
+    pending_add_clip_drop_rects: Vec<egui::Rect>,
+
+    // Kdenlive UI layout state
+    kdenlive_left_tab: KdenliveLeftTab,
+    kdenlive_tool: KdenliveTimelineTool,
+
     // Combine GIFs / Images mode state
     combine_items: Vec<CombineItem>,
     combine_next_id: u64,
@@ -684,6 +771,7 @@ pub struct ClipatronApp {
 impl ClipatronApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let saved_settings = load_app_settings();
+        theme::set_ui_layout(saved_settings.ui_layout);
         theme::set_colors(saved_settings.theme_colors);
         theme::apply_futuristic_theme(&cc.egui_ctx);
 
@@ -972,6 +1060,10 @@ impl ClipatronApp {
             settings_tab: SettingsTab::General,
             global_output_dir_dialog_rx: None,
             show_output_dir_window: false,
+            add_clip_drop_rects: Vec::new(),
+            pending_add_clip_drop_rects: Vec::new(),
+            kdenlive_left_tab: KdenliveLeftTab::ProjectBin,
+            kdenlive_tool: KdenliveTimelineTool::Select,
             combine_items: Vec::new(),
             combine_next_id: 1,
             combine_selected_id: None,
@@ -2040,21 +2132,33 @@ impl ClipatronApp {
         self.sync_segments_after_edit(old_total, ctx);
     }
 
-    /// Cut out the current `[trim_start_secs, trim_end_secs]` selection creating a jump cut.
-    fn cut_out_selection(&mut self, ctx: &egui::Context) {
+    /// Pure helper: cut out `[cut_s, cut_e]` from `segments` in place, returning the number of
+    /// seconds removed if a valid jump cut was performed.
+    fn cut_out_range(&mut self, start_secs: f64, end_secs: f64, ctx: &egui::Context) -> bool {
         if self.segments.is_empty() {
-            return;
+            return false;
         }
         let old_total = sequence_total_duration(&self.segments);
-        let cut_s = self.trim_start_secs.clamp(0.0, old_total);
-        let cut_e = self.trim_end_secs.clamp(0.0, old_total);
+        let cut_s = start_secs.min(end_secs).clamp(0.0, old_total);
+        let cut_e = start_secs.max(end_secs).clamp(0.0, old_total);
         if cut_e <= cut_s + 0.05 {
-            return;
+            self.banner = BannerState::Error(
+                "Cut Out selection is too short (drag at least 0.05s to remove).".to_string(),
+            );
+            return false;
         }
         // Avoid deleting the entire timeline
         if cut_s <= 0.03 && cut_e >= old_total - 0.03 {
-            return;
+            self.banner = BannerState::Error(
+                "Cannot cut out the entire timeline — select or drag over just the section to remove."
+                    .to_string(),
+            );
+            return false;
         }
+
+        self.push_undo_now();
+        let backup = self.segments.clone();
+
         let _ = self.split_segment_at_global_time(cut_e);
         let _ = self.split_segment_at_global_time(cut_s);
 
@@ -2071,14 +2175,173 @@ impl ClipatronApp {
             cursor += d;
         }
         if kept.is_empty() {
-            return;
+            self.segments = backup;
+            self.banner = BannerState::Error(
+                "Cannot cut out the entire timeline — leave at least part of a clip.".to_string(),
+            );
+            return false;
         }
         self.segments = kept;
         self.selected_segment_idx = self.selected_segment_idx.min(self.segments.len() - 1);
         let new_total = sequence_total_duration(&self.segments);
-        self.trim_start_secs = 0.0;
-        self.trim_end_secs = new_total;
         self.sync_segments_after_edit(old_total, ctx);
+        self.set_trim_start(0.0);
+        self.set_trim_end(new_total);
+        let seek_t = cut_s.clamp(0.0, (new_total - 0.01).max(0.0));
+        self.player.seek_to(seek_t, ctx);
+        let removed = (old_total - new_total).max(0.0);
+        self.banner = BannerState::Success(format!(
+            "Cut out {} – {} (removed {:.2}s; timeline now {})",
+            format_timestamp(cut_s, false),
+            format_timestamp(cut_e, false),
+            removed,
+            format_timestamp(new_total, false),
+        ));
+        true
+    }
+
+    /// Cut out the current `[trim_start_secs, trim_end_secs]` selection when narrowed,
+    /// or toggle interactive drag-to-cut-out mode on the timeline when the full clip is selected.
+    fn cut_out_selection(&mut self, ctx: &egui::Context) {
+        if self.segments.is_empty() {
+            return;
+        }
+        let old_total = sequence_total_duration(&self.segments);
+        let cut_s = self.trim_start_secs.clamp(0.0, old_total);
+        let cut_e = self.trim_end_secs.clamp(0.0, old_total);
+        let has_sub_selection =
+            cut_e > cut_s + 0.05 && !(cut_s <= 0.03 && cut_e >= old_total - 0.03);
+        if has_sub_selection {
+            self.timeline_paint_target = None;
+            self.cut_out_range(cut_s, cut_e, ctx);
+        } else if self.timeline_paint_target == Some(TimelinePaintTarget::CutOut) {
+            self.timeline_paint_target = None;
+            self.banner = BannerState::Hidden;
+        } else {
+            self.timeline_paint_target = Some(TimelinePaintTarget::CutOut);
+            self.banner = BannerState::Success(
+                "Cut Out mode active: drag across the video timeline to remove a section (or drag Start/Finish trim handles first)."
+                    .to_string(),
+            );
+        }
+    }
+
+    /// Extract a segment's active audio track to an editable timeline `ExternalAudioConfig` track
+    /// and detach (mute) the embedded audio on that segment so it can be freely moved, trimmed,
+    /// pitched, sped up, or deleted on the timeline.
+    fn decouple_segment_audio(&mut self, seg_idx: usize, ctx: &egui::Context) {
+        if seg_idx >= self.segments.len() {
+            return;
+        }
+        let seg = self.segments[seg_idx].clone();
+        if seg.is_static_duration() || seg.media.audio_tracks.is_empty() {
+            self.banner = BannerState::Error(format!(
+                "'{}' has no embedded audio track to decouple.",
+                seg.display_name()
+            ));
+            return;
+        }
+        let Some(track_idx) = seg.audio_track else {
+            self.banner = BannerState::Error(format!(
+                "Audio on '{}' is already decoupled / detached.",
+                seg.display_name()
+            ));
+            return;
+        };
+        let spans = sequence_spans(&self.segments);
+        let (_, seg_start, seg_end) = spans
+            .get(seg_idx)
+            .copied()
+            .unwrap_or((seg_idx, 0.0, seg.duration_secs()));
+        let (src_trim_s, src_trim_e) = seg.resolved_trim_bounds();
+
+        let out_dir = crate::platform::app_config_dir().join("decoupled_audio");
+        if let Err(e) = std::fs::create_dir_all(&out_dir) {
+            self.banner = BannerState::Error(format!(
+                "Could not create decoupled audio folder: {e}"
+            ));
+            return;
+        }
+        let stamp_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let safe_stem: String = seg
+            .display_name()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .take(28)
+            .collect();
+        let dest_wav = out_dir.join(format!("decoupled_{stamp_ms}_{}_{safe_stem}.wav", seg.id));
+
+        if let Err(err) = extract_segment_audio_to_wav(&seg.media.path, track_idx, &dest_wav) {
+            self.banner = BannerState::Error(err);
+            return;
+        }
+
+        self.push_undo_now();
+
+        let audio_dur = probe_audio_duration(&dest_wav).or(Some(seg.media.duration_secs));
+        let single_seg = self.segments.len() == 1;
+        let carry_vol = if single_seg {
+            self.source_audio.volume.clamp(0.0, 5.0)
+        } else {
+            1.0
+        };
+        let id = self.next_audio_id;
+        self.next_audio_id += 1;
+        self.external_audios.push(ExternalAudioConfig {
+            id,
+            path: dest_wav,
+            name: format!("{} [Audio]", seg.display_name()),
+            enabled: true,
+            mode: ExternalAudioMode::Mix,
+            volume: carry_vol,
+            offset_secs: src_trim_s,
+            source_end_secs: Some(src_trim_e),
+            play_at_secs: Some(seg_start),
+            end_at_secs: Some(seg_end),
+            audio_duration_secs: audio_dur,
+            playback_speed: seg.effective_speed(),
+            pitch_semitones: 0.0,
+            audio_fx: AudioFxSettings::default(),
+            loop_audio: false,
+        });
+
+        self.segments[seg_idx].audio_track = None;
+        self.mute_video_audio = false;
+        self.selected_audio_id = Some(id);
+        self.refresh_selected_audio_inputs(true);
+        self.player.set_segments(self.segments.clone(), ctx);
+        self.sync_external_audios_to_player(ctx);
+        self.banner = BannerState::Success(format!(
+            "Decoupled audio from '{}' onto the timeline (draggable, trimmable, pitchable & undoable with Ctrl+Z).",
+            seg.display_name()
+        ));
+    }
+
+    fn set_ui_layout_mode(&mut self, mode: theme::UiLayoutMode, ctx: &egui::Context) {
+        if self.app_settings.ui_layout == mode && theme::ui_layout() == mode {
+            return;
+        }
+        self.app_settings.ui_layout = mode;
+        match mode {
+            theme::UiLayoutMode::Kdenlive => {
+                if self.app_settings.theme_colors == theme::ThemeColors::garfield_orange() {
+                    self.app_settings.theme_colors = theme::ThemeColors::kdenlive_breeze_dark();
+                }
+            }
+            theme::UiLayoutMode::Standard => {
+                if self.app_settings.theme_colors == theme::ThemeColors::kdenlive_breeze_dark() {
+                    self.app_settings.theme_colors = theme::ThemeColors::garfield_orange();
+                }
+                self.kdenlive_tool = KdenliveTimelineTool::Select;
+            }
+        }
+        theme::set_ui_layout(mode);
+        theme::set_colors(self.app_settings.theme_colors);
+        theme::apply_theme_visuals(ctx);
+        self.persist_global_settings();
     }
 
     /// Insert a new `MediaInfo` clip at the current playhead (splitting the active segment if needed).
@@ -5032,25 +5295,52 @@ impl ClipatronApp {
                     || !self.segments.is_empty()
                     || self.active_load.is_some();
                 let file_paths: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
-                match classify_single_clip_drop(has_loaded_source, &file_paths) {
-                    SingleClipDropAction::AddMedia { overlays, audios } => {
-                        if !overlays.is_empty() {
-                            self.add_image_overlay_paths(overlays, ctx);
-                        }
-                        if !audios.is_empty() {
-                            self.add_external_audio_paths(audios, ctx);
+                let drop_pos = ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()));
+                let dropped_on_add_clip = drop_pos.is_some_and(|pos| {
+                    self.add_clip_drop_rects.iter().any(|r| r.contains(pos))
+                });
+                if has_loaded_source && dropped_on_add_clip {
+                    let (clip_files, audio_files) = classify_add_clip_drop(&file_paths);
+                    let any_added = !clip_files.is_empty() || !audio_files.is_empty();
+                    if !clip_files.is_empty() {
+                        let count = clip_files.len();
+                        self.push_undo_now();
+                        self.append_local_clip_paths(clip_files, ctx);
+                        if !matches!(self.banner, BannerState::Error(_)) {
+                            self.banner = BannerState::Success(format!(
+                                "Appended {count} clip(s) to timeline sequence."
+                            ));
                         }
                     }
-                    SingleClipDropAction::LoadInitialSource(first) => {
-                        let path_str = first.display().to_string();
-                        self.source_input = path_str.clone();
-                        self.trigger_load(path_str, ctx);
+                    if !audio_files.is_empty() {
+                        self.add_external_audio_paths(audio_files, ctx);
                     }
-                    SingleClipDropAction::Unsupported => {
-                        if has_loaded_source && !file_paths.is_empty() {
-                            self.banner = BannerState::Error(
-                                "Unsupported dropped file type. Use Browse in the Source bar to replace the source clip.".to_string(),
-                            );
+                    if !any_added && !file_paths.is_empty() {
+                        self.banner = BannerState::Error(
+                            "Unsupported file type dropped on '+ Add Clip'.".to_string(),
+                        );
+                    }
+                } else {
+                    match classify_single_clip_drop(has_loaded_source, &file_paths) {
+                        SingleClipDropAction::AddMedia { overlays, audios } => {
+                            if !overlays.is_empty() {
+                                self.add_image_overlay_paths(overlays, ctx);
+                            }
+                            if !audios.is_empty() {
+                                self.add_external_audio_paths(audios, ctx);
+                            }
+                        }
+                        SingleClipDropAction::LoadInitialSource(first) => {
+                            let path_str = first.display().to_string();
+                            self.source_input = path_str.clone();
+                            self.trigger_load(path_str, ctx);
+                        }
+                        SingleClipDropAction::Unsupported => {
+                            if has_loaded_source && !file_paths.is_empty() {
+                                self.banner = BannerState::Error(
+                                    "Unsupported dropped file type. Use Browse in the Source bar to replace the source clip.".to_string(),
+                                );
+                            }
                         }
                     }
                 }
@@ -5223,10 +5513,880 @@ impl ClipatronApp {
                 let pos = self.player.position_secs();
                 self.set_trim_end(pos);
             }
+            if theme::is_kdenlive_ui() {
+                if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::S)) {
+                    self.kdenlive_tool = KdenliveTimelineTool::Select;
+                }
+                if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::X)) {
+                    self.kdenlive_tool = KdenliveTimelineTool::Razor;
+                }
+            }
         }
     }
 
+    fn render_kdenlive_top_panel(&mut self, ctx: &egui::Context) {
+        let mut switch_to_standard = false;
+        let mut open_settings_appearance = false;
+        let mut trigger_render = false;
+
+        egui::TopBottomPanel::top("source_panel")
+            .frame(
+                Frame::new()
+                    .fill(theme::bg_panel())
+                    .stroke(Stroke::new(1.0_f32, theme::border_well()))
+                    .inner_margin(Margin::symmetric(8, 3)),
+            )
+            .show(ctx, |ui| {
+                let busy = self.is_loading() || self.is_exporting();
+                let has_media = self.player.has_media();
+
+                // Row 1: Authentic Kdenlive / KDE Menu Bar + Workspace Switcher
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    egui::menu::bar(ui, |ui| {
+                        ui.menu_button("File", |ui| {
+                            if ui
+                                .add_enabled(!self.is_exporting(), egui::Button::new("New Project"))
+                                .clicked()
+                            {
+                                self.reset_new_project();
+                                ui.close_menu();
+                            }
+                            if ui
+                                .add_enabled(
+                                    !busy && self.file_dialog_rx.is_none(),
+                                    egui::Button::new("Open Media... (Ctrl+O)"),
+                                )
+                                .clicked()
+                            {
+                                self.open_file_picker(ctx);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .add_enabled(
+                                    !busy && self.add_clips_dialog_rx.is_none(),
+                                    egui::Button::new("Append Clip(s) to Sequence..."),
+                                )
+                                .clicked()
+                            {
+                                self.open_add_clips_picker(ctx);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui
+                                .add_enabled(
+                                    !self.is_exporting() && self.project_save_dialog_rx.is_none(),
+                                    egui::Button::new("Save Project... (Ctrl+S)"),
+                                )
+                                .clicked()
+                            {
+                                self.open_project_save_dialog(ctx);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.is_exporting() && self.project_load_dialog_rx.is_none(),
+                                    egui::Button::new("Open Project..."),
+                                )
+                                .clicked()
+                            {
+                                self.open_project_load_dialog(ctx);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui
+                                .add_enabled(
+                                    has_media && !busy,
+                                    egui::Button::new("Render / Export..."),
+                                )
+                                .clicked()
+                            {
+                                trigger_render = true;
+                                ui.close_menu();
+                            }
+                        });
+
+                        ui.menu_button("Edit", |ui| {
+                            if ui
+                                .add_enabled(!self.undo_stack.is_empty(), egui::Button::new("Undo (Ctrl+Z)"))
+                                .clicked()
+                            {
+                                self.perform_undo(ctx);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .add_enabled(!self.redo_stack.is_empty(), egui::Button::new("Redo (Ctrl+Y)"))
+                                .clicked()
+                            {
+                                self.perform_redo(ctx);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("Copy Selected (Ctrl+C)").clicked() {
+                                self.copy_selected_or_hovered_item();
+                                ui.close_menu();
+                            }
+                            if ui
+                                .add_enabled(self.clipboard.is_some(), egui::Button::new("Paste (Ctrl+V)"))
+                                .clicked()
+                            {
+                                self.paste_clipboard_item(ctx);
+                                ui.close_menu();
+                            }
+                        });
+
+                        ui.menu_button("Timeline", |ui| {
+                            if ui
+                                .selectable_label(
+                                    self.kdenlive_tool == KdenliveTimelineTool::Select,
+                                    "Selection Tool (S)",
+                                )
+                                .clicked()
+                            {
+                                self.kdenlive_tool = KdenliveTimelineTool::Select;
+                                ui.close_menu();
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.kdenlive_tool == KdenliveTimelineTool::Razor,
+                                    "Razor / Cut Tool (X)",
+                                )
+                                .clicked()
+                            {
+                                self.kdenlive_tool = KdenliveTimelineTool::Razor;
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui
+                                .add_enabled(has_media && !busy, egui::Button::new("Split at Playhead"))
+                                .clicked()
+                            {
+                                self.split_segment_at_playhead(ctx);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .add_enabled(has_media && !busy, egui::Button::new("Cut Out Selection / Drag Cut"))
+                                .clicked()
+                            {
+                                self.cut_out_selection(ctx);
+                                ui.close_menu();
+                            }
+                            let can_dec = !self.segments.is_empty()
+                                && !busy
+                                && self
+                                    .segments
+                                    .get(self.selected_segment_idx.min(self.segments.len() - 1))
+                                    .is_some_and(|s| !s.is_static_duration() && s.audio_track.is_some());
+                            if ui
+                                .add_enabled(can_dec, egui::Button::new("Decouple Audio to Timeline"))
+                                .clicked()
+                            {
+                                let idx = self
+                                    .selected_segment_idx
+                                    .min(self.segments.len().saturating_sub(1));
+                                self.decouple_segment_audio(idx, ctx);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .add_enabled(has_media && !busy, egui::Button::new("Toggle Marker (M)"))
+                                .clicked()
+                            {
+                                let p = self.player.position_secs();
+                                self.toggle_timeline_marker_at(p);
+                                ui.close_menu();
+                            }
+                        });
+
+                        ui.menu_button("View", |ui| {
+                            if ui.button("Switch to Standard CLIPATRON9000 UI").clicked() {
+                                switch_to_standard = true;
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            let dur = self.player.duration_secs().max(0.0);
+                            let pos = self.player.position_secs();
+                            if ui
+                                .add_enabled(has_media && dur > 0.0, egui::Button::new("Zoom In Timeline"))
+                                .clicked()
+                            {
+                                self.zoom_timeline_around(self.timeline_zoom * 1.6, pos, dur);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .add_enabled(has_media && dur > 0.0, egui::Button::new("Zoom Out Timeline"))
+                                .clicked()
+                            {
+                                self.zoom_timeline_around(self.timeline_zoom / 1.6, pos, dur);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .add_enabled(has_media && dur > 0.0, egui::Button::new("Fit Timeline"))
+                                .clicked()
+                            {
+                                self.timeline_zoom = 1.0;
+                                self.timeline_view_start = 0.0;
+                                ui.close_menu();
+                            }
+                        });
+
+                        ui.menu_button("Settings", |ui| {
+                            if ui.button("Configure CLIPATRON9000...").clicked() {
+                                self.show_output_dir_window = true;
+                                ui.close_menu();
+                            }
+                            if ui.button("Appearance & Layout...").clicked() {
+                                open_settings_appearance = true;
+                                ui.close_menu();
+                            }
+                            if ui.button("Switch to Standard UI").clicked() {
+                                switch_to_standard = true;
+                                ui.close_menu();
+                            }
+                        });
+                    });
+
+                    // Right-aligned Kdenlive Workspace Switcher + Settings
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .small_button("Settings")
+                            .on_hover_text("Open Settings (Output Directory, Export Defaults, UI Layout & Theme Colors)")
+                            .clicked()
+                        {
+                            self.show_output_dir_window = !self.show_output_dir_window;
+                        }
+                        ui.separator();
+                        ui.add_enabled_ui(!self.is_exporting(), |ui| {
+                            if ui
+                                .selectable_label(self.app_mode == AppMode::Combine, "Combine")
+                                .clicked()
+                            {
+                                if self.player.is_playing() {
+                                    self.player.pause();
+                                }
+                                self.combine_last_tick = Some(Instant::now());
+                                self.app_mode = AppMode::Combine;
+                            }
+                            if ui
+                                .selectable_label(self.app_mode == AppMode::BatchCrawler, "Batch")
+                                .clicked()
+                            {
+                                if self.player.is_playing() {
+                                    self.player.pause();
+                                }
+                                self.app_mode = AppMode::BatchCrawler;
+                            }
+                            if ui
+                                .selectable_label(self.app_mode == AppMode::SingleClip, "Editing")
+                                .clicked()
+                            {
+                                self.app_mode = AppMode::SingleClip;
+                            }
+                        });
+                        ui.label(
+                            RichText::new("CLIPATRON9000")
+                                .monospace()
+                                .size(10.5)
+                                .color(theme::text_muted()),
+                        );
+                    });
+                });
+
+                ui.separator();
+
+                // Row 2: Compact Kdenlive Main Toolbar
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    match self.app_mode {
+                        AppMode::SingleClip => {
+                            if ui
+                                .add_enabled(
+                                    !busy && self.file_dialog_rx.is_none(),
+                                    egui::Button::new("Open...").small(),
+                                )
+                                .on_hover_text("Open source video, GIF, or image (Ctrl+O)")
+                                .clicked()
+                            {
+                                self.open_file_picker(ctx);
+                            }
+                            let add_resp = ui
+                                .add_enabled(
+                                    !busy && self.add_clips_dialog_rx.is_none(),
+                                    egui::Button::new("+ Add Clip").small(),
+                                )
+                                .on_hover_text("Append clip(s) to sequence (or drag & drop here)");
+                            self.pending_add_clip_drop_rects
+                                .push(add_resp.rect.expand(8.0));
+                            if add_resp.clicked() {
+                                self.open_add_clips_picker(ctx);
+                            }
+
+                            ui.separator();
+
+                            let input_w = (ui.available_width() - 320.0).max(160.0);
+                            let resp = ui.add_enabled(
+                                !busy,
+                                egui::TextEdit::singleline(&mut self.source_input)
+                                    .desired_width(input_w)
+                                    .hint_text("Video / GIF path or URL..."),
+                            );
+                            if self.focus_source_next_frame {
+                                resp.request_focus();
+                                self.focus_source_next_frame = false;
+                            }
+                            if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                let src = self.source_input.clone();
+                                self.trigger_load(src, ctx);
+                            }
+                            if self.is_loading() {
+                                if ui.small_button("Cancel").clicked() {
+                                    self.cancel_load();
+                                }
+                            } else if ui
+                                .add_enabled(
+                                    !busy && !self.source_input.trim().is_empty(),
+                                    egui::Button::new("Load").small(),
+                                )
+                                .clicked()
+                            {
+                                let src = self.source_input.clone();
+                                self.trigger_load(src, ctx);
+                            }
+
+                            ui.separator();
+
+                            if ui
+                                .add_enabled(!self.undo_stack.is_empty() && !busy, egui::Button::new("Undo").small())
+                                .clicked()
+                            {
+                                self.perform_undo(ctx);
+                            }
+                            if ui
+                                .add_enabled(!self.redo_stack.is_empty() && !busy, egui::Button::new("Redo").small())
+                                .clicked()
+                            {
+                                self.perform_redo(ctx);
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.is_exporting() && self.project_save_dialog_rx.is_none(),
+                                    egui::Button::new("Save").small(),
+                                )
+                                .clicked()
+                            {
+                                self.open_project_save_dialog(ctx);
+                            }
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let render_btn = egui::Button::new(
+                                    RichText::new("● Render")
+                                        .strong()
+                                        .size(11.5)
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(178, 44, 58))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(218, 68, 83)))
+                                .min_size(Vec2::new(78.0, 22.0));
+                                if ui
+                                    .add_enabled(has_media && !busy, render_btn)
+                                    .on_hover_text("Render / Export project using current settings")
+                                    .clicked()
+                                {
+                                    trigger_render = true;
+                                }
+                            });
+                        }
+                        AppMode::BatchCrawler => {
+                            let running = self.is_batch_running();
+                            ui.label(RichText::new("Batch Root:").size(11.5).color(theme::text_secondary()));
+                            let w = (ui.available_width() - 180.0).max(180.0);
+                            let r = ui.add_enabled(
+                                !running,
+                                egui::TextEdit::singleline(&mut self.batch_root_input)
+                                    .desired_width(w)
+                                    .hint_text("Select folder to crawl..."),
+                            );
+                            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                self.trigger_batch_scan();
+                            }
+                            if ui
+                                .add_enabled(!running && self.batch_root_dialog_rx.is_none(), egui::Button::new("Browse...").small())
+                                .clicked()
+                            {
+                                self.open_batch_root_picker(ctx);
+                            }
+                            if ui
+                                .add_enabled(!running && !self.batch_root_input.trim().is_empty(), egui::Button::new("Scan").small())
+                                .clicked()
+                            {
+                                self.trigger_batch_scan();
+                            }
+                        }
+                        AppMode::Combine => {
+                            let exporting = self.is_exporting();
+                            if ui
+                                .add_enabled(!exporting && self.combine_dialog_rx.is_none(), egui::Button::new("+ Add Images / GIFs...").small())
+                                .clicked()
+                            {
+                                self.open_combine_file_picker(ctx);
+                            }
+                            if !self.combine_items.is_empty()
+                                && ui.add_enabled(!exporting, egui::Button::new("Clear All").small()).clicked()
+                            {
+                                self.combine_items.clear();
+                                self.combine_selected_id = None;
+                                self.combine_preview_tex = None;
+                                self.combine_last_render_key = 0;
+                            }
+                        }
+                    }
+                });
+
+                // Compact inline status/error banner when active
+                if !matches!(self.banner, BannerState::Hidden) {
+                    ui.add_space(3.0);
+                    let (bg, border, txt_col, text) = match &self.banner {
+                        BannerState::Loading { message, progress } => (
+                            theme::cyan_dim_bg(),
+                            theme::cyan(),
+                            theme::cyan_bright(),
+                            match progress {
+                                Some(p) => format!("{message} ({:.0}%)", (p * 100.0).clamp(0.0, 100.0)),
+                                None => message.clone(),
+                            },
+                        ),
+                        BannerState::Success(m) => (
+                            theme::emerald_fill(),
+                            theme::emerald(),
+                            theme::emerald_bright(),
+                            m.clone(),
+                        ),
+                        BannerState::Error(m) => (
+                            theme::crimson_bg(),
+                            theme::crimson(),
+                            theme::crimson_text(),
+                            m.clone(),
+                        ),
+                        BannerState::Hidden => (Color32::TRANSPARENT, Color32::TRANSPARENT, Color32::WHITE, String::new()),
+                    };
+                    Frame::new()
+                        .fill(bg)
+                        .stroke(Stroke::new(1.0_f32, border))
+                        .corner_radius(CornerRadius::same(2))
+                        .inner_margin(Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(text).size(11.0).color(txt_col));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if !matches!(self.banner, BannerState::Loading { .. })
+                                        && ui.small_button("x").clicked()
+                                    {
+                                        self.banner = BannerState::Hidden;
+                                    }
+                                });
+                            });
+                        });
+                }
+            });
+
+        if switch_to_standard {
+            self.set_ui_layout_mode(theme::UiLayoutMode::Standard, ctx);
+        }
+        if open_settings_appearance {
+            self.settings_tab = SettingsTab::ThemeColors;
+            self.show_output_dir_window = true;
+        }
+        if trigger_render {
+            self.open_export_save_dialog(ctx);
+        }
+    }
+
+    fn render_kdenlive_left_dock(&mut self, ctx: &egui::Context) {
+        let mut pending_seek: Option<f64> = None;
+        let mut pending_decouple: Option<usize> = None;
+        let mut pending_remove_seg: Option<usize> = None;
+        let mut pending_select_audio: Option<u64> = None;
+        let mut pending_select_overlay: Option<u64> = None;
+
+        egui::SidePanel::left("kdenlive_left_dock")
+            .resizable(true)
+            .default_width(292.0)
+            .min_width(240.0)
+            .max_width(440.0)
+            .frame(
+                Frame::new()
+                    .fill(theme::bg_void())
+                    .inner_margin(Margin {
+                        left: 4,
+                        right: 2,
+                        top: 3,
+                        bottom: 2,
+                    }),
+            )
+            .show(ctx, |ui| {
+                let dock_resp = theme::deck_frame()
+                    .inner_margin(Margin::same(6))
+                    .show(ui, |ui| {
+                        let title = match self.kdenlive_left_tab {
+                            KdenliveLeftTab::ProjectBin => "Project Bin",
+                            KdenliveLeftTab::Effects => "Effects & Speed",
+                            KdenliveLeftTab::Titles => "Titles & Captions",
+                            KdenliveLeftTab::Overlays => "Overlays & Media",
+                        };
+                        let badge = match self.kdenlive_left_tab {
+                            KdenliveLeftTab::ProjectBin => {
+                                Some(format!("{} clip(s)", self.segments.len()))
+                            }
+                            KdenliveLeftTab::Effects => Some(format!(
+                                "{} FX",
+                                self.effects.len()
+                                    + self.speed_regions.len()
+                                    + self.audio_effect_regions.len()
+                            )),
+                            KdenliveLeftTab::Titles => None,
+                            KdenliveLeftTab::Overlays => {
+                                Some(format!("{} item(s)", self.overlays.len()))
+                            }
+                        };
+                        theme::kdenlive_dock_header(ui, title, badge.as_deref());
+                        ui.add_space(4.0);
+
+                        let exporting = self.is_exporting();
+                        let tab_bar_h = 30.0;
+                        let scroll_h = (ui.available_height() - tab_bar_h - 6.0).max(120.0);
+
+                        let bin_area = ScrollArea::vertical()
+                            .id_salt("kdenlive_left_dock_scroll")
+                            .max_height(scroll_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| match self.kdenlive_left_tab {
+                                KdenliveLeftTab::ProjectBin => {
+                                    // Action bar
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui
+                                            .add_enabled(
+                                                !exporting && self.add_clips_dialog_rx.is_none(),
+                                                egui::Button::new("+ Clip").small(),
+                                            )
+                                            .on_hover_text("Add video, GIF, or image to timeline sequence")
+                                            .clicked()
+                                        {
+                                            self.open_add_clips_picker(ctx);
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                !exporting && self.audio_dialog_rx.is_none(),
+                                                egui::Button::new("+ Audio").small(),
+                                            )
+                                            .on_hover_text("Add external audio track")
+                                            .clicked()
+                                        {
+                                            self.open_external_audio_picker(ctx);
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                !exporting && self.image_dialog_rx.is_none(),
+                                                egui::Button::new("+ Overlay").small(),
+                                            )
+                                            .on_hover_text("Add image / GIF / video overlay")
+                                            .clicked()
+                                        {
+                                            self.open_image_overlay_picker(ctx);
+                                        }
+                                    });
+
+                                    ui.add_space(5.0);
+                                    ui.separator();
+                                    ui.add_space(4.0);
+
+                                    // 1) Sequence Clips
+                                    ui.label(
+                                        RichText::new(format!("Sequence Clips ({})", self.segments.len()))
+                                            .strong()
+                                            .size(11.0)
+                                            .color(theme::cyan_bright()),
+                                    );
+                                    if self.segments.is_empty() {
+                                        ui.label(
+                                            RichText::new("Drop videos/GIFs here or click + Clip.")
+                                                .size(11.0)
+                                                .color(theme::text_muted()),
+                                        );
+                                    } else {
+                                        let spans = sequence_spans(&self.segments);
+                                        let seg_count = self.segments.len();
+                                        for (idx, seg) in self.segments.iter().enumerate() {
+                                            let is_sel = idx == self.selected_segment_idx;
+                                            let seg_start = spans.get(idx).map(|s| s.1).unwrap_or(0.0);
+                                            let kind = if seg.is_freeze_frame() {
+                                                "FRZ"
+                                            } else if seg.is_still_image {
+                                                "IMG"
+                                            } else {
+                                                "VID"
+                                            };
+                                            let has_aud = !seg.is_static_duration() && seg.audio_track.is_some();
+                                            Frame::new()
+                                                .fill(if is_sel {
+                                                    theme::cyan_dim_bg()
+                                                } else {
+                                                    theme::bg_well()
+                                                })
+                                                .stroke(Stroke::new(
+                                                    1.0_f32,
+                                                    if is_sel {
+                                                        theme::cyan()
+                                                    } else {
+                                                        theme::border_well()
+                                                    },
+                                                ))
+                                                .corner_radius(CornerRadius::same(2))
+                                                .inner_margin(Margin::symmetric(5, 3))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        let lbl = format!(
+                                                            "[{kind}] {} ({:.1}s)",
+                                                            truncate_middle(&seg.display_name(), 16),
+                                                            seg.duration_secs()
+                                                        );
+                                                        let r = ui
+                                                            .selectable_label(is_sel, RichText::new(lbl).size(11.0))
+                                                            .on_hover_text("Click to select • Double-click to jump playhead to start");
+                                                        if r.clicked() {
+                                                            self.selected_segment_idx = idx;
+                                                        }
+                                                        if r.double_clicked() {
+                                                            pending_seek = Some(seg_start);
+                                                        }
+                                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                            if seg_count > 1 && ui.small_button("x").clicked() {
+                                                                pending_remove_seg = Some(idx);
+                                                            }
+                                                            if has_aud
+                                                                && ui
+                                                                    .small_button("Decouple")
+                                                                    .on_hover_text("Detach this clip's audio onto timeline")
+                                                                    .clicked()
+                                                            {
+                                                                pending_decouple = Some(idx);
+                                                            }
+                                                        });
+                                                    });
+                                                });
+                                            ui.add_space(2.0);
+                                        }
+                                    }
+
+                                    ui.add_space(6.0);
+
+                                    // 2) Audio Tracks (including decoupled main clip audio!)
+                                    ui.label(
+                                        RichText::new(format!("Audio Tracks ({})", self.external_audios.len()))
+                                            .strong()
+                                            .size(11.0)
+                                            .color(theme::emerald_bright()),
+                                    );
+                                    if self.external_audios.is_empty() {
+                                        ui.label(
+                                            RichText::new("None (click + Audio or Decouple a clip).")
+                                                .size(10.5)
+                                                .color(theme::text_muted()),
+                                        );
+                                    } else {
+                                        for ext in &self.external_audios {
+                                            let is_sel = self.selected_audio_id == Some(ext.id);
+                                            let lbl = format!(
+                                                "[AUD] {} ({:.0}%)",
+                                                truncate_middle(&ext.name, 18),
+                                                ext.volume * 100.0
+                                            );
+                                            if ui
+                                                .selectable_label(is_sel, RichText::new(lbl).size(11.0))
+                                                .clicked()
+                                            {
+                                                pending_select_audio = Some(ext.id);
+                                            }
+                                        }
+                                    }
+
+                                    ui.add_space(6.0);
+
+                                    // 3) Overlays
+                                    ui.label(
+                                        RichText::new(format!("Overlays ({})", self.overlays.len()))
+                                            .strong()
+                                            .size(11.0)
+                                            .color(theme::violet()),
+                                    );
+                                    if self.overlays.is_empty() {
+                                        ui.label(
+                                            RichText::new("None (drop media on Monitor or click + Overlay).")
+                                                .size(10.5)
+                                                .color(theme::text_muted()),
+                                        );
+                                    } else {
+                                        for ov in &self.overlays {
+                                            let is_sel = self.selected_overlay_id == Some(ov.id);
+                                            let lbl = format!("[OVL] {}", truncate_middle(&ov.name, 20));
+                                            if ui
+                                                .selectable_label(is_sel, RichText::new(lbl).size(11.0))
+                                                .clicked()
+                                            {
+                                                pending_select_overlay = Some(ov.id);
+                                            }
+                                        }
+                                    }
+                                }
+                                KdenliveLeftTab::Effects => {
+                                    self.render_effects_controls(ui, ctx, exporting);
+                                }
+                                KdenliveLeftTab::Titles => {
+                                    self.render_text_editor_controls(ui, ctx, exporting);
+                                }
+                                KdenliveLeftTab::Overlays => {
+                                    self.render_images_controls(ui, ctx, exporting);
+                                }
+                            });
+
+                        // Register Project Bin area as a clip-append drop zone!
+                        if self.kdenlive_left_tab == KdenliveLeftTab::ProjectBin {
+                            self.pending_add_clip_drop_rects
+                                .push(bin_area.inner_rect.expand(6.0));
+                        }
+
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(2.0);
+
+                        // Authentic Kdenlive QDockWidget bottom tabs
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            for (tab, lbl) in [
+                                (KdenliveLeftTab::ProjectBin, "Project Bin"),
+                                (KdenliveLeftTab::Effects, "Effects"),
+                                (KdenliveLeftTab::Titles, "Titles"),
+                                (KdenliveLeftTab::Overlays, "Overlays"),
+                            ] {
+                                let active = self.kdenlive_left_tab == tab;
+                                if ui
+                                    .selectable_label(
+                                        active,
+                                        RichText::new(lbl).size(11.0).color(if active {
+                                            Color32::WHITE
+                                        } else {
+                                            theme::text_secondary()
+                                        }),
+                                    )
+                                    .clicked()
+                                {
+                                    self.kdenlive_left_tab = tab;
+                                }
+                            }
+                        });
+                    });
+                let _ = dock_resp;
+            });
+
+        if let Some(t) = pending_seek {
+            self.player.seek_to(t, ctx);
+        }
+        if let Some(idx) = pending_decouple {
+            self.decouple_segment_audio(idx, ctx);
+        }
+        if let Some(idx) = pending_remove_seg {
+            self.remove_segment_at(idx, ctx);
+        }
+        if let Some(id) = pending_select_audio {
+            self.selected_audio_id = Some(id);
+            self.side_tab = SideTab::Export;
+            self.refresh_selected_audio_inputs(true);
+        }
+        if let Some(id) = pending_select_overlay {
+            self.selected_overlay_id = Some(id);
+            self.kdenlive_left_tab = KdenliveLeftTab::Overlays;
+        }
+    }
+
+    fn render_kdenlive_status_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("kdenlive_status_bar")
+            .exact_height(22.0)
+            .frame(
+                Frame::new()
+                    .fill(theme::bg_panel())
+                    .stroke(Stroke::new(1.0_f32, theme::border_well()))
+                    .inner_margin(Margin::symmetric(8, 2)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let tool_txt = match self.kdenlive_tool {
+                        KdenliveTimelineTool::Select => "Tool: Select (S)",
+                        KdenliveTimelineTool::Razor => "Tool: Razor (X) — Click video clip to split",
+                    };
+                    ui.label(
+                        RichText::new(tool_txt)
+                            .monospace()
+                            .size(10.5)
+                            .color(if self.kdenlive_tool == KdenliveTimelineTool::Razor {
+                                theme::crimson_text()
+                            } else {
+                                theme::cyan_bright()
+                            }),
+                    );
+                    ui.separator();
+                    let pos = if self.scrubbing {
+                        self.scrub_value
+                    } else {
+                        self.player.position_secs()
+                    };
+                    let dur = self.player.duration_secs().max(0.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} / {}  (f{})",
+                            format_timestamp(pos, true),
+                            format_timestamp(dur, true),
+                            self.player.current_frame()
+                        ))
+                        .monospace()
+                        .size(10.5)
+                        .color(theme::text_primary()),
+                    );
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!(
+                            "{} clip(s) • {} audio • Zoom {:.1}×",
+                            self.segments.len(),
+                            self.external_audios.len(),
+                            self.timeline_zoom
+                        ))
+                        .size(10.5)
+                        .color(theme::text_secondary()),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Kdenlive UI")
+                                        .monospace()
+                                        .size(10.0)
+                                        .color(theme::cyan_bright()),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text("Click to configure UI layout or switch back to Standard UI")
+                            .clicked()
+                        {
+                            self.settings_tab = SettingsTab::ThemeColors;
+                            self.show_output_dir_window = true;
+                        }
+                    });
+                });
+            });
+    }
+
     fn render_top_panel(&mut self, ctx: &egui::Context) {
+        if theme::is_kdenlive_ui() {
+            self.render_kdenlive_top_panel(ctx);
+            return;
+        }
         egui::TopBottomPanel::top("source_panel")
             .frame(
                 Frame::new()
@@ -5562,12 +6722,12 @@ impl ClipatronApp {
                                         .stroke(Stroke::new(1.0_f32, theme::cyan()))
                                         .min_size(Vec2::new(add_clip_width, 28.0)),
                                     );
-                                    if add_clip_btn
-                                        .on_hover_text(
-                                            "Append one or more videos, GIFs, or images to play right after the current clip(s)",
-                                        )
-                                        .clicked()
-                                    {
+                                    let add_clip_resp = add_clip_btn.on_hover_text(
+                                        "Append one or more videos, GIFs, or images to play right after the current clip(s) — or drag & drop files here",
+                                    );
+                                    self.pending_add_clip_drop_rects
+                                        .push(add_clip_resp.rect.expand(8.0));
+                                    if add_clip_resp.clicked() {
                                         self.open_add_clips_picker(ctx);
                                     }
 
@@ -5850,25 +7010,39 @@ impl ClipatronApp {
     }
 
     fn render_export_panel(&mut self, ctx: &egui::Context) {
+        let is_kden = theme::is_kdenlive_ui();
         egui::SidePanel::right("export_panel")
             .resizable(true)
-            .default_width(340.0)
-            .min_width(296.0)
+            .default_width(if is_kden { 324.0 } else { 340.0 })
+            .min_width(286.0)
             .max_width(480.0)
             .frame(
                 Frame::new()
                     .fill(theme::bg_void())
-                    .inner_margin(Margin {
-                        left: 0,
-                        right: 14,
-                        top: 0,
-                        bottom: 0,
+                    .inner_margin(if is_kden {
+                        Margin {
+                            left: 2,
+                            right: 4,
+                            top: 3,
+                            bottom: 2,
+                        }
+                    } else {
+                        Margin {
+                            left: 0,
+                            right: 14,
+                            top: 0,
+                            bottom: 0,
+                        }
                     }),
             )
             .show(ctx, |ui| {
                 let panel_resp = theme::deck_frame()
-                    .inner_margin(Margin::same(12))
+                    .inner_margin(Margin::same(if is_kden { 8 } else { 12 }))
                     .show(ui, |ui| {
+                        if is_kden {
+                            theme::kdenlive_dock_header(ui, "Properties & Render", None);
+                            ui.add_space(4.0);
+                        }
                         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                             let has_media = self.player.has_media();
                             let exporting = self.is_exporting();
@@ -7387,6 +8561,7 @@ impl ClipatronApp {
         self.refresh_selected_audio_inputs(false);
 
         let mut clear_all = false;
+        let mut decouple_main_audio = false;
         let mut remove_idx: Option<usize> = None;
         let mut paint_afx_target: Option<AudioEffectTarget> = None;
         let mut audio_changed = false;
@@ -7433,6 +8608,24 @@ impl ClipatronApp {
                         .clicked()
                     {
                         self.open_external_audio_picker(ctx);
+                    }
+                    let can_decouple = !self.segments.is_empty()
+                        && !self.is_exporting()
+                        && self
+                            .segments
+                            .get(self.selected_segment_idx.min(self.segments.len() - 1))
+                            .is_some_and(|s| !s.is_static_duration() && s.audio_track.is_some());
+                    if ui
+                        .add_enabled(
+                            can_decouple,
+                            egui::Button::new("Decouple Main Audio").small(),
+                        )
+                        .on_hover_text(
+                            "Detach the main clip's audio onto its own editable timeline audio track (move, trim, pitch, speed, or delete independently)",
+                        )
+                        .clicked()
+                    {
+                        decouple_main_audio = true;
                     }
                 });
             });
@@ -7870,6 +9063,14 @@ impl ClipatronApp {
                 }
             }
         });
+
+        if decouple_main_audio {
+            let idx = self
+                .selected_segment_idx
+                .min(self.segments.len().saturating_sub(1));
+            self.decouple_segment_audio(idx, ctx);
+            return;
+        }
 
         if clear_all {
             self.external_audios.clear();
@@ -12309,6 +13510,59 @@ impl ClipatronApp {
                         // ---- ROW 1: LCD TIMECODE READOUT + ZOOM CONTROLS + HOVER TIMESTAMP ----
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
+                            if theme::is_kdenlive_ui() {
+                                let sel_active =
+                                    self.kdenlive_tool == KdenliveTimelineTool::Select;
+                                let raz_active =
+                                    self.kdenlive_tool == KdenliveTimelineTool::Razor;
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Select (S)").strong().size(11.0).color(
+                                                if sel_active {
+                                                    Color32::WHITE
+                                                } else {
+                                                    theme::text_secondary()
+                                                },
+                                            ),
+                                        )
+                                        .small()
+                                        .fill(if sel_active {
+                                            theme::cyan_fill()
+                                        } else {
+                                            theme::bg_btn_idle()
+                                        }),
+                                    )
+                                    .on_hover_text("Selection & scrub tool (S)")
+                                    .clicked()
+                                {
+                                    self.kdenlive_tool = KdenliveTimelineTool::Select;
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Razor (X)").strong().size(11.0).color(
+                                                if raz_active {
+                                                    Color32::WHITE
+                                                } else {
+                                                    theme::text_secondary()
+                                                },
+                                            ),
+                                        )
+                                        .small()
+                                        .fill(if raz_active {
+                                            theme::crimson_fill()
+                                        } else {
+                                            theme::bg_btn_idle()
+                                        }),
+                                    )
+                                    .on_hover_text("Razor / Cut tool (X) — click anywhere on the video track to split")
+                                    .clicked()
+                                {
+                                    self.kdenlive_tool = KdenliveTimelineTool::Razor;
+                                }
+                                ui.separator();
+                            }
                             theme::telemetry_badge_frame().show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -12431,12 +13685,65 @@ impl ClipatronApp {
                                 {
                                     self.split_segment_at_playhead(ctx);
                                 }
+                                let cut_active =
+                                    self.timeline_paint_target == Some(TimelinePaintTarget::CutOut);
+                                let cut_btn = egui::Button::new(
+                                    RichText::new(if cut_active {
+                                        "Cut Out (Drag...)"
+                                    } else {
+                                        "Cut Out"
+                                    })
+                                    .size(11.0)
+                                    .color(if cut_active {
+                                        Color32::WHITE
+                                    } else {
+                                        theme::text_primary()
+                                    }),
+                                )
+                                .small()
+                                .fill(if cut_active {
+                                    theme::crimson_fill()
+                                } else {
+                                    theme::bg_btn_idle()
+                                })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if cut_active {
+                                        theme::crimson()
+                                    } else {
+                                        theme::border_deck()
+                                    },
+                                ));
                                 if ui
-                                    .small_button("Cut Out")
-                                    .on_hover_text("Remove the [Start..Finish] selection as a jump cut")
+                                    .add(cut_btn)
+                                    .on_hover_text(
+                                        "Remove the [Start..Finish] selection if narrowed, or click then drag across the timeline to cut out any section",
+                                    )
                                     .clicked()
                                 {
                                     self.cut_out_selection(ctx);
+                                }
+                                let can_decouple_tl = !self.segments.is_empty()
+                                    && self
+                                        .segments
+                                        .get(self.selected_segment_idx.min(self.segments.len() - 1))
+                                        .is_some_and(|s| {
+                                            !s.is_static_duration() && s.audio_track.is_some()
+                                        });
+                                if ui
+                                    .add_enabled(
+                                        can_decouple_tl,
+                                        egui::Button::new("Decouple Audio").small(),
+                                    )
+                                    .on_hover_text(
+                                        "Detach the main clip's audio onto its own editable timeline track so you can move, trim, pitch, or delete it",
+                                    )
+                                    .clicked()
+                                {
+                                    let idx = self
+                                        .selected_segment_idx
+                                        .min(self.segments.len().saturating_sub(1));
+                                    self.decouple_segment_audio(idx, ctx);
                                 }
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.freeze_duration_input)
@@ -12606,6 +13913,9 @@ impl ClipatronApp {
                                     TimelinePaintTarget::AudioEffect(_) => {
                                         "Drag across timeline to paint Audio FX section"
                                     }
+                                    TimelinePaintTarget::CutOut => {
+                                        "Drag across the video timeline to cut out a section"
+                                    }
                                 };
                                 ui.label(
                                     RichText::new(msg)
@@ -12765,9 +14075,17 @@ impl ClipatronApp {
                             ui.painter().text(
                                 egui::pos2(gutter_rect.left() + 8.0, gutter_rect.center().y),
                                 Align2::LEFT_CENTER,
-                                "VIDEO",
+                                if theme::is_kdenlive_ui() {
+                                    "V1  Video"
+                                } else {
+                                    "VIDEO"
+                                },
                                 egui::FontId::monospace(10.5),
-                                theme::cyan_bright(),
+                                if theme::is_kdenlive_ui() {
+                                    Color32::from_rgb(132, 206, 245)
+                                } else {
+                                    theme::cyan_bright()
+                                },
                             );
                         }
 
@@ -12859,15 +14177,26 @@ impl ClipatronApp {
                                             egui::pos2(cx0, inner_bar.top()),
                                             egui::pos2(cx1.max(cx0 + 2.0), inner_bar.bottom()),
                                         );
+                                        let (bar_fill, bar_stroke) = if theme::is_kdenlive_ui() {
+                                            (
+                                                Color32::from_rgb(42, 103, 137),
+                                                Color32::from_rgb(92, 184, 230),
+                                            )
+                                        } else {
+                                            (
+                                                theme::with_alpha(theme::cyan(), 72),
+                                                theme::cyan(),
+                                            )
+                                        };
                                         clipped.rect_filled(
                                             clip_r,
                                             CornerRadius::same(2),
-                                            theme::with_alpha(theme::cyan(), 72),
+                                            bar_fill,
                                         );
                                         clipped.rect_stroke(
                                             clip_r,
                                             CornerRadius::same(2),
-                                            Stroke::new(1.0_f32, theme::cyan()),
+                                            Stroke::new(1.0_f32, bar_stroke),
                                             egui::StrokeKind::Inside,
                                         );
                                     }
@@ -12930,6 +14259,63 @@ impl ClipatronApp {
                                                         230, 240, 255, 175,
                                                     )
                                                 },
+                                            );
+                                        }
+                                    }
+                                }
+
+                                // Live crimson preview while dragging to Cut Out a section
+                                if let Some(TimelineDragOp::CutOutPaint {
+                                    anchor_secs,
+                                    cur_secs,
+                                }) = self.timeline_drag
+                                {
+                                    let cs = anchor_secs.min(cur_secs);
+                                    let ce = anchor_secs.max(cur_secs);
+                                    let x0 = time_to_x(rail_rect, cs)
+                                        .clamp(rail_rect.left(), rail_rect.right());
+                                    let x1 = time_to_x(rail_rect, ce)
+                                        .clamp(rail_rect.left(), rail_rect.right());
+                                    if x1 > x0 + 1.0 {
+                                        let cut_rect = egui::Rect::from_min_max(
+                                            egui::pos2(x0, bar_rect.top()),
+                                            egui::pos2(x1, bar_rect.bottom()),
+                                        );
+                                        clipped.rect(
+                                            cut_rect,
+                                            CornerRadius::same(2),
+                                            theme::with_alpha(theme::crimson(), 110),
+                                            Stroke::new(1.5_f32, theme::crimson()),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        if cut_rect.width() > 42.0 {
+                                            clipped.text(
+                                                cut_rect.center(),
+                                                Align2::CENTER_CENTER,
+                                                format!("CUT -{:.2}s", (ce - cs).max(0.0)),
+                                                egui::FontId::monospace(10.0),
+                                                Color32::WHITE,
+                                            );
+                                        }
+                                    }
+                                }
+
+                                // Kdenlive Razor tool hover guide on main video track
+                                if theme::is_kdenlive_ui()
+                                    && self.kdenlive_tool == KdenliveTimelineTool::Razor
+                                {
+                                    if let Some(hp) = ctx.input(|i| i.pointer.hover_pos()) {
+                                        if rail_rect.contains(hp) {
+                                            ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                                            clipped.line_segment(
+                                                [
+                                                    egui::pos2(hp.x, rail_rect.top()),
+                                                    egui::pos2(hp.x, rail_rect.bottom()),
+                                                ],
+                                                Stroke::new(
+                                                    1.8_f32,
+                                                    Color32::from_rgb(218, 68, 83),
+                                                ),
                                             );
                                         }
                                     }
@@ -13018,8 +14404,25 @@ impl ClipatronApp {
                                     ctx_action = Some("freeze");
                                     ui.close_menu();
                                 }
-                                if ui.button("Cut Out [Start..Finish]").clicked() {
+                                if ui.button("Cut Out [Start..Finish] / Drag Cut").clicked() {
                                     ctx_action = Some("cut");
+                                    ui.close_menu();
+                                }
+                                let can_decouple_ctx = !self.segments.is_empty()
+                                    && self
+                                        .segments
+                                        .get(self.selected_segment_idx.min(self.segments.len() - 1))
+                                        .is_some_and(|s| {
+                                            !s.is_static_duration() && s.audio_track.is_some()
+                                        });
+                                if ui
+                                    .add_enabled(
+                                        can_decouple_ctx,
+                                        egui::Button::new("Decouple Audio to Timeline"),
+                                    )
+                                    .clicked()
+                                {
+                                    ctx_action = Some("decouple");
                                     ui.close_menu();
                                 }
                                 if ui.button("Toggle Snap Marker at Playhead (M)").clicked() {
@@ -13046,6 +14449,12 @@ impl ClipatronApp {
                                     self.insert_freeze_frame_at_playhead(dur_hold, ctx);
                                 }
                                 Some("cut") => self.cut_out_selection(ctx),
+                                Some("decouple") => {
+                                    let idx = self
+                                        .selected_segment_idx
+                                        .min(self.segments.len().saturating_sub(1));
+                                    self.decouple_segment_audio(idx, ctx);
+                                }
                                 Some("marker") => self.toggle_timeline_marker_at(displayed_pos),
                                 _ => {}
                             }
@@ -13167,6 +14576,13 @@ impl ClipatronApp {
                                                         anchor_secs: t,
                                                     });
                                             }
+                                            TimelinePaintTarget::CutOut => {
+                                                self.timeline_drag =
+                                                    Some(TimelineDragOp::CutOutPaint {
+                                                        anchor_secs: t,
+                                                        cur_secs: t,
+                                                    });
+                                            }
                                         }
                                     } else {
                                         let sx = time_to_x(rail_rect, self.trim_start_secs);
@@ -13189,10 +14605,27 @@ impl ClipatronApp {
                                     }
                                 }
                             } else if video_resp.clicked() && self.timeline_drag.is_none() {
-                                self.deselect_all_timeline_items(ctx);
-                                if let Some(pos) = pointer_pos {
-                                    let t = x_to_time(rail_rect, pos.x);
-                                    self.player.seek_to(t, ctx);
+                                if theme::is_kdenlive_ui()
+                                    && self.kdenlive_tool == KdenliveTimelineTool::Razor
+                                {
+                                    if let Some(pos) = pointer_pos {
+                                        let t = x_to_time(rail_rect, pos.x);
+                                        let old_total = sequence_total_duration(&self.segments);
+                                        self.push_undo_now();
+                                        if self.split_segment_at_global_time(t).is_some() {
+                                            self.sync_segments_after_edit(old_total, ctx);
+                                            self.banner = BannerState::Success(format!(
+                                                "Razor split at {}",
+                                                format_timestamp(t, true)
+                                            ));
+                                        }
+                                    }
+                                } else {
+                                    self.deselect_all_timeline_items(ctx);
+                                    if let Some(pos) = pointer_pos {
+                                        let t = x_to_time(rail_rect, pos.x);
+                                        self.player.seek_to(t, ctx);
+                                    }
                                 }
                             }
 
@@ -15583,21 +17016,26 @@ impl ClipatronApp {
                             let px = time_to_x(video_rail_rect, displayed_pos);
                             if px >= video_rail_rect.left() && px <= video_rail_rect.right() {
                                 let p = ui.painter();
+                                let ph_col = if theme::is_kdenlive_ui() {
+                                    Color32::from_rgb(218, 68, 83)
+                                } else {
+                                    Color32::WHITE
+                                };
                                 p.line_segment(
                                     [
                                         egui::pos2(px, video_rail_rect.top()),
                                         egui::pos2(px, video_rail_rect.bottom()),
                                     ],
-                                    Stroke::new(2.0_f32, Color32::WHITE),
+                                    Stroke::new(2.0_f32, ph_col),
                                 );
                                 // Crisp top playhead triangle cap
                                 p.add(egui::Shape::convex_polygon(
                                     vec![
-                                        egui::pos2(px - 5.0, video_rail_rect.top()),
-                                        egui::pos2(px + 5.0, video_rail_rect.top()),
-                                        egui::pos2(px, video_rail_rect.top() + 7.0),
+                                        egui::pos2(px - 6.0, video_rail_rect.top()),
+                                        egui::pos2(px + 6.0, video_rail_rect.top()),
+                                        egui::pos2(px, video_rail_rect.top() + 8.0),
                                     ],
-                                    Color32::WHITE,
+                                    ph_col,
                                     Stroke::NONE,
                                 ));
                             }
@@ -16189,8 +17627,15 @@ impl ClipatronApp {
                                             ar.end_secs = ne;
                                         }
                                     }
+                                    TimelineDragOp::CutOutPaint { anchor_secs, .. } => {
+                                        self.timeline_drag = Some(TimelineDragOp::CutOutPaint {
+                                            anchor_secs,
+                                            cur_secs: t,
+                                        });
+                                    }
                                 }
                             }
+                            let mut pending_cut_out_range: Option<(f64, f64)> = None;
                             if !pointer_down {
                                 match op {
                                     TimelineDragOp::Scrub => {
@@ -16234,9 +17679,19 @@ impl ClipatronApp {
                                     | TimelineDragOp::AudioEffectPaint { .. } => {
                                         self.timeline_paint_target = None;
                                     }
+                                    TimelineDragOp::CutOutPaint {
+                                        anchor_secs,
+                                        cur_secs,
+                                    } => {
+                                        self.timeline_paint_target = None;
+                                        pending_cut_out_range = Some((anchor_secs, cur_secs));
+                                    }
                                     _ => {}
                                 }
                                 self.timeline_drag = None;
+                            }
+                            if let Some((cs, ce)) = pending_cut_out_range {
+                                self.cut_out_range(cs, ce, ctx);
                             }
                         }
 
@@ -16511,15 +17966,69 @@ impl ClipatronApp {
                                             }
                                         }
 
-                                        if ui
-                                            .small_button("+ Add Clip")
-                                            .on_hover_text("Append another video, image, or GIF after the last clip")
-                                            .clicked()
-                                        {
+                                        let hovering_files_here =
+                                            ctx.input(|i| !i.raw.hovered_files.is_empty());
+                                        let ptr_pos_here = ctx.input(|i| {
+                                            i.pointer.hover_pos().or_else(|| i.pointer.latest_pos())
+                                        });
+                                        let over_add_zone = hovering_files_here
+                                            && ptr_pos_here.is_some_and(|p| {
+                                                self.add_clip_drop_rects
+                                                    .iter()
+                                                    .any(|r| r.contains(p))
+                                            });
+                                        let add_btn_label = if over_add_zone {
+                                            "Drop to Append Clip(s)!"
+                                        } else if hovering_files_here {
+                                            "Drop here to + Add Clip"
+                                        } else {
+                                            "+ Add Clip"
+                                        };
+                                        let add_btn_widget = if hovering_files_here {
+                                            egui::Button::new(
+                                                RichText::new(add_btn_label)
+                                                    .strong()
+                                                    .size(11.0)
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(if over_add_zone {
+                                                theme::emerald_btn()
+                                            } else {
+                                                theme::cyan_fill()
+                                            })
+                                            .stroke(Stroke::new(
+                                                1.5_f32,
+                                                if over_add_zone {
+                                                    theme::emerald()
+                                                } else {
+                                                    theme::cyan_bright()
+                                                },
+                                            ))
+                                            .min_size(Vec2::new(150.0, 22.0))
+                                        } else {
+                                            egui::Button::new("+ Add Clip").small()
+                                        };
+                                        let add_btn_resp = ui
+                                            .add(add_btn_widget)
+                                            .on_hover_text(
+                                                "Click or drag & drop videos, images, or GIFs here to append them directly to the clip sequence",
+                                            );
+                                        self.pending_add_clip_drop_rects
+                                            .push(add_btn_resp.rect.expand(14.0));
+                                        if add_btn_resp.clicked() {
                                             self.open_add_clips_picker(ctx);
                                         }
                                     });
                                 });
+                            // Also register the entire bottom clip strip row as a drop zone when files are dragged over it
+                            let strip_rect = ui.min_rect();
+                            if strip_rect.height() > 8.0 {
+                                let row_drop = egui::Rect::from_min_max(
+                                    egui::pos2(strip_rect.left(), strip_rect.bottom() - 34.0),
+                                    egui::pos2(strip_rect.right(), strip_rect.bottom() + 6.0),
+                                );
+                                self.pending_add_clip_drop_rects.push(row_drop);
+                            }
 
                             if let Some((idx, new_dur)) = pending_still_dur {
                                 let old_total = sequence_total_duration(&self.segments);
@@ -17038,48 +18547,50 @@ impl ClipatronApp {
                     theme::violet(),
                 );
 
-                ui.add_space(7.0);
+                if !theme::is_kdenlive_ui() {
+                    ui.add_space(7.0);
 
-                // Lower metadata / shortcut status strip
-                theme::deck_frame()
-                    .inner_margin(Margin::symmetric(12, 6))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            if let Some(info) = self.player.media_info() {
-                                ui.label(
-                                    RichText::new(&info.title)
-                                        .strong()
-                                        .color(theme::text_primary()),
-                                )
-                                .on_hover_text(info.path.display().to_string());
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    // Lower metadata / shortcut status strip
+                    theme::deck_frame()
+                        .inner_margin(Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if let Some(info) = self.player.media_info() {
                                     ui.label(
-                                        RichText::new(info.summary())
+                                        RichText::new(&info.title)
+                                            .strong()
+                                            .color(theme::text_primary()),
+                                    )
+                                    .on_hover_text(info.path.display().to_string());
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(info.summary())
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(theme::cyan_bright()),
+                                        );
+                                    });
+                                } else {
+                                    ui.label(
+                                        RichText::new("Ready")
                                             .monospace()
+                                            .strong()
                                             .size(11.5)
                                             .color(theme::cyan_bright()),
                                     );
-                                });
-                            } else {
-                                ui.label(
-                                    RichText::new("Ready")
-                                        .monospace()
-                                        .strong()
-                                        .size(11.5)
-                                        .color(theme::cyan_bright()),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new(
-                                            "Space: Play/Pause  •  , / .: ±1f  •  I / O: Set Start/End  •  M: Marker  •  Ctrl+O: Open",
-                                        )
-                                        .size(11.0)
-                                        .color(theme::text_secondary()),
-                                    );
-                                });
-                            }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(
+                                                "Space: Play/Pause  •  , / .: ±1f  •  I / O: Set Start/End  •  M: Marker  •  Ctrl+O: Open",
+                                            )
+                                            .size(11.0)
+                                            .color(theme::text_secondary()),
+                                        );
+                                    });
+                                }
+                            });
                         });
-                    });
+                }
             });
 
         if selected_audio_inputs_dirty {
@@ -17097,19 +18608,42 @@ impl ClipatronApp {
     }
 
     fn render_viewport(&mut self, ctx: &egui::Context) {
+        let is_kden = theme::is_kdenlive_ui();
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
                     .fill(theme::bg_void())
-                    .inner_margin(Margin {
-                        left: 14,
-                        right: 10,
-                        top: 0,
-                        bottom: 0,
+                    .inner_margin(if is_kden {
+                        Margin {
+                            left: 2,
+                            right: 2,
+                            top: 3,
+                            bottom: 2,
+                        }
+                    } else {
+                        Margin {
+                            left: 14,
+                            right: 10,
+                            top: 0,
+                            bottom: 0,
+                        }
                     }),
             )
             .show(ctx, |ui| {
-                let outer_rect = ui.available_rect_before_wrap();
+                let outer_rect = if is_kden {
+                    let badge = self.player.media_info().map(|i| i.summary());
+                    theme::kdenlive_dock_header(ui, "Project Monitor", badge.as_deref());
+                    ui.add_space(2.0);
+                    let transport_h = 34.0;
+                    let mon_h = (ui.available_height() - transport_h - 4.0).max(120.0);
+                    let (r, _) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), mon_h),
+                        Sense::hover(),
+                    );
+                    r
+                } else {
+                    ui.available_rect_before_wrap()
+                };
                 let painter = ui.painter();
                 painter.rect(
                     outer_rect,
@@ -17119,10 +18653,11 @@ impl ClipatronApp {
                     egui::StrokeKind::Inside,
                 );
 
-                // Heavy 2010s MLG Broadcast Monitor Bezel (Blue left armor / Red right armor)
-                theme::paint_hud_brackets(&painter, outer_rect, 28.0, theme::cyan());
+                if !is_kden {
+                    theme::paint_hud_brackets(&painter, outer_rect, 28.0, theme::cyan());
+                }
 
-                let inner_rect = outer_rect.shrink(8.0);
+                let inner_rect = outer_rect.shrink(if is_kden { 4.0 } else { 8.0 });
 
                 let player_tex_info = self
                     .player
@@ -18720,7 +20255,10 @@ impl ClipatronApp {
                 }
 
                 let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
-                if hovering_files {
+                let hover_over_add_clip = ctx
+                    .input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()))
+                    .is_some_and(|p| self.add_clip_drop_rects.iter().any(|r| r.contains(p)));
+                if hovering_files && !hover_over_add_clip {
                     painter.rect(
                         outer_rect,
                         CornerRadius::same(6),
@@ -18729,7 +20267,7 @@ impl ClipatronApp {
                         egui::StrokeKind::Inside,
                     );
                     let drop_msg = if self.player.has_media() {
-                        "Drop image, GIF, video overlay, or audio track"
+                        "Drop here to add as overlay (or drop on '+ Add Clip' below to append to sequence)"
                     } else {
                         "Drop video file to load"
                     };
@@ -18737,9 +20275,117 @@ impl ClipatronApp {
                         inner_rect.center(),
                         Align2::CENTER_CENTER,
                         drop_msg,
-                        egui::FontId::proportional(22.0),
+                        egui::FontId::proportional(19.0),
                         theme::cyan_bright(),
                     );
+                }
+
+                // Authentic Kdenlive Project Monitor Transport Bar underneath the monitor canvas
+                if is_kden {
+                    ui.add_space(3.0);
+                    let has_media = self.player.has_media();
+                    let dur = self.player.duration_secs().max(0.0);
+                    let pos = if self.scrubbing {
+                        self.scrub_value
+                    } else {
+                        self.player.position_secs()
+                    };
+                    Frame::new()
+                        .fill(theme::bg_panel())
+                        .stroke(Stroke::new(1.0_f32, theme::border_well()))
+                        .corner_radius(CornerRadius::same(2))
+                        .inner_margin(Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.add_enabled_ui(has_media, |ui| {
+                                    if ui
+                                        .small_button("|<")
+                                        .on_hover_text("Jump to Start")
+                                        .clicked()
+                                    {
+                                        self.player.seek_to(0.0, ctx);
+                                    }
+                                    if ui
+                                        .small_button("◀")
+                                        .on_hover_text("Previous Frame (,)")
+                                        .clicked()
+                                    {
+                                        self.player.step_frames(-1, ctx);
+                                    }
+                                    let play_lbl = if self.player.is_playing() {
+                                        "||"
+                                    } else {
+                                        "▶"
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(play_lbl).strong().color(Color32::WHITE),
+                                            )
+                                            .small()
+                                            .fill(theme::cyan_fill()),
+                                        )
+                                        .on_hover_text("Play / Pause (Space)")
+                                        .clicked()
+                                    {
+                                        self.player.toggle_play_pause(ctx);
+                                    }
+                                    if ui
+                                        .small_button("▶|")
+                                        .on_hover_text("Next Frame (.)")
+                                        .clicked()
+                                    {
+                                        self.player.step_frames(1, ctx);
+                                    }
+                                    if ui
+                                        .small_button(">|")
+                                        .on_hover_text("Jump to End")
+                                        .clicked()
+                                    {
+                                        self.player.seek_to((dur - 0.02).max(0.0), ctx);
+                                    }
+                                    ui.separator();
+                                    if ui
+                                        .small_button("[")
+                                        .on_hover_text("Set Zone In / Clip Start (I)")
+                                        .clicked()
+                                    {
+                                        self.set_trim_start(pos);
+                                    }
+                                    if ui
+                                        .small_button("]")
+                                        .on_hover_text("Set Zone Out / Clip End (O)")
+                                        .clicked()
+                                    {
+                                        self.set_trim_end(pos);
+                                    }
+                                });
+
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let mut vol = self.player.volume() * 100.0;
+                                    ui.spacing_mut().slider_width = 64.0;
+                                    if ui
+                                        .add(egui::Slider::new(&mut vol, 0.0..=100.0).show_value(false))
+                                        .on_hover_text(format!("Monitor Volume: {:.0}%", vol))
+                                        .changed()
+                                    {
+                                        self.player.set_volume(vol / 100.0);
+                                    }
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} / {}",
+                                            format_timestamp(pos, true),
+                                            format_timestamp(dur, true)
+                                        ))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(theme::cyan_bright()),
+                                    );
+                                });
+                            });
+                        });
                 }
             });
     }
@@ -21908,23 +23554,25 @@ impl ClipatronApp {
         let mut apply_defaults_now = false;
         let mut reset_theme = false;
         let mut reset_all = false;
+        let mut pending_layout_mode: Option<theme::UiLayoutMode> = None;
 
         egui::Window::new("Settings")
             .id(Id::new("global_output_dir_window"))
             .open(&mut open)
             .collapsible(false)
-            .resizable(true)
+            .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .default_size(Vec2::new(560.0, 480.0))
-            .min_size(Vec2::new(460.0, 340.0))
+            .fixed_size(Vec2::new(590.0, 500.0))
             .frame(theme::deck_frame().inner_margin(Margin::same(14)))
             .show(ctx, |ui| {
+                ui.set_width(562.0);
+                ui.set_max_width(562.0);
                 // Top category tabs
                 ui.horizontal_wrapped(|ui| {
                     let tabs = [
                         (SettingsTab::General, "Output & General"),
                         (SettingsTab::ExportDefaults, "Export Defaults"),
-                        (SettingsTab::ThemeColors, "Theme Colors"),
+                        (SettingsTab::ThemeColors, "Appearance & Layout"),
                     ];
                     for (tab, label) in tabs {
                         let active = self.settings_tab == tab;
@@ -21951,7 +23599,7 @@ impl ClipatronApp {
                                 theme::border_well()
                             },
                         ))
-                        .min_size(Vec2::new(118.0, 28.0));
+                        .min_size(Vec2::new(124.0, 28.0));
                         if ui.add(btn).clicked() {
                             self.settings_tab = tab;
                         }
@@ -21964,9 +23612,11 @@ impl ClipatronApp {
 
                 ScrollArea::vertical()
                     .id_salt("settings_window_scroll")
-                    .max_height(350.0)
+                    .max_height(370.0)
                     .auto_shrink([false, false])
-                    .show(ui, |ui| match self.settings_tab {
+                    .show(ui, |ui| {
+                        ui.set_max_width(546.0);
+                        match self.settings_tab {
                         SettingsTab::General => {
                             ui.label(
                                 RichText::new("GLOBAL OUTPUT DIRECTORY")
@@ -21986,7 +23636,7 @@ impl ClipatronApp {
                             ui.horizontal(|ui| {
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut self.global_output_dir_input)
-                                        .desired_width((ui.available_width() - 96.0).max(200.0))
+                                        .desired_width(446.0)
                                         .font(egui::TextStyle::Monospace)
                                         .hint_text("Choose or paste an output directory..."),
                                 );
@@ -22367,6 +24017,53 @@ impl ClipatronApp {
 
                         SettingsTab::ThemeColors => {
                             ui.label(
+                                RichText::new("UI LAYOUT MODE")
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(theme::cyan()),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Switch between Standard CLIPATRON9000 and an authentic Kdenlive NLE dock layout (Menu bar, Project Bin, Project Monitor, Razor tool & Kdenlive timeline).",
+                                )
+                                .size(11.0)
+                                .color(theme::text_secondary()),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for mode in theme::UiLayoutMode::ALL {
+                                    let active = self.app_settings.ui_layout == mode;
+                                    let btn = egui::Button::new(
+                                        RichText::new(mode.label()).strong().size(12.0).color(
+                                            if active {
+                                                Color32::WHITE
+                                            } else {
+                                                theme::text_primary()
+                                            },
+                                        ),
+                                    )
+                                    .fill(if active {
+                                        theme::cyan_fill()
+                                    } else {
+                                        theme::bg_btn_idle()
+                                    })
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        if active {
+                                            theme::cyan()
+                                        } else {
+                                            theme::border_well()
+                                        },
+                                    ))
+                                    .min_size(Vec2::new(190.0, 28.0));
+                                    if ui.add(btn).clicked() {
+                                        pending_layout_mode = Some(mode);
+                                    }
+                                }
+                            });
+
+                            ui.add_space(10.0);
+                            ui.label(
                                 RichText::new("THEME PRESETS")
                                     .monospace()
                                     .size(11.0)
@@ -22497,6 +24194,7 @@ impl ClipatronApp {
                                 reset_theme = true;
                             }
                         }
+                    }
                     });
 
                 ui.add_space(6.0);
@@ -22506,7 +24204,7 @@ impl ClipatronApp {
                     if ui
                         .button(RichText::new("Reset All Settings").color(theme::crimson_text()))
                         .on_hover_text(
-                            "Reset output directory, export defaults, and theme colors to factory defaults",
+                            "Reset output directory, export defaults, layout, and theme colors to factory defaults",
                         )
                         .clicked()
                     {
@@ -22520,10 +24218,15 @@ impl ClipatronApp {
                 });
             });
 
+        if let Some(mode) = pending_layout_mode {
+            self.set_ui_layout_mode(mode, ctx);
+        }
+
         if reset_all {
             self.app_settings = AppSettings::default();
             self.quick_save_to_output_dir = false;
             self.apply_global_output_dir(None);
+            theme::set_ui_layout(self.app_settings.ui_layout);
             theme::set_colors(self.app_settings.theme_colors);
             theme::apply_theme_visuals(ctx);
             self.apply_export_defaults_to_session();
@@ -24842,6 +26545,10 @@ impl eframe::App for ClipatronApp {
                 });
         }
 
+        if theme::is_kdenlive_ui() {
+            self.render_kdenlive_status_bar(ctx);
+        }
+
         match self.app_mode {
             AppMode::SingleClip => {
                 let live_speed = self.parsed_speed().unwrap_or(1.0);
@@ -24862,6 +26569,9 @@ impl eframe::App for ClipatronApp {
                     self.player.pause_at(clamped_end);
                 }
                 self.render_bottom_panel(ctx);
+                if theme::is_kdenlive_ui() {
+                    self.render_kdenlive_left_dock(ctx);
+                }
                 self.render_export_panel(ctx);
                 self.refresh_caption_preview(ctx);
                 self.render_viewport(ctx);
@@ -24886,6 +26596,7 @@ impl eframe::App for ClipatronApp {
 
         self.maybe_autosave();
         self.render_global_output_dir_window(ctx);
+        self.add_clip_drop_rects = std::mem::take(&mut self.pending_add_clip_drop_rects);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -26423,9 +28134,58 @@ mod tests {
         assert_eq!(
             classify_single_clip_drop(true, &[vid.clone(), gif.clone(), png.clone(), mp3.clone()]),
             SingleClipDropAction::AddMedia {
-                overlays: vec![vid, gif, png],
-                audios: vec![mp3],
+                overlays: vec![vid.clone(), gif.clone(), png.clone()],
+                audios: vec![mp3.clone()],
             }
         );
+
+        // Dropping onto "+ Add Clip" or Kdenlive Project Bin routes videos/GIFs/images as sequence clips
+        let (clips, audios) = classify_add_clip_drop(&[vid.clone(), gif.clone(), png.clone(), mp3.clone()]);
+        assert_eq!(clips, vec![vid, gif, png]);
+        assert_eq!(audios, vec![mp3]);
+    }
+
+    #[test]
+    fn decouple_audio_extracts_playable_wav_from_video_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vid_path = dir.path().join("sample_with_audio.mp4");
+        let wav_path = dir.path().join("decoupled.wav");
+
+        let sample_out = crate::platform::tool_command("ffmpeg")
+            .args([
+                "-v", "error", "-y",
+                "-f", "lavfi", "-i", "color=c=blue:s=160x120:d=2:r=24",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+                "-c:v", "mpeg4", "-q:v", "4",
+                "-c:a", "aac", "-b:a", "96k",
+                "-shortest",
+            ])
+            .arg(&vid_path)
+            .output()
+            .expect("generate fixture video");
+        assert!(
+            sample_out.status.success(),
+            "ffmpeg fixture failed: {}",
+            String::from_utf8_lossy(&sample_out.stderr)
+        );
+
+        extract_segment_audio_to_wav(&vid_path, 0, &wav_path)
+            .expect("extract_segment_audio_to_wav must succeed");
+        let dur = probe_audio_duration(&wav_path).expect("decoupled wav must have valid duration");
+        assert!(
+            (dur - 2.0).abs() < 0.25,
+            "expected ~2.0s decoupled WAV duration, got {dur:.3}s"
+        );
+    }
+
+    #[test]
+    fn kdenlive_ui_layout_and_app_settings_roundtrip() {
+        let mut s = AppSettings::default();
+        s.ui_layout = theme::UiLayoutMode::Kdenlive;
+        s.theme_colors = theme::ThemeColors::kdenlive_breeze_dark();
+        let json = serde_json::to_string(&s).expect("serialize settings");
+        let decoded: AppSettings = serde_json::from_str(&json).expect("deserialize settings");
+        assert_eq!(decoded.ui_layout, theme::UiLayoutMode::Kdenlive);
+        assert_eq!(decoded.theme_colors, theme::ThemeColors::kdenlive_breeze_dark());
     }
 }

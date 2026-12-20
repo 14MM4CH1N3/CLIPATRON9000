@@ -21,6 +21,25 @@ fn scale_rgb(c: [u8; 3], factor: f32) -> Color32 {
     )
 }
 
+/// Selectable workspace layout mode (persisted in `settings.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum UiLayoutMode {
+    #[default]
+    Standard,
+    Kdenlive,
+}
+
+impl UiLayoutMode {
+    pub const ALL: [UiLayoutMode; 2] = [UiLayoutMode::Standard, UiLayoutMode::Kdenlive];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            UiLayoutMode::Standard => "Standard (CLIPATRON9000)",
+            UiLayoutMode::Kdenlive => "Kdenlive (NLE Workspace)",
+        }
+    }
+}
+
 /// User-customizable application color scheme (persisted in `settings.json`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThemeColors {
@@ -127,8 +146,22 @@ impl ThemeColors {
         }
     }
 
-    pub const PRESETS: [(&'static str, fn() -> Self); 6] = [
+    pub fn kdenlive_breeze_dark() -> Self {
+        Self {
+            primary: [61, 174, 233],
+            secondary: [41, 128, 185],
+            highlight: [253, 188, 75],
+            status_active: [39, 174, 96],
+            danger: [218, 68, 83],
+            bg_void: [27, 30, 32],
+            bg_panel: [35, 38, 41],
+            text_primary: [239, 240, 241],
+        }
+    }
+
+    pub const PRESETS: [(&'static str, fn() -> Self); 7] = [
         ("Garfield Orange", Self::garfield_orange),
+        ("Kdenlive Breeze Dark", Self::kdenlive_breeze_dark),
         ("Cyber Cyan", Self::cyber_cyan),
         ("Matrix Green", Self::matrix_green),
         ("Crimson Arcade", Self::crimson_arcade),
@@ -213,6 +246,27 @@ fn palette_lock() -> &'static RwLock<ResolvedPalette> {
     LOCK.get_or_init(|| RwLock::new(ResolvedPalette::from_colors(ThemeColors::default())))
 }
 
+fn layout_lock() -> &'static RwLock<UiLayoutMode> {
+    static LOCK: OnceLock<RwLock<UiLayoutMode>> = OnceLock::new();
+    LOCK.get_or_init(|| RwLock::new(UiLayoutMode::Standard))
+}
+
+pub fn set_ui_layout(mode: UiLayoutMode) {
+    if let Ok(mut guard) = layout_lock().write() {
+        *guard = mode;
+    }
+}
+
+#[inline]
+pub fn ui_layout() -> UiLayoutMode {
+    *layout_lock().read().unwrap_or_else(|e| e.into_inner())
+}
+
+#[inline]
+pub fn is_kdenlive_ui() -> bool {
+    ui_layout() == UiLayoutMode::Kdenlive
+}
+
 #[inline]
 fn pal() -> ResolvedPalette {
     *palette_lock().read().unwrap_or_else(|e| e.into_inner())
@@ -264,19 +318,68 @@ pub fn current_colors() -> ThemeColors {
 
 pub fn deck_frame() -> Frame {
     let p = pal();
+    let kden = is_kdenlive_ui();
     Frame::new()
         .fill(p.bg_panel)
-        .stroke(Stroke::new(1.0_f32, p.border_deck))
-        .corner_radius(CornerRadius::same(6))
+        .stroke(Stroke::new(
+            1.0_f32,
+            if kden {
+                mix_rgb(p.colors.bg_panel, p.colors.text_primary, 0.14)
+            } else {
+                p.border_deck
+            },
+        ))
+        .corner_radius(CornerRadius::same(if kden { 2 } else { 6 }))
 }
 
 pub fn well_frame() -> Frame {
     let p = pal();
+    let kden = is_kdenlive_ui();
     Frame::new()
         .fill(p.bg_well)
-        .stroke(Stroke::new(1.0_f32, p.border_well))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::same(8))
+        .stroke(Stroke::new(
+            1.0_f32,
+            if kden {
+                mix_rgb(p.colors.bg_panel, p.colors.text_primary, 0.11)
+            } else {
+                p.border_well
+            },
+        ))
+        .corner_radius(CornerRadius::same(if kden { 2 } else { 5 }))
+        .inner_margin(Margin::same(if kden { 6 } else { 8 }))
+}
+
+/// Classic Kdenlive flat Qt QDockWidget title bar.
+pub fn kdenlive_dock_header(ui: &mut egui::Ui, title: &str, right_badge: Option<&str>) {
+    let p = pal();
+    let hdr_bg = mix_rgb(p.colors.bg_panel, p.colors.text_primary, 0.06);
+    let hdr_border = mix_rgb(p.colors.bg_panel, p.colors.text_primary, 0.14);
+    Frame::new()
+        .fill(hdr_bg)
+        .stroke(Stroke::new(1.0_f32, hdr_border))
+        .corner_radius(CornerRadius::same(1))
+        .inner_margin(Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(title)
+                        .strong()
+                        .size(11.5)
+                        .color(p.text_primary),
+                );
+                if let Some(badge) = right_badge {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(badge)
+                                .monospace()
+                                .size(10.5)
+                                .color(p.text_secondary),
+                        );
+                    });
+                }
+            });
+        });
 }
 
 pub fn telemetry_badge_frame() -> Frame {
@@ -392,10 +495,24 @@ pub fn apply_futuristic_theme(ctx: &egui::Context) {
     apply_theme_visuals(ctx);
 }
 
-/// Live-update egui visuals from the active `ThemeColors` palette without reloading fonts.
+/// Live-update egui visuals from the active `ThemeColors` palette & `UiLayoutMode` without reloading fonts.
 pub fn apply_theme_visuals(ctx: &egui::Context) {
     let p = pal();
+    let kden = is_kdenlive_ui();
     let mut visuals = egui::Visuals::dark();
+
+    let win_r = if kden { 2 } else { 6 };
+    let wdg_r = if kden { 2 } else { 4 };
+    let idle_border = if kden {
+        mix_rgb(p.colors.bg_panel, p.colors.text_primary, 0.16)
+    } else {
+        p.border_deck
+    };
+    let well_border = if kden {
+        mix_rgb(p.colors.bg_panel, p.colors.text_primary, 0.12)
+    } else {
+        p.border_well
+    };
 
     visuals.window_fill = p.bg_panel;
     visuals.panel_fill = p.bg_void;
@@ -403,9 +520,9 @@ pub fn apply_theme_visuals(ctx: &egui::Context) {
     visuals.extreme_bg_color = p.bg_well;
     visuals.code_bg_color = p.bg_well;
 
-    visuals.window_stroke = Stroke::new(1.0_f32, p.border_deck);
-    visuals.window_corner_radius = CornerRadius::same(6);
-    visuals.menu_corner_radius = CornerRadius::same(5);
+    visuals.window_stroke = Stroke::new(1.0_f32, idle_border);
+    visuals.window_corner_radius = CornerRadius::same(win_r);
+    visuals.menu_corner_radius = CornerRadius::same(wdg_r);
 
     visuals.override_text_color = None;
     visuals.hyperlink_color = p.cyan;
@@ -417,54 +534,69 @@ pub fn apply_theme_visuals(ctx: &egui::Context) {
 
     visuals.widgets.noninteractive.bg_fill = p.bg_panel;
     visuals.widgets.noninteractive.weak_bg_fill = p.bg_well;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border_well);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, well_border);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text_secondary);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(4);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(wdg_r);
 
-    visuals.widgets.inactive.bg_fill = p.bg_btn_idle;
-    visuals.widgets.inactive.weak_bg_fill = p.bg_btn_idle;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border_deck);
+    visuals.widgets.inactive.bg_fill = if kden {
+        mix_rgb(p.colors.bg_panel, p.colors.text_primary, 0.05)
+    } else {
+        p.bg_btn_idle
+    };
+    visuals.widgets.inactive.weak_bg_fill = visuals.widgets.inactive.bg_fill;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, idle_border);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(wdg_r);
 
     let hover_bg = mix_rgb(p.colors.bg_panel, p.colors.primary, 0.18);
     visuals.widgets.hovered.bg_fill = hover_bg;
     visuals.widgets.hovered.weak_bg_fill = hover_bg;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.cyan);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.2_f32, Color32::WHITE);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(wdg_r);
 
     let active_bg = mix_rgb(p.colors.bg_void, p.colors.primary, 0.42);
     visuals.widgets.active.bg_fill = active_bg;
     visuals.widgets.active.weak_bg_fill = active_bg;
     visuals.widgets.active.bg_stroke = Stroke::new(1.2_f32, p.cyan_bright);
     visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
-    visuals.widgets.active.corner_radius = CornerRadius::same(4);
+    visuals.widgets.active.corner_radius = CornerRadius::same(wdg_r);
 
     let open_bg = mix_rgb(p.colors.bg_panel, p.colors.primary, 0.14);
     visuals.widgets.open.bg_fill = open_bg;
     visuals.widgets.open.weak_bg_fill = open_bg;
     visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, p.cyan);
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, p.cyan_bright);
-    visuals.widgets.open.corner_radius = CornerRadius::same(4);
+    visuals.widgets.open.corner_radius = CornerRadius::same(wdg_r);
 
     visuals.slider_trailing_fill = true;
 
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = Vec2::new(7.0, 5.0);
-    style.spacing.button_padding = Vec2::new(8.0, 4.0);
+    style.spacing.item_spacing = if kden {
+        Vec2::new(5.0, 4.0)
+    } else {
+        Vec2::new(7.0, 5.0)
+    };
+    style.spacing.button_padding = if kden {
+        Vec2::new(6.0, 3.0)
+    } else {
+        Vec2::new(8.0, 4.0)
+    };
     ctx.set_style(style);
 }
 
-/// OG subtle gradient glow line along the top edge of a panel.
+/// Subtle gradient glow line along the top edge of a panel (suppressed in Kdenlive flat dock mode).
 pub fn paint_top_glow_line(
     painter: &egui::Painter,
     rect: Rect,
     left_color: Color32,
     right_color: Color32,
 ) {
+    if is_kdenlive_ui() {
+        return;
+    }
     let steps = 24;
     let y = rect.top() + 1.0;
     let x0 = rect.left() + 8.0;
@@ -550,6 +682,49 @@ pub fn paint_empty_workspace_hud(
     draw_brackets: bool,
 ) {
     let p = pal();
+    let kden = is_kdenlive_ui();
+    if kden {
+        let cp = painter.with_clip_rect(rect);
+        cp.rect_filled(rect, CornerRadius::same(2), p.bg_monitor);
+        let c = rect.center();
+        let max_text_w = (rect.width() - 48.0).max(140.0);
+        cp.text(
+            c - Vec2::new(0.0, 22.0),
+            Align2::CENTER_CENTER,
+            title,
+            FontId::proportional(16.0),
+            p.text_primary,
+        );
+        let sub_galley = cp.fonts(|f| {
+            let mut job = egui::text::LayoutJob::simple(
+                subtitle.to_owned(),
+                FontId::proportional(12.5),
+                p.text_secondary,
+                max_text_w,
+            );
+            job.halign = egui::Align::Center;
+            f.layout_job(job)
+        });
+        let sub_y = c.y + 4.0;
+        cp.galley(Pos2::new(c.x, sub_y), sub_galley.clone(), p.text_secondary);
+        let hint_galley = cp.fonts(|f| {
+            let mut job = egui::text::LayoutJob::simple(
+                hint.to_owned(),
+                FontId::proportional(11.5),
+                p.text_muted,
+                max_text_w,
+            );
+            job.halign = egui::Align::Center;
+            f.layout_job(job)
+        });
+        cp.galley(
+            Pos2::new(c.x, sub_y + sub_galley.size().y + 6.0),
+            hint_galley,
+            p.text_muted,
+        );
+        return;
+    }
+
     paint_monitor_grid(painter, rect);
     let cp = painter.with_clip_rect(rect);
 
@@ -720,7 +895,7 @@ mod tests {
         let defs = build_ui_font_definitions();
         let required_ui_chars = [
             // UI symbols, arrows, math & emoji
-            '←', '→', '↔', '−', '■', '▣', '▲', '▶', '▼', '◀', '♪', '✓', '✗', '✦', '°', '±', '²', '×',
+            '←', '→', '↔', '−', '■', '●', '▣', '▲', '▶', '▼', '◀', '♪', '✓', '✗', '✦', '°', '±', '²', '×',
             '–', '—', '•', '…', '∑', '∞', '√', '≠', '🔥', '😂',
             // European: Latin-Ext, Vietnamese, Greek, Cyrillic
             'é', 'ñ', 'ü', 'ß', 'Ł', 'ệ', 'Ω', 'π', 'Ж', 'Я',
