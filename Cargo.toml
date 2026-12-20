@@ -1,6 +1,6 @@
 [package]
 name = "clipatron9000"
-version = "2.1.3"
+version = "2.1.4"
 edition = "2024"
 description = "Single-binary video and GIF clipper, editor, and animated exporter"
 

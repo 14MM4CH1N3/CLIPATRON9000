@@ -844,6 +844,12 @@ impl FloatingTextItem {
             pose.pos_x += (t_secs as f32 * 53.0).sin() * amp;
             pose.pos_y += (t_secs as f32 * 67.0).cos() * amp;
         }
+        if !self.item_effects.is_empty() {
+            let ifx = crate::effects::evaluate_effects_preview(&self.item_effects, t_secs);
+            pose.scale *= ifx.zoom_factor.clamp(1.0, 5.0);
+            pose.pos_x += ifx.shake_offset_norm.0;
+            pose.pos_y += ifx.shake_offset_norm.1;
+        }
         let ov_start = if self.timed {
             self.start_secs.unwrap_or(clip_start_secs)
         } else {
@@ -1184,6 +1190,110 @@ impl CaptionConfig {
                         .any(|it| it.enabled && it.outline.enabled)))
     }
 
+    /// Completely remove the primary freeform text block from both the canvas and the timeline.
+    /// If additional freeform text blocks exist, promotes the first one into the primary slot so
+    /// no `#1 (empty)` ghost slot is left behind; otherwise resets all primary timing/motion/FX
+    /// fields and turns Free Floating mode cleanly OFF (syncing legacy `mode` / `free_position`).
+    pub fn delete_free_primary(&mut self) {
+        if !self.extra_free_texts.is_empty() {
+            let next = self.extra_free_texts.remove(0);
+            self.free_text = next.text;
+            self.pos_x = next.pos_x;
+            self.pos_y = next.pos_y;
+            self.free_size_scale = next.size_scale;
+            self.free_rotation_deg = next.rotation_deg;
+            self.free_primary_opacity = next.opacity;
+            self.free_text_color = next.text_color;
+            self.free_primary_outline = next.outline;
+            self.free_wrap = next.wrap;
+            self.free_primary_timed = next.timed;
+            self.free_primary_start_secs = next.start_secs;
+            self.free_primary_end_secs = next.end_secs;
+            self.free_primary_keyframes = next.keyframes;
+            self.free_primary_applied_transforms = next.applied_transforms;
+            self.free_primary_fade_in_secs = next.fade_in_secs;
+            self.free_primary_fade_out_secs = next.fade_out_secs;
+            self.free_primary_fx = next.visual_fx;
+            self.free_primary_item_effects = next.item_effects;
+            self.free_primary_block_style = next.block_style;
+            self.free_primary_bg = next.background;
+            self.free_primary_anim = next.animation;
+            self.free_primary_anim_duration = next.anim_duration_secs;
+            self.free_enabled =
+                next.enabled || self.extra_free_texts.iter().any(|it| it.enabled);
+        } else {
+            self.free_text.clear();
+            self.free_primary_timed = false;
+            self.free_primary_start_secs = None;
+            self.free_primary_end_secs = None;
+            self.free_primary_keyframes.clear();
+            self.free_primary_applied_transforms.clear();
+            self.free_primary_fade_in_secs = 0.0;
+            self.free_primary_fade_out_secs = 0.0;
+            self.free_primary_fx = TextVisualFx::default();
+            self.free_primary_item_effects.clear();
+            self.free_primary_bg = TextBackgroundSettings::default();
+            self.free_primary_anim = TextAnimationKind::None;
+            self.free_primary_anim_duration = 0.55;
+            self.free_enabled = false;
+            self.free_position = false;
+            if self.mode == CaptionMode::OnContent && !self.top_bottom_enabled {
+                if self.above_enabled {
+                    self.mode = CaptionMode::AboveContent;
+                } else {
+                    self.mode = CaptionMode::Off;
+                }
+            }
+        }
+    }
+
+    /// Remove an extra freeform text block by id; if no active freeform content remains at all,
+    /// disables Free Floating cleanly so no empty ghost block lingers on the timeline.
+    pub fn delete_extra_free(&mut self, id: u64) {
+        self.extra_free_texts.retain(|it| it.id != id);
+        if self.extra_free_texts.is_empty()
+            && self.free_text.trim().is_empty()
+            && !self.free_primary_timed
+            && self.free_primary_start_secs.is_none()
+            && self.free_primary_end_secs.is_none()
+            && !self.has_free_primary_motion()
+        {
+            self.free_enabled = false;
+            self.free_position = false;
+            if self.mode == CaptionMode::OnContent && !self.top_bottom_enabled {
+                if self.above_enabled {
+                    self.mode = CaptionMode::AboveContent;
+                } else {
+                    self.mode = CaptionMode::Off;
+                }
+            }
+        }
+    }
+
+    /// Completely remove Top/Bottom text from both the canvas and the timeline.
+    pub fn delete_top_bottom(&mut self) {
+        self.top_text.clear();
+        self.bottom_text.clear();
+        self.top_bottom_timed = false;
+        self.top_bottom_start_secs = None;
+        self.top_bottom_end_secs = None;
+        self.top_bottom_keyframes.clear();
+        self.top_bottom_applied_transforms.clear();
+        self.top_bottom_fade_in_secs = 0.0;
+        self.top_bottom_fade_out_secs = 0.0;
+        self.top_bottom_item_effects.clear();
+        self.top_bottom_enabled = false;
+        if self.mode == CaptionMode::OnContent && !self.free_position {
+            if self.free_enabled {
+                self.free_position = true;
+            } else if self.above_enabled {
+                self.mode = CaptionMode::AboveContent;
+            } else {
+                self.mode = CaptionMode::Off;
+            }
+        }
+    }
+
     pub fn evaluate_top_bottom_pose_at(
         &self,
         t_secs: f64,
@@ -1272,6 +1382,13 @@ impl CaptionConfig {
             let amp = (0.018 * self.free_primary_fx.shake.clamp(0.0, 50.0)).min(0.45);
             pose.pos_x += (t_secs as f32 * 53.0).sin() * amp;
             pose.pos_y += (t_secs as f32 * 67.0).cos() * amp;
+        }
+        if !self.free_primary_item_effects.is_empty() {
+            let ifx =
+                crate::effects::evaluate_effects_preview(&self.free_primary_item_effects, t_secs);
+            pose.scale *= ifx.zoom_factor.clamp(1.0, 5.0);
+            pose.pos_x += ifx.shake_offset_norm.0;
+            pose.pos_y += ifx.shake_offset_norm.1;
         }
         let ov_start = if self.free_primary_timed {
             self.free_primary_start_secs.unwrap_or(clip_start_secs)
@@ -2645,6 +2762,12 @@ fn eval_animated_caption_pose(
             pose = ap;
         }
     }
+    if !layer.item_effects.is_empty() {
+        let ifx = crate::effects::evaluate_effects_preview(&layer.item_effects, t_src);
+        pose.scale *= ifx.zoom_factor.clamp(1.0, 5.0);
+        pose.pos_x += ifx.shake_offset_norm.0;
+        pose.pos_y += ifx.shake_offset_norm.1;
+    }
     (pose, tw_idx)
 }
 
@@ -3060,18 +3183,38 @@ fn apply_item_effects_to_rgba(
         return;
     }
     let ev = crate::effects::evaluate_effects_preview(item_effects, eval_t);
-    if !ev.has_pixel_fx() {
-        return;
+    if ev.has_pixel_fx() {
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        let processed = crate::effects::apply_pixel_effects_preview(img.as_raw(), w, h, &ev);
+        if processed.len() == img.as_raw().len() {
+            let raw = img.as_mut();
+            let preserve_blurred_alpha = ev.blur_radius > 0 || ev.pixelate_block > 0;
+            for i in (0..raw.len()).step_by(4) {
+                if preserve_blurred_alpha {
+                    raw[i] = processed[i];
+                    raw[i + 1] = processed[i + 1];
+                    raw[i + 2] = processed[i + 2];
+                    raw[i + 3] = processed[i + 3];
+                } else if raw[i + 3] > 0 {
+                    raw[i] = processed[i];
+                    raw[i + 1] = processed[i + 1];
+                    raw[i + 2] = processed[i + 2];
+                }
+            }
+        }
     }
-    let (w, h) = (img.width() as usize, img.height() as usize);
-    let processed = crate::effects::apply_pixel_effects_preview(img.as_raw(), w, h, &ev);
-    if processed.len() == img.as_raw().len() {
-        let raw = img.as_mut();
-        for i in (0..raw.len()).step_by(4) {
-            if raw[i + 3] > 0 {
-                raw[i] = processed[i];
-                raw[i + 1] = processed[i + 1];
-                raw[i + 2] = processed[i + 2];
+    if let Some((col, alpha)) = ev.color_wash {
+        let a = alpha.clamp(0.0, 1.0);
+        if a > 0.005 {
+            let raw = img.as_mut();
+            for i in (0..raw.len()).step_by(4) {
+                if raw[i + 3] > 0 {
+                    raw[i] = (raw[i] as f32 * (1.0 - a) + col[0] as f32 * a).clamp(0.0, 255.0) as u8;
+                    raw[i + 1] =
+                        (raw[i + 1] as f32 * (1.0 - a) + col[1] as f32 * a).clamp(0.0, 255.0) as u8;
+                    raw[i + 2] =
+                        (raw[i + 2] as f32 * (1.0 - a) + col[2] as f32 * a).clamp(0.0, 255.0) as u8;
+                }
             }
         }
     }
@@ -5135,5 +5278,88 @@ mod tests {
             .on_video
             .expect("on_video");
         assert_ne!(with_bg.as_raw(), no_bg.as_raw(), "Background box must alter pixels");
+    }
+
+    #[test]
+    fn delete_free_primary_and_top_bottom_fully_clear_timeline_and_promote_extra() {
+        // 1) Single timed + animated FreePrimary with legacy free_position=true
+        let mut cfg = CaptionConfig::default();
+        cfg.switch_mode(CaptionMode::OnContent);
+        cfg.free_position = true;
+        cfg.free_enabled = true;
+        cfg.free_text = "HELLO".to_string();
+        cfg.free_primary_timed = true;
+        cfg.free_primary_start_secs = Some(1.0);
+        cfg.free_primary_end_secs = Some(4.0);
+        cfg.free_primary_anim = TextAnimationKind::SlamTop;
+        assert!(cfg.is_free_enabled());
+        assert!(cfg.has_any_timed_text());
+
+        cfg.delete_free_primary();
+        assert!(!cfg.is_free_enabled(), "Free Floating must disable completely when last block is deleted");
+        assert!(!cfg.has_any_timed_text(), "Deleted freeform text must disappear from timeline");
+        assert!(!cfg.has_free_primary_motion(), "Deleted freeform text must clear animation/motion");
+        assert!(cfg.free_text.is_empty());
+
+        // 2) Deleting primary when an extra block exists promotes the extra block into #1 (no empty ghost!)
+        let mut multi = CaptionConfig::default();
+        multi.switch_mode(CaptionMode::OnContent);
+        multi.free_position = true;
+        multi.free_enabled = true;
+        multi.free_text = "FIRST".to_string();
+        multi.free_primary_timed = true;
+        multi.free_primary_start_secs = Some(0.5);
+        multi.extra_free_texts.push(FloatingTextItem {
+            id: 2,
+            text: "SECOND".to_string(),
+            pos_x: 0.25,
+            pos_y: 0.75,
+            size_scale: 1.5,
+            rotation_deg: 15.0,
+            opacity: 0.9,
+            text_color: [255, 200, 0],
+            outline: TextOutlineSettings::on_default(),
+            enabled: true,
+            wrap: true,
+            style: TextStyleFlags::default(),
+            timed: true,
+            start_secs: Some(2.0),
+            end_secs: Some(5.0),
+            keyframes: Vec::new(),
+            applied_transforms: Vec::new(),
+            fade_in_secs: 0.0,
+            fade_out_secs: 0.0,
+            visual_fx: TextVisualFx::default(),
+            item_effects: Vec::new(),
+            block_style: TextBlockStyle::default(),
+            background: TextBackgroundSettings::default(),
+            animation: TextAnimationKind::PopIn,
+            anim_duration_secs: 1.2,
+        });
+
+        multi.delete_free_primary();
+        assert!(multi.is_free_enabled());
+        assert!(multi.extra_free_texts.is_empty());
+        assert_eq!(multi.free_text, "SECOND");
+        assert_eq!(multi.free_primary_start_secs, Some(2.0));
+        assert_eq!(multi.free_primary_anim, TextAnimationKind::PopIn);
+
+        // Now deleting the promoted primary leaves nothing behind
+        multi.delete_free_primary();
+        assert!(!multi.is_free_enabled());
+        assert!(!multi.has_any_timed_text());
+
+        // 3) Deleting timed Top/Bottom fully clears it from timeline
+        let mut tb = CaptionConfig::default();
+        tb.switch_mode(CaptionMode::OnContent);
+        tb.top_bottom_enabled = true;
+        tb.top_text = "TOP".to_string();
+        tb.top_bottom_timed = true;
+        tb.top_bottom_start_secs = Some(1.0);
+        tb.top_bottom_end_secs = Some(3.0);
+        assert!(tb.has_any_timed_text());
+        tb.delete_top_bottom();
+        assert!(!tb.is_top_bottom_enabled());
+        assert!(!tb.has_any_timed_text());
     }
 }

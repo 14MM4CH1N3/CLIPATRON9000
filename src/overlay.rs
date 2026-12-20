@@ -41,7 +41,7 @@ impl OverlayTransformKind {
         match self {
             OverlayTransformKind::Rotate => "Rotate",
             OverlayTransformKind::Move => "Move",
-            OverlayTransformKind::Scale => "Scale",
+            OverlayTransformKind::Scale => "Size",
             OverlayTransformKind::Fade => "Opacity / Fade",
         }
     }
@@ -50,7 +50,7 @@ impl OverlayTransformKind {
         match self {
             OverlayTransformKind::Rotate => "Rot",
             OverlayTransformKind::Move => "Move",
-            OverlayTransformKind::Scale => "Scale",
+            OverlayTransformKind::Scale => "Size",
             OverlayTransformKind::Fade => "Fade",
         }
     }

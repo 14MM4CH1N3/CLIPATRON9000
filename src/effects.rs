@@ -178,9 +178,15 @@ pub struct VideoEffect {
     /// Lost Media: draw CRT/interlace horizontal scanlines (default `true`).
     #[serde(default = "default_true")]
     pub lost_media_scanlines: bool,
-    /// Lost Media: authentic VHS tape dropouts, head-switching noise band, flagging & tracking glitches (default `true`).
+    /// Lost Media: rolling horizontal tracking bar/tear scrolling down the screen (default `true`).
     #[serde(default = "default_true")]
-    pub lost_media_artifacts: bool,
+    pub lost_media_tracking_bar: bool,
+    /// Lost Media: bottom VHS head-switching skew & static noise bar (default `true`).
+    #[serde(default = "default_true")]
+    pub lost_media_bottom_bar: bool,
+    /// Lost Media: random flashing horizontal white/black glitch/dropout lines & tape flagging (default `true`).
+    #[serde(alias = "lost_media_artifacts", default = "default_true")]
+    pub lost_media_glitch_lines: bool,
     /// Lost Media: analog luminance + multicolored chroma tape noise/snow (default `true`).
     #[serde(default = "default_true")]
     pub lost_media_noise: bool,
@@ -211,7 +217,9 @@ impl VideoEffect {
             tint_strength: if kind == EffectKind::ColorShift { 0.30 } else { 0.0 },
             main_clip_only: false,
             lost_media_scanlines: true,
-            lost_media_artifacts: true,
+            lost_media_tracking_bar: true,
+            lost_media_bottom_bar: true,
+            lost_media_glitch_lines: true,
             lost_media_noise: true,
         }
     }
@@ -257,7 +265,9 @@ pub enum PixelEffectOpKind {
     LostMedia {
         strength: f32,
         scanlines: bool,
-        artifacts: bool,
+        tracking_bar: bool,
+        bottom_bar: bool,
+        glitch_lines: bool,
         noise: bool,
     },
 }
@@ -269,6 +279,12 @@ pub struct EvaluatedEffectsPreview {
     pub focus_x: f32,
     pub focus_y: f32,
     pub shake_offset_norm: (f32, f32),
+    /// Post-composite global transform (`!main_clip_only` Zoom / Shake / Bounce) that applies to
+    /// overlays and Free Floating / On-Video text in addition to the main video.
+    pub post_zoom_factor: f32,
+    pub post_focus_x: f32,
+    pub post_focus_y: f32,
+    pub post_shake_offset_norm: (f32, f32),
     /// Optional color wash `(r, g, b, alpha_0_to_1)` for Flash / Fade In / Fade Out.
     pub color_wash: Option<([u8; 3], f32)>,
     /// True when the active color wash should be drawn AFTER overlays/text (`!main_clip_only`).
@@ -303,6 +319,10 @@ impl Default for EvaluatedEffectsPreview {
             focus_x: 0.5,
             focus_y: 0.5,
             shake_offset_norm: (0.0, 0.0),
+            post_zoom_factor: 1.0,
+            post_focus_x: 0.5,
+            post_focus_y: 0.5,
+            post_shake_offset_norm: (0.0, 0.0),
             color_wash: None,
             color_wash_post_composite: false,
             vignette_alpha: 0.0,
@@ -411,15 +431,19 @@ impl EvaluatedEffectsPreview {
                 PixelEffectOpKind::LostMedia {
                     strength,
                     scanlines,
-                    artifacts,
+                    tracking_bar,
+                    bottom_bar,
+                    glitch_lines,
                     noise,
                 } => {
                     10u8.hash(&mut h);
                     ((strength * 100.0).round() as u32).hash(&mut h);
                     scanlines.hash(&mut h);
-                    artifacts.hash(&mut h);
+                    tracking_bar.hash(&mut h);
+                    bottom_bar.hash(&mut h);
+                    glitch_lines.hash(&mut h);
                     noise.hash(&mut h);
-                    if artifacts || noise {
+                    if tracking_bar || bottom_bar || glitch_lines || noise {
                         time_dependent = true;
                     }
                 }
@@ -481,21 +505,39 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
                     };
                     fin.min(fout)
                 };
-                out.zoom_factor *= 1.0 + 0.75 * inten * env;
+                let z_mul = 1.0 + 0.75 * inten * env;
+                out.zoom_factor *= z_mul;
                 out.focus_x = fx.center_x.clamp(0.0, 1.0);
                 out.focus_y = fx.center_y.clamp(0.0, 1.0);
+                if !fx.main_clip_only {
+                    out.post_zoom_factor *= z_mul;
+                    out.post_focus_x = out.focus_x;
+                    out.post_focus_y = out.focus_y;
+                }
             }
             EffectKind::ZoomIn => {
                 let ease = 1.0 - (1.0 - p) * (1.0 - p);
-                out.zoom_factor *= 1.0 + 0.75 * inten * ease;
+                let z_mul = 1.0 + 0.75 * inten * ease;
+                out.zoom_factor *= z_mul;
                 out.focus_x = fx.center_x.clamp(0.0, 1.0);
                 out.focus_y = fx.center_y.clamp(0.0, 1.0);
+                if !fx.main_clip_only {
+                    out.post_zoom_factor *= z_mul;
+                    out.post_focus_x = out.focus_x;
+                    out.post_focus_y = out.focus_y;
+                }
             }
             EffectKind::ZoomOut => {
                 let ease = 1.0 - p * p;
-                out.zoom_factor *= 1.0 + 0.75 * inten * ease;
+                let z_mul = 1.0 + 0.75 * inten * ease;
+                out.zoom_factor *= z_mul;
                 out.focus_x = fx.center_x.clamp(0.0, 1.0);
                 out.focus_y = fx.center_y.clamp(0.0, 1.0);
+                if !fx.main_clip_only {
+                    out.post_zoom_factor *= z_mul;
+                    out.post_focus_x = out.focus_x;
+                    out.post_focus_y = out.focus_y;
+                }
             }
             EffectKind::Flash => {
                 let alpha = ((1.0 - p).powf(1.8) * 0.92 * inten).clamp(0.0, 1.0);
@@ -523,16 +565,27 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
                 let freq = (1.0 + 0.18 * (inten - 1.0).max(0.0)).min(5.0);
                 let sx = (time_secs as f32 * 53.0 * freq).sin() * amp;
                 let sy = (time_secs as f32 * 67.0 * freq).cos() * amp;
-                out.zoom_factor *= (1.08 + 0.045 * inten).clamp(1.08, 4.0);
+                let z_mul = (1.08 + 0.045 * inten).clamp(1.08, 4.0);
+                out.zoom_factor *= z_mul;
                 out.shake_offset_norm.0 += sx;
                 out.shake_offset_norm.1 += sy;
+                if !fx.main_clip_only {
+                    out.post_zoom_factor *= z_mul;
+                    out.post_shake_offset_norm.0 += sx;
+                    out.post_shake_offset_norm.1 += sy;
+                }
             }
             EffectKind::Bounce => {
                 let amp = (0.08 * inten).min(0.48);
                 let freq = (1.0 + 0.22 * (inten - 1.0).max(0.0)).min(6.0);
                 let by = -(time_secs as f32 * 8.0 * freq).sin().abs() * amp;
-                out.zoom_factor *= (1.06 + 0.06 * inten).clamp(1.06, 3.5);
+                let z_mul = (1.06 + 0.06 * inten).clamp(1.06, 3.5);
+                out.zoom_factor *= z_mul;
                 out.shake_offset_norm.1 += by;
+                if !fx.main_clip_only {
+                    out.post_zoom_factor *= z_mul;
+                    out.post_shake_offset_norm.1 += by;
+                }
             }
             EffectKind::Vignette => {
                 out.vignette_alpha = (out.vignette_alpha + 0.45 * inten).clamp(0.0, 0.98);
@@ -637,7 +690,9 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
                     kind: PixelEffectOpKind::LostMedia {
                         strength: ls,
                         scanlines: fx.lost_media_scanlines,
-                        artifacts: fx.lost_media_artifacts,
+                        tracking_bar: fx.lost_media_tracking_bar,
+                        bottom_bar: fx.lost_media_bottom_bar,
+                        glitch_lines: fx.lost_media_glitch_lines,
                         noise: fx.lost_media_noise,
                     },
                     region: None,
@@ -971,13 +1026,16 @@ fn apply_single_pixel_op(
         PixelEffectOpKind::LostMedia {
             strength,
             scanlines,
-            artifacts,
+            tracking_bar,
+            bottom_bar,
+            glitch_lines,
             noise,
         } => {
-            // Authentic VHS / degraded archival tape:
+            // Authentic VHS / degraded archival tape with independently toggleable components:
             // - Base: color-under chroma bleed, soft horizontal smear, faded desaturated warm tint & lifted blacks
-            // - `artifacts`: bottom head-switching skew+static band, top-edge flagging, timebase line wobble,
-            //   rolling tracking error tear, and random horizontal white/black tape oxide dropout streaks!
+            // - `tracking_bar`: rolling horizontal tracking tear/line scrolling down the screen
+            // - `bottom_bar`: bottom VHS head-switching skew & static noise bar
+            // - `glitch_lines`: random flashing horizontal white/black tape dropout streaks + subtle top flagging/wobble
             // - `noise`: independent luminance snow + multicolored VHS chroma noise speckles
             // - `scanlines`: CRT / interlace horizontal scanlines
             let ls = strength.clamp(0.01, 100.0);
@@ -1004,30 +1062,29 @@ fn apply_single_pixel_op(
                 let mut in_head_switch = false;
                 let dist_tear = (y as isize - tear_y).abs();
 
-                if artifacts {
-                    // 1) Bottom head-switching skew & static band (classic un-overscanned VHS capture)
-                    if y + head_switch_h >= height {
-                        in_head_switch = true;
-                        let depth = (y + head_switch_h - height + 1) as i32;
-                        line_shift += depth * (4 + (ls * 2.0).round() as i32).min(24)
-                            * if (y + frame_seed as usize) % 2 == 0 { 1 } else { -1 };
-                    }
-                    // 2) Top-edge VHS flagging pull
+                if bottom_bar && y + head_switch_h >= height {
+                    // 1) Bottom head-switching skew & static bar (classic un-overscanned VHS capture)
+                    in_head_switch = true;
+                    let depth = (y + head_switch_h - height + 1) as i32;
+                    line_shift += depth * (4 + (ls * 2.0).round() as i32).min(24)
+                        * if (y + frame_seed as usize) % 2 == 0 { 1 } else { -1 };
+                }
+                if glitch_lines {
+                    // 2) Top-edge VHS flagging pull + subtle timebase horizontal line wobble
                     if y < flag_h {
                         let t_flag = (flag_h - y) as f32 / flag_h as f32;
                         let flag_pull = (t_flag * t_flag * (6.0 * ls.sqrt()).min(36.0)).round() as i32;
                         line_shift += flag_pull;
                     }
-                    // 3) Subtle timebase horizontal line wobble
                     let tb = ((y as f32 * 0.19 + frame_seed as f32 * 0.7).sin()
                         * (1.5 * ls.sqrt()).min(14.0))
                     .round() as i32;
                     line_shift += tb;
-                    // 4) Rolling tracking error band
-                    if dist_tear < tear_half {
-                        line_shift += ((tear_half - dist_tear) as i32)
-                            * (if y % 2 == 0 { jitter_mult } else { -jitter_mult });
-                    }
+                }
+                if tracking_bar && dist_tear < tear_half {
+                    // 3) Rolling tracking error line/bar scrolling down the screen
+                    line_shift += ((tear_half - dist_tear) as i32)
+                        * (if y % 2 == 0 { jitter_mult } else { -jitter_mult });
                 }
 
                 let scan = if scanlines && y % 3 == 0 {
@@ -1061,18 +1118,17 @@ fn apply_single_pixel_op(
                         ng += luma_n - (cr_n + cb_n) * 0.25;
                         nb += luma_n + cb_n;
                     }
-                    if artifacts {
-                        if in_head_switch {
-                            let hs_n = ((((rng >> 16) & 0xFF) as f32 / 127.5) - 1.0) * (75.0 * ls.sqrt()).min(220.0);
-                            nr += hs_n;
-                            ng += hs_n;
-                            nb += hs_n;
-                        } else if dist_tear < (tear_half / 2).max(2) && ((rng >> 16) & 7) == 0 {
-                            let spark = (95.0 * ls.sqrt()).min(255.0);
-                            nr += spark;
-                            ng += spark;
-                            nb += spark;
-                        }
+                    if in_head_switch {
+                        let hs_n = ((((rng >> 16) & 0xFF) as f32 / 127.5) - 1.0) * (75.0 * ls.sqrt()).min(220.0);
+                        nr += hs_n;
+                        ng += hs_n;
+                        nb += hs_n;
+                    }
+                    if tracking_bar && dist_tear < (tear_half / 2).max(2) && ((rng >> 16) & 7) == 0 {
+                        let spark = (95.0 * ls.sqrt()).min(255.0);
+                        nr += spark;
+                        ng += spark;
+                        nb += spark;
                     }
                     buf[o] = (nr * scan).clamp(0.0, 255.0) as u8;
                     buf[o + 1] = (ng * scan).clamp(0.0, 255.0) as u8;
@@ -1080,9 +1136,8 @@ fn apply_single_pixel_op(
                 }
             }
 
-            // 5) Random horizontal VHS tape dropout streaks (bright white & dark black oxide flakes)
-            //    + occasional horizontal glitch blocks when `artifacts == true`
-            if artifacts && width >= 16 && height >= 8 {
+            // 4) Random horizontal VHS tape dropout / glitch lines (bright white & dark black oxide flakes)
+            if glitch_lines && width >= 16 && height >= 8 {
                 let mut drng = frame_seed.wrapping_mul(2654435761).wrapping_add(97);
                 let n_dropouts = (6.0 * ls.sqrt()).round().clamp(3.0, 64.0) as usize;
                 for _ in 0..n_dropouts {
@@ -1692,8 +1747,8 @@ fn compile_single_post_composite_filter(
             let mut post_stages: Vec<String> = Vec::new();
             let mut post_in = format!("[{tag}base]");
 
-            // Authentic VHS artifacts: bottom head-switching skew+static band + random flashing tape dropouts
-            if fx.lost_media_artifacts {
+            // 1) Bottom VHS head-switching skew & static bar (independent toggle)
+            if fx.lost_media_bottom_bar {
                 let hs_h = (((oh as f64) * 0.045).round() as u32).clamp(4, (oh / 4).max(4));
                 let hs_scroll = (0.025 * ls.sqrt()).clamp(0.01, 0.25);
                 let hs_noise = (68.0 * ls.sqrt()).round().clamp(25.0, 100.0) as u32;
@@ -1701,8 +1756,22 @@ fn compile_single_post_composite_filter(
                     "{post_in}split[{tag}hb][{tag}hf];[{tag}hf]crop=w=iw:h={hs_h}:x=0:y=ih-{hs_h},noise=alls={hs_noise}:allf=t+u,scroll=horizontal={hs_scroll:.4}[{tag}hs];[{tag}hb][{tag}hs]overlay=x=0:y=H-{hs_h}:format=auto[{tag}art0]"
                 ));
                 post_in = format!("[{tag}art0]");
+            }
 
-                // Deterministic pseudo-random flashing white/black tape dropout streaks & tracking bar
+            // 2) Rolling tracking tear/line scrolling down the screen (independent toggle)
+            if fx.lost_media_tracking_bar {
+                let tb_h = (10.0 + 4.0 * (ls - 1.0).max(0.0)).round().clamp(6.0, (oh / 3).max(6) as f64) as u32;
+                let tb_scroll = (0.035 * ls.sqrt()).clamp(0.012, 0.28);
+                let tb_noise = (60.0 * ls.sqrt()).round().clamp(22.0, 100.0) as u32;
+                let tb_y_crop = (oh / 2).saturating_sub(tb_h / 2);
+                post_stages.push(format!(
+                    "{post_in}split[{tag}tb][{tag}tf];[{tag}tf]crop=w=iw:h={tb_h}:x=0:y={tb_y_crop},noise=alls={tb_noise}:allf=t+u,scroll=horizontal={tb_scroll:.4},eq=brightness=0.10[{tag}ts];[{tag}tb][{tag}ts]overlay=x=0:y='mod(n*13,H)':format=auto[{tag}trk]"
+                ));
+                post_in = format!("[{tag}trk]");
+            }
+
+            // 3) Random flashing white/black horizontal VHS glitch / dropout lines (independent toggle)
+            if fx.lost_media_glitch_lines {
                 let mut drop_filters: Vec<String> = Vec::new();
                 let n_streaks = (8.0 * ls.sqrt()).round().clamp(4.0, 18.0) as usize;
                 let mut seed: u32 = (fx.id as u32).wrapping_mul(2654435761).wrapping_add(17);
@@ -2119,19 +2188,46 @@ mod tests {
         let afx_lm_5 = compile_effects_audio_filter(&[lm_hi], 0.0, 4.0, 1.0, "[a]", "[b]").unwrap();
         assert_ne!(afx_lm_1, afx_lm_5, "Lost Media audio FX must scale with strength");
 
-        // 2) Lost Media toggles (Scanlines, Video Artifacts, Random Noise) each toggle distinct behavior
+        // 2) Lost Media toggles (Scanlines, Rolling Line, Bottom Noise Bar, Glitch Lines, Random Noise)
+        //    each independently toggle distinct behavior in both preview and FFmpeg export!
         let mut lm_clean = lm.clone();
         lm_clean.lost_media_scanlines = false;
-        lm_clean.lost_media_artifacts = false;
+        lm_clean.lost_media_tracking_bar = false;
+        lm_clean.lost_media_bottom_bar = false;
+        lm_clean.lost_media_glitch_lines = false;
         lm_clean.lost_media_noise = false;
         let out_lm_clean = apply_pixel_effects_preview(&img, w, h, &evaluate_effects_preview(&[lm_clean.clone()], 1.0));
         let out_lm_full = apply_pixel_effects_preview(&img, w, h, &evaluate_effects_preview(&[lm.clone()], 1.0));
         assert_ne!(out_lm_clean, out_lm_full, "Disabling Lost Media toggles must change output");
-        let f_clean = compile_post_composite_effects_ffmpeg_filters(&[lm_clean], 0.0, 4.0, 1.0, 320, 180);
+        let f_clean = compile_post_composite_effects_ffmpeg_filters(&[lm_clean.clone()], 0.0, 4.0, 1.0, 320, 180);
         let f_full = compile_post_composite_effects_ffmpeg_filters(&[lm], 0.0, 4.0, 1.0, 320, 180);
         assert!(!f_clean[0].contains("drawgrid="), "scanlines=false must omit drawgrid");
-        assert!(!f_clean[0].contains("drawbox="), "artifacts=false must omit dropout drawboxes");
-        assert!(!f_clean[0].contains("noise="), "noise=false must omit tape noise");
-        assert!(f_full[0].contains("drawgrid=") && f_full[0].contains("drawbox=") && f_full[0].contains("noise="));
+        assert!(!f_clean[0].contains("drawbox="), "glitch_lines=false must omit dropout drawboxes");
+        assert!(!f_clean[0].contains("noise="), "all noise/bars=false must omit noise filters");
+        assert!(!f_clean[0].contains("mod(n*13,H)"), "tracking_bar=false must omit rolling tracking bar");
+        assert!(!f_clean[0].contains("y=H-"), "bottom_bar=false must omit bottom noise bar");
+        assert!(
+            f_full[0].contains("drawgrid=")
+                && f_full[0].contains("drawbox=")
+                && f_full[0].contains("mod(n*13,H)")
+                && f_full[0].contains("y=H-")
+                && f_full[0].contains("noise=")
+        );
+
+        // Verify each individual artifact toggle works standalone
+        let mut lm_trk = lm_clean.clone();
+        lm_trk.lost_media_tracking_bar = true;
+        let f_trk = compile_post_composite_effects_ffmpeg_filters(&[lm_trk], 0.0, 4.0, 1.0, 320, 180);
+        assert!(f_trk[0].contains("mod(n*13,H)") && !f_trk[0].contains("y=H-") && !f_trk[0].contains("drawbox="));
+
+        let mut lm_bot = lm_clean.clone();
+        lm_bot.lost_media_bottom_bar = true;
+        let f_bot = compile_post_composite_effects_ffmpeg_filters(&[lm_bot], 0.0, 4.0, 1.0, 320, 180);
+        assert!(f_bot[0].contains("y=H-") && !f_bot[0].contains("mod(n*13,H)") && !f_bot[0].contains("drawbox="));
+
+        let mut lm_gl = lm_clean.clone();
+        lm_gl.lost_media_glitch_lines = true;
+        let f_gl = compile_post_composite_effects_ffmpeg_filters(&[lm_gl], 0.0, 4.0, 1.0, 320, 180);
+        assert!(f_gl[0].contains("drawbox=") && !f_gl[0].contains("mod(n*13,H)") && !f_gl[0].contains("y=H-"));
     }
 }
