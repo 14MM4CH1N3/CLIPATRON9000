@@ -42,6 +42,8 @@ const FONT_CYBERWAVE_2000: &[u8] = include_bytes!("../assets/fonts/Cyberwave2000
 const FONT_KRAMERIZED: &[u8] = include_bytes!("../assets/fonts/Kramerized.otf");
 const FONT_MANGO_SCRIBBLE: &[u8] = include_bytes!("../assets/fonts/MangoScribble.otf");
 const FONT_FACON: &[u8] = include_bytes!("../assets/fonts/Facon.ttf");
+const FONT_LA_MULANA: &[u8] = include_bytes!("../assets/fonts/La_Mulana.ttf");
+const FONT_EGYPTIAN_HIEROGLYPHS: &[u8] = crate::theme::FONT_NOTO_EGYPTIAN_HIEROGLYPHS;
 const FONT_OPENMOJI_BLACK: &[u8] = include_bytes!("../assets/fonts/OpenMoji-black-glyf.ttf");
 const NOTO_3D_EMOJI_PACK: &[u8] = include_bytes!("../assets/fonts/noto-3d-emoji.pack");
 const NOTO_COLOR_2D_PACK: &[u8] = include_bytes!("../assets/fonts/noto-color-2d.pack");
@@ -326,14 +328,70 @@ fn resolve_glyph_for_char_with_emoji_style<'a>(
     resolve_glyph_for_char(primary, ch)
 }
 
+fn ascii_to_egyptian_hieroglyph(ch: char) -> Option<char> {
+    match ch.to_ascii_uppercase() {
+        'A' => Some('\u{1313F}'), // 𓄿 Egyptian vulture
+        'B' => Some('\u{130C0}'), // 𓃀 Foot
+        'C' => Some('\u{133A1}'), // 𓎡 Basket with handle
+        'D' => Some('\u{130A7}'), // 𓂧 Hand
+        'E' => Some('\u{131CB}'), // 𓇋 Flowering reed
+        'F' => Some('\u{13191}'), // 𓆑 Horned viper
+        'G' => Some('\u{133BC}'), // 𓎼 Jar stand
+        'H' => Some('\u{13254}'), // 𓉔 Reed shelter
+        'I' => Some('\u{131CC}'), // 𓇌 Two reeds
+        'J' => Some('\u{13193}'), // 𓆓 Cobra
+        'K' => Some('\u{133A1}'), // 𓎡 Basket with handle
+        'L' => Some('\u{130ED}'), // 𓃭 Recumbent lion
+        'M' => Some('\u{13153}'), // 𓅓 Owl
+        'N' => Some('\u{13216}'), // 𓈖 Water ripple
+        'O' => Some('\u{1336F}'), // 𓍯 Lasso
+        'P' => Some('\u{132AA}'), // 𓊪 Stool
+        'Q' => Some('\u{1320E}'), // 𓈎 Hill slope
+        'R' => Some('\u{1308B}'), // 𓂋 Mouth
+        'S' => Some('\u{132F4}'), // 𓋴 Folded cloth
+        'T' => Some('\u{133CF}'), // 𓏏 Bread loaf
+        'U' => Some('\u{13171}'), // 𓅱 Quail chick
+        'V' => Some('\u{13191}'), // 𓆑 Horned viper
+        'W' => Some('\u{13171}'), // 𓅱 Quail chick
+        'X' => Some('\u{1340D}'), // 𓐍 Placenta / sieve
+        'Y' => Some('\u{131CC}'), // 𓇌 Two reeds
+        'Z' => Some('\u{13283}'), // 𓊃 Door bolt
+        '0' => Some('\u{131F3}'), // 𓇳 Sun disk
+        '1' => Some('\u{133FA}'), // 𓏺 One stroke
+        '2' => Some('\u{133FB}'), // 𓏻 Two strokes
+        '3' => Some('\u{133FC}'), // 𓏼 Three strokes
+        '4' => Some('\u{133FD}'), // 𓏽 Four strokes
+        '5' => Some('\u{133FE}'), // 𓏾 Five strokes
+        '6' => Some('\u{133FF}'), // 𓏿 Six strokes
+        '7' => Some('\u{13400}'), // 𓐀 Seven strokes
+        '8' => Some('\u{13401}'), // 𓐁 Eight strokes
+        '9' => Some('\u{13402}'), // 𓐂 Nine strokes
+        '!' => Some('\u{132F9}'), // 𓋹 Ankh
+        '?' => Some('\u{13080}'), // 𓂀 Eye of Horus
+        _ => None,
+    }
+}
+
 fn resolve_glyph_for_char<'a>(primary: &'a FontVec, ch: char) -> (&'a FontVec, GlyphId) {
+    // When the user explicitly selects Egyptian Hieroglyphs, automatically transliterate
+    // ASCII letters & digits into authentic Egyptian hieroglyphs while preserving real
+    // Unicode hieroglyphs (U+13000..U+1342F) verbatim.
+    if ch.is_ascii() && primary.glyph_id('\u{13080}') != GlyphId(0) {
+        if let Some(hch) = ascii_to_egyptian_hieroglyph(ch) {
+            let hgid = primary.glyph_id(hch);
+            if hgid != GlyphId(0) {
+                return (primary, hgid);
+            }
+        }
+    }
     let gid = primary.glyph_id(ch);
     if gid != GlyphId(0) {
         return (primary, gid);
     }
     // Walk our complete embedded multilingual, symbol, math, and emoji fallback chain
     // (Latin/Cyrillic/Greek/Vietnamese, Symbols 1+2, Math, CJK, Korean, Arabic, Hebrew,
-    // Indic, SE Asian, Georgian, Armenian, Ethiopic, Emoji) so no character ever renders as tofu.
+    // Indic, SE Asian, Georgian, Armenian, Ethiopic, Egyptian Hieroglyphs, Emoji) so no
+    // character ever renders as tofu.
     for fb in multilingual_fallback_fonts() {
         let fgid = fb.glyph_id(ch);
         if fgid != GlyphId(0) {
@@ -390,10 +448,12 @@ pub enum BuiltinFont {
     Kramerized,
     MangoScribble,
     Facon,
+    LaMulana,
+    EgyptianHieroglyphs,
 }
 
 impl BuiltinFont {
-    pub const ALL: [BuiltinFont; 27] = [
+    pub const ALL: [BuiltinFont; 29] = [
         BuiltinFont::CondensedBold,
         BuiltinFont::ImpactBlack,
         BuiltinFont::ModernBold,
@@ -412,6 +472,8 @@ impl BuiltinFont {
         BuiltinFont::Kramerized,
         BuiltinFont::MangoScribble,
         BuiltinFont::Facon,
+        BuiltinFont::LaMulana,
+        BuiltinFont::EgyptianHieroglyphs,
         BuiltinFont::Creepster,
         BuiltinFont::RubikGlitch,
         BuiltinFont::Nosifer,
@@ -443,6 +505,8 @@ impl BuiltinFont {
             BuiltinFont::Kramerized => "Kramerized (Wacky Cartoon)",
             BuiltinFont::MangoScribble => "Mango Scribble (Doodle)",
             BuiltinFont::Facon => "Facon (Sliced Speed)",
+            BuiltinFont::LaMulana => "La-Mulana (Ancient Runes)",
+            BuiltinFont::EgyptianHieroglyphs => "Egyptian Hieroglyphs",
             BuiltinFont::Creepster => "Creepster (Horror)",
             BuiltinFont::RubikGlitch => "Rubik Glitch",
             BuiltinFont::Nosifer => "Nosifer (Dripping)",
@@ -475,6 +539,8 @@ impl BuiltinFont {
             BuiltinFont::Kramerized => FONT_KRAMERIZED,
             BuiltinFont::MangoScribble => FONT_MANGO_SCRIBBLE,
             BuiltinFont::Facon => FONT_FACON,
+            BuiltinFont::LaMulana => FONT_LA_MULANA,
+            BuiltinFont::EgyptianHieroglyphs => FONT_EGYPTIAN_HIEROGLYPHS,
             BuiltinFont::Creepster => FONT_CREEPSTER,
             BuiltinFont::RubikGlitch => FONT_RUBIK_GLITCH,
             BuiltinFont::Nosifer => FONT_NOSIFER,
@@ -5537,7 +5603,7 @@ mod tests {
     #[test]
     fn v2_wild_fonts_emoji_styles_banner_positions_and_outline_emojis() {
         // Every embedded built-in font must parse cleanly with FontVec and render Latin outlines
-        assert_eq!(BuiltinFont::ALL.len(), 27);
+        assert_eq!(BuiltinFont::ALL.len(), 29);
         for bf in BuiltinFont::ALL {
             let fv = FontVec::try_from_vec(bf.bytes().to_vec()).unwrap_or_else(|e| {
                 panic!("Failed to load built-in font {}: {e}", bf.label())
@@ -5770,5 +5836,51 @@ mod tests {
             bright_text_px > 200,
             "Demotivational poster bottom area should render visible Title + Subtitle pixels (got {bright_text_px})"
         );
+    }
+
+    #[test]
+    fn la_mulana_and_egyptian_hieroglyphs_fonts_load_and_render_outlines() {
+        // 1) La-Mulana font loads and resolves ASCII letters with real vector outlines
+        let la_font = load_font_choice(&FontChoice::Builtin(BuiltinFont::LaMulana))
+            .expect("La-Mulana font must load");
+        for ch in "LA MULANA 0123".chars().filter(|c| !c.is_whitespace()) {
+            let (rf, gid) = resolve_glyph_for_char(&la_font, ch);
+            assert_ne!(gid, GlyphId(0), "La-Mulana missing glyph for {ch:?}");
+            assert!(
+                rf.outline_glyph(gid.with_scale(32.0)).is_some(),
+                "La-Mulana glyph {ch:?} must have an outline"
+            );
+        }
+
+        // 2) Egyptian Hieroglyphs font transliterates ASCII A-Z/0-9/!? into real hieroglyphs AND renders Unicode hieroglyphs
+        let h_font = load_font_choice(&FontChoice::Builtin(BuiltinFont::EgyptianHieroglyphs))
+            .expect("Egyptian Hieroglyphs font must load");
+        for ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!?𓀀𓂀𓋹".chars() {
+            let (rf, gid) = resolve_glyph_for_char(&h_font, ch);
+            assert_ne!(gid, GlyphId(0), "Hieroglyphs missing glyph for {ch:?}");
+            assert!(
+                rf.outline_glyph(gid.with_scale(32.0)).is_some(),
+                "Hieroglyphs glyph {ch:?} must have an outline"
+            );
+            if ch.is_ascii_alphanumeric() {
+                let raw_ascii_gid = h_font.glyph_id(ch);
+                assert_ne!(
+                    gid, raw_ascii_gid,
+                    "Egyptian Hieroglyphs font should map ASCII {ch:?} to a hieroglyph glyph, not plain Latin"
+                );
+            }
+        }
+
+        // 3) Unicode hieroglyphs pasted into any other font (e.g. ImpactBlack) resolve via fallback with zero tofu
+        let impact = load_font_choice(&FontChoice::Builtin(BuiltinFont::ImpactBlack))
+            .expect("ImpactBlack font must load");
+        for ch in ['𓀀', '𓂀', '𓋹', '𓅓'] {
+            let (rf, gid) = resolve_glyph_for_char(&impact, ch);
+            assert_ne!(gid, GlyphId(0), "Fallback missing hieroglyph {ch:?}");
+            assert!(
+                rf.outline_glyph(gid.with_scale(32.0)).is_some(),
+                "Fallback hieroglyph {ch:?} must have an outline"
+            );
+        }
     }
 }

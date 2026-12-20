@@ -425,6 +425,8 @@ pub const FONT_PADAUK_MYANMAR: &[u8] = include_bytes!("../assets/fonts/Padauk-Re
 pub const FONT_NOTO_GEORGIAN: &[u8] = include_bytes!("../assets/fonts/NotoSansGeorgian-Regular.ttf");
 pub const FONT_NOTO_ARMENIAN: &[u8] = include_bytes!("../assets/fonts/NotoSansArmenian-Regular.ttf");
 pub const FONT_NOTO_ETHIOPIC: &[u8] = include_bytes!("../assets/fonts/NotoSansEthiopic-Regular.ttf");
+pub const FONT_NOTO_EGYPTIAN_HIEROGLYPHS: &[u8] =
+    include_bytes!("../assets/fonts/NotoSansEgyptianHieroglyphs-Regular.ttf");
 pub const FONT_NOTO_EMOJI: &[u8] = include_bytes!("../assets/fonts/NotoEmoji-Regular.ttf");
 
 /// Complete ordered multilingual, symbol, math, and emoji fallback font chain shared by both
@@ -455,6 +457,7 @@ pub const MULTILINGUAL_FALLBACK_FONTS: &[(&str, &[u8])] = &[
     ("noto_georgian", FONT_NOTO_GEORGIAN),
     ("noto_armenian", FONT_NOTO_ARMENIAN),
     ("noto_ethiopic", FONT_NOTO_ETHIOPIC),
+    ("noto_egyptian_hieroglyphs", FONT_NOTO_EGYPTIAN_HIEROGLYPHS),
     ("noto_emoji", FONT_NOTO_EMOJI),
 ];
 
@@ -905,8 +908,8 @@ mod tests {
             'م', 'ر', 'ש', 'ל',
             // South & Southeast Asia: Devanagari, Bengali, Thai, Tamil, Telugu, Kannada, Gujarati, Gurmukhi, Oriya, Malayalam, Sinhala, Khmer, Lao, Myanmar
             'न', 'ব', 'ส', 'த', 'త', 'ಕ', 'ગ', 'ਪ', 'ଓ', 'മ', 'ස', 'ក', 'ສ', 'မ',
-            // Caucasus & Africa: Georgian, Armenian, Ethiopic
-            'ა', 'Ա', 'ሰ',
+            // Caucasus, Africa & Ancient Scripts: Georgian, Armenian, Ethiopic, Egyptian Hieroglyphs
+            'ა', 'Ա', 'ሰ', '𓀀', '𓂀', '𓋹',
         ];
         for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
             let names = defs

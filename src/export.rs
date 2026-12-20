@@ -2916,6 +2916,7 @@ fn build_ffmpeg_command(
         f.enabled
             && f.kind == crate::effects::EffectKind::Phonk
             && f.effective_phonk_pulse_mode() == crate::effects::PhonkPulseMode::AudioBeatSync
+            && f.phonk_custom_beats.is_none()
             && f.end_secs > f.start_secs + 0.005
     });
     let phonk_beat_times: Vec<f64> = if needs_phonk_audio_beats {

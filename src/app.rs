@@ -7,9 +7,9 @@ use std::thread;
 use std::time::Instant;
 
 use eframe::egui::{
-    self, Align, Align2, Color32, ColorImage, CornerRadius, Frame, Id, Key, Layout, Margin,
-    Modifiers, ProgressBar, RichText, ScrollArea, Sense, Stroke, TextureHandle, TextureOptions,
-    Vec2,
+    self, pos2, Align, Align2, Color32, ColorImage, CornerRadius, FontId, Frame, Id, Key, Layout,
+    Margin, Modifiers, PointerButton, ProgressBar, Rect, RichText, ScrollArea, Sense, Stroke,
+    TextureHandle, TextureOptions, Vec2,
 };
 use tempfile::TempDir;
 
@@ -34,7 +34,8 @@ use crate::combine::{
 };
 use crate::effects::{
     analyze_timeline_beat_envelope, apply_pixel_effects_preview, collect_timeline_beat_sources,
-    evaluate_effects_preview_with_beats, BeatEnvelope, EffectKind, PhonkPulseMode, VideoEffect,
+    default_130_bpm_beats, evaluate_effects_preview_with_beats, BeatEnvelope, EffectKind,
+    PhonkPulseMode, VideoEffect,
 };
 use crate::image_export::{
     start_still_image_export, StillImageAdvancedSettings, StillImageExportRequest, StillImageFormat,
@@ -843,10 +844,12 @@ pub struct ClipatronApp {
     kdenlive_left_tab: KdenliveLeftTab,
     kdenlive_tool: KdenliveTimelineTool,
 
-    // Cached timeline audio beat envelope for Phonk "Audio Beat Sync" mode
+    // Cached timeline audio beat envelope for Phonk "Audio Beat Sync" mode & Beat Editor popup
     phonk_beat_envelope_key: u64,
     phonk_beat_envelope: Option<std::sync::Arc<BeatEnvelope>>,
     phonk_beat_rx: Option<(u64, mpsc::Receiver<BeatEnvelope>)>,
+    phonk_beat_editor_effect_id: Option<u64>,
+    phonk_beat_editor_dragging_idx: Option<usize>,
 
     // Combine GIFs / Images mode state
     combine_items: Vec<CombineItem>,
@@ -1171,6 +1174,8 @@ impl ClipatronApp {
             phonk_beat_envelope_key: 0,
             phonk_beat_envelope: None,
             phonk_beat_rx: None,
+            phonk_beat_editor_effect_id: None,
+            phonk_beat_editor_dragging_idx: None,
             combine_items: Vec::new(),
             combine_next_id: 1,
             combine_selected_id: None,
@@ -3863,18 +3868,20 @@ impl ClipatronApp {
             }
         }
 
-        let needs_beats = self.effects.iter().any(|f| {
-            f.enabled
-                && f.kind == EffectKind::Phonk
-                && f.effective_phonk_pulse_mode() == PhonkPulseMode::AudioBeatSync
-        }) || self.overlays.iter().any(|ov| {
-            ov.enabled
-                && ov.item_effects.iter().any(|f| {
-                    f.enabled
-                        && f.kind == EffectKind::Phonk
-                        && f.effective_phonk_pulse_mode() == PhonkPulseMode::AudioBeatSync
-                })
-        });
+        let needs_beats = self.phonk_beat_editor_effect_id.is_some()
+            || self.effects.iter().any(|f| {
+                f.enabled
+                    && f.kind == EffectKind::Phonk
+                    && f.effective_phonk_pulse_mode() == PhonkPulseMode::AudioBeatSync
+            })
+            || self.overlays.iter().any(|ov| {
+                ov.enabled
+                    && ov.item_effects.iter().any(|f| {
+                        f.enabled
+                            && f.kind == EffectKind::Phonk
+                            && f.effective_phonk_pulse_mode() == PhonkPulseMode::AudioBeatSync
+                    })
+            });
         if !needs_beats || !self.player.has_media() {
             return;
         }
@@ -9733,7 +9740,14 @@ impl ClipatronApp {
                                         fx.phonk_pulse = m != PhonkPulseMode::Off;
                                     }
                                 }
-                                if cur_mode == PhonkPulseMode::AudioBeatSync {
+                                if let Some(custom) = &fx.phonk_custom_beats {
+                                    ui.label(
+                                        RichText::new(format!("{} custom beats", custom.len()))
+                                            .monospace()
+                                            .size(10.0)
+                                            .color(theme::amber()),
+                                    );
+                                } else if cur_mode == PhonkPulseMode::AudioBeatSync {
                                     let status = if self.phonk_beat_rx.is_some() {
                                         "Analyzing beats...".to_string()
                                     } else if let Some(env) = &self.phonk_beat_envelope {
@@ -9749,6 +9763,68 @@ impl ClipatronApp {
                                     );
                                 }
                             });
+                            if fx.effective_phonk_pulse_mode() != PhonkPulseMode::Off {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("Beat Bump:")
+                                            .size(11.0)
+                                            .color(theme::text_secondary()),
+                                    );
+                                    let mut bump_pct = fx.phonk_bump_strength * 100.0;
+                                    ui.spacing_mut().slider_width = 115.0;
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut bump_pct, 0.0..=300.0)
+                                                .clamping(egui::SliderClamping::Never)
+                                                .suffix("%")
+                                                .max_decimals(0),
+                                        )
+                                        .on_hover_text(
+                                            "Beat Bump Strength (independent of overall Phonk filter strength; double-click to type any value up to 1000%)",
+                                        )
+                                        .changed()
+                                    {
+                                        fx.phonk_bump_strength =
+                                            (bump_pct / 100.0).clamp(0.0, 10.0);
+                                    }
+                                    let editor_open =
+                                        self.phonk_beat_editor_effect_id == Some(fx.id);
+                                    let edit_btn = ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(if fx.phonk_custom_beats.is_some() {
+                                                    "Edit Beats (Custom)"
+                                                } else {
+                                                    "Edit Beats..."
+                                                })
+                                                .size(10.5)
+                                                .strong()
+                                                .color(if editor_open {
+                                                    Color32::WHITE
+                                                } else {
+                                                    theme::cyan_bright()
+                                                }),
+                                            )
+                                            .fill(if editor_open {
+                                                theme::cyan_fill()
+                                            } else {
+                                                theme::cyan_dim_bg()
+                                            })
+                                            .stroke(Stroke::new(1.0_f32, theme::cyan())),
+                                        )
+                                        .on_hover_text(
+                                            "Open the audio waveform Beat Bump Editor to add, drag, or remove beat bumps manually",
+                                        );
+                                    if edit_btn.clicked() {
+                                        if editor_open {
+                                            self.phonk_beat_editor_effect_id = None;
+                                        } else {
+                                            self.phonk_beat_editor_effect_id = Some(fx.id);
+                                            self.phonk_beat_editor_dragging_idx = None;
+                                        }
+                                    }
+                                });
+                            }
                             ui.horizontal_wrapped(|ui| {
                                 ui.checkbox(&mut fx.phonk_grain, "Grain & Vignette")
                                     .on_hover_text("Toggle gritty drift-phonk grain and moody dark vignette");
@@ -18847,7 +18923,15 @@ impl ClipatronApp {
                         let mut next_subtitle = current_seg_sub;
                         let multi_clip = self.segments.len() > 1;
 
-                        ui.horizontal_wrapped(|ui| {
+                        let avail_row_w = ui.available_width();
+                        let vol_cluster_w = 160.0_f32;
+                        let left_cluster_w = (avail_row_w - vol_cluster_w - 8.0).max(180.0);
+                        ui.horizontal(|ui| {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(left_cluster_w, 28.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.horizontal_wrapped(|ui| {
                             if ui
                                 .add_enabled(
                                     has_media,
@@ -19156,37 +19240,41 @@ impl ClipatronApp {
                                     }
                                 }
                             }
+                                    });
+                                },
+                            );
 
-                            ui.separator();
-
-                            let mute_label =
-                                if self.player.is_muted() || self.player.volume() == 0.0 {
-                                    "Unmute"
-                                } else {
-                                    "Mute"
-                                };
-                            if ui
-                                .add(
-                                    egui::Button::new(mute_label)
-                                        .min_size(Vec2::new(56.0, 26.0)),
-                                )
-                                .on_hover_text("Mute / Unmute (M)")
-                                .clicked()
-                            {
-                                self.player.toggle_mute();
-                            }
-                            let mut vol = self.player.volume() * 100.0;
-                            ui.spacing_mut().slider_width = 86.0;
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut vol, 0.0..=100.0)
-                                        .show_value(false),
-                                )
-                                .on_hover_text(format!("Volume: {:.0}%", vol))
-                                .changed()
-                            {
-                                self.player.set_volume(vol / 100.0);
-                            }
+                            // Right-aligned Mute button + Volume slider
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let mut vol = self.player.volume() * 100.0;
+                                ui.spacing_mut().slider_width = 86.0;
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut vol, 0.0..=100.0)
+                                            .show_value(false),
+                                    )
+                                    .on_hover_text(format!("Volume: {:.0}%", vol))
+                                    .changed()
+                                {
+                                    self.player.set_volume(vol / 100.0);
+                                }
+                                let mute_label =
+                                    if self.player.is_muted() || self.player.volume() == 0.0 {
+                                        "Unmute"
+                                    } else {
+                                        "Mute"
+                                    };
+                                if ui
+                                    .add(
+                                        egui::Button::new(mute_label)
+                                            .min_size(Vec2::new(56.0, 26.0)),
+                                    )
+                                    .on_hover_text("Mute / Unmute (M)")
+                                    .clicked()
+                                {
+                                    self.player.toggle_mute();
+                                }
+                            });
                         });
 
                         if next_audio != current_seg_audio {
@@ -27018,6 +27106,19 @@ impl ClipatronApp {
                                                     fx.phonk_pulse = m != PhonkPulseMode::Off;
                                                 }
                                             }
+                                            if cur_mode != PhonkPulseMode::Off {
+                                                ui.label("Bump");
+                                                ui.add(
+                                                    egui::Slider::new(
+                                                        &mut fx.phonk_bump_strength,
+                                                        0.0..=3.0,
+                                                    )
+                                                    .clamping(egui::SliderClamping::Never)
+                                                    .show_value(false),
+                                                );
+                                                fx.phonk_bump_strength =
+                                                    fx.phonk_bump_strength.clamp(0.0, 10.0);
+                                            }
                                             ui.checkbox(&mut fx.phonk_grain, "Grain & Vignette");
                                             ui.checkbox(&mut fx.phonk_color_flash, "Color Flash");
                                             ui.color_edit_button_srgb(&mut fx.color);
@@ -27063,6 +27164,789 @@ impl ClipatronApp {
         }
     }
 
+    fn render_phonk_beat_editor_window(&mut self, ctx: &egui::Context) {
+        let Some(target_fx_id) = self.phonk_beat_editor_effect_id else {
+            return;
+        };
+        let Some(fx_idx) = self
+            .effects
+            .iter()
+            .position(|f| f.id == target_fx_id && f.kind == EffectKind::Phonk)
+        else {
+            self.phonk_beat_editor_effect_id = None;
+            self.phonk_beat_editor_dragging_idx = None;
+            return;
+        };
+
+        let mut open = true;
+        let mut close_clicked = false;
+        let mut toggle_play = false;
+        let mut seek_to_time: Option<f64> = None;
+        let mut need_undo = false;
+
+        let is_playing = self.player.is_playing();
+        let playhead = self.player.position_secs();
+        let beat_env = self.phonk_beat_envelope.clone();
+        let analyzing = self.phonk_beat_rx.is_some();
+
+        let fx_start = self.effects[fx_idx].start_secs;
+        let fx_end = self.effects[fx_idx].end_secs.max(fx_start + 0.1);
+        let span = (fx_end - fx_start).max(0.1);
+        let fx_color = self.effects[fx_idx].color;
+        let fx_mode = self.effects[fx_idx].effective_phonk_pulse_mode();
+
+        // Build current visible beat list (custom if present, else auto/130bpm preview)
+        let is_custom = self.effects[fx_idx].phonk_custom_beats.is_some();
+        let mut working_beats: Vec<f64> = if let Some(custom) = &self.effects[fx_idx].phonk_custom_beats {
+            custom.clone()
+        } else if fx_mode == PhonkPulseMode::AudioBeatSync {
+            beat_env
+                .as_ref()
+                .map(|env| {
+                    env.beat_times
+                        .iter()
+                        .copied()
+                        .filter(|&t| t >= fx_start - 0.01 && t <= fx_end + 0.01)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            default_130_bpm_beats(fx_start, fx_end)
+        };
+        let mut beats_mutated = false;
+        let mut reset_to_auto = false;
+        let mut bump_strength = self.effects[fx_idx].phonk_bump_strength;
+
+        egui::Window::new("Phonk Beat Bump Editor")
+            .id(egui::Id::new("phonk_beat_bump_editor_win"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(700.0)
+            .min_width(480.0)
+            .show(ctx, |ui| {
+                // Top transport + strength + quick actions bar
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(if is_playing { "Pause" } else { "Play" })
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(theme::cyan_fill())
+                            .stroke(Stroke::new(1.0_f32, theme::cyan())),
+                        )
+                        .clicked()
+                    {
+                        toggle_play = true;
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "Playhead: {:.2}s  |  Range: {:.2}s – {:.2}s",
+                            playhead, fx_start, fx_end
+                        ))
+                        .monospace()
+                        .size(11.0)
+                        .color(theme::text_secondary()),
+                    );
+                    ui.separator();
+                    ui.label(
+                        RichText::new("Bump:")
+                            .size(11.0)
+                            .color(theme::text_secondary()),
+                    );
+                    let mut bump_pct = bump_strength * 100.0;
+                    ui.spacing_mut().slider_width = 100.0;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut bump_pct, 0.0..=300.0)
+                                .clamping(egui::SliderClamping::Never)
+                                .suffix("%")
+                                .max_decimals(0),
+                        )
+                        .changed()
+                    {
+                        bump_strength = (bump_pct / 100.0).clamp(0.0, 10.0);
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .small_button("+ Beat at Playhead")
+                        .on_hover_text("Drop a beat bump marker at the current playhead time")
+                        .clicked()
+                    {
+                        let t = playhead.clamp(fx_start, fx_end);
+                        working_beats.push((t * 1000.0).round() / 1000.0);
+                        beats_mutated = true;
+                        need_undo = true;
+                    }
+                    let auto_lbl = if analyzing {
+                        "Analyzing Audio..."
+                    } else {
+                        "Auto-Detect Audio"
+                    };
+                    if ui
+                        .add_enabled(!analyzing, egui::Button::new(auto_lbl).small())
+                        .on_hover_text("Detect bass/kick hits from the audio tracks and load them as editable markers")
+                        .clicked()
+                    {
+                        if let Some(env) = &beat_env {
+                            working_beats = env
+                                .beat_times
+                                .iter()
+                                .copied()
+                                .filter(|&t| t >= fx_start - 0.01 && t <= fx_end + 0.01)
+                                .collect();
+                            beats_mutated = true;
+                            need_undo = true;
+                        }
+                    }
+                    if ui
+                        .small_button("Fill 130 BPM")
+                        .on_hover_text("Fill an even 130 BPM beat bump grid across this effect")
+                        .clicked()
+                    {
+                        working_beats = default_130_bpm_beats(fx_start, fx_end);
+                        beats_mutated = true;
+                        need_undo = true;
+                    }
+                    if ui
+                        .small_button("Clear All")
+                        .on_hover_text("Remove all beat bumps so you can place them from scratch")
+                        .clicked()
+                    {
+                        working_beats.clear();
+                        beats_mutated = true;
+                        need_undo = true;
+                    }
+                    if is_custom {
+                        if ui
+                            .small_button("Reset to Auto")
+                            .on_hover_text("Discard manual markers and return to automatic Beat Pump mode")
+                            .clicked()
+                        {
+                            reset_to_auto = true;
+                            need_undo = true;
+                        }
+                    }
+                    ui.label(
+                        RichText::new(if is_custom {
+                            format!("Mode: Manual ({} beats)", working_beats.len())
+                        } else {
+                            format!("Mode: Auto {} ({} beats)", fx_mode.label(), working_beats.len())
+                        })
+                        .monospace()
+                        .size(10.5)
+                        .color(if is_custom {
+                            theme::amber()
+                        } else {
+                            theme::emerald_bright()
+                        }),
+                    );
+                });
+
+                ui.add_space(6.0);
+
+                // Interactive Audio Waveform + Beat Marker Timeline Canvas
+                let canvas_w = ui.available_width().max(380.0);
+                let canvas_h = 148.0_f32;
+                let (rect, resp) = ui.allocate_exact_size(
+                    Vec2::new(canvas_w, canvas_h),
+                    Sense::click_and_drag(),
+                );
+                let painter = ui.painter_at(rect);
+
+                let ruler_h = 24.0_f32;
+                let ruler_rect =
+                    Rect::from_min_max(rect.min, pos2(rect.max.x, rect.min.y + ruler_h));
+                let wave_rect =
+                    Rect::from_min_max(pos2(rect.min.x, rect.min.y + ruler_h), rect.max);
+
+                // Background & ruler
+                painter.rect(
+                    rect,
+                    CornerRadius::same(5),
+                    theme::bg_well(),
+                    Stroke::new(1.0_f32, theme::border_deck()),
+                    egui::StrokeKind::Inside,
+                );
+                painter.rect_filled(
+                    ruler_rect,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+                );
+                painter.line_segment(
+                    [pos2(rect.min.x, wave_rect.min.y), pos2(rect.max.x, wave_rect.min.y)],
+                    Stroke::new(1.0_f32, theme::border_well()),
+                );
+
+                let time_to_x = |t: f64| -> f32 {
+                    let u = ((t - fx_start) / span).clamp(0.0, 1.0) as f32;
+                    rect.min.x + 8.0 + u * (rect.width() - 16.0).max(1.0)
+                };
+                let x_to_time = |x: f32| -> f64 {
+                    let u = ((x - (rect.min.x + 8.0)) / (rect.width() - 16.0).max(1.0))
+                        .clamp(0.0, 1.0) as f64;
+                    fx_start + u * span
+                };
+
+                // Time grid ticks
+                let tick_step = if span <= 2.0 {
+                    0.25
+                } else if span <= 6.0 {
+                    0.5
+                } else if span <= 20.0 {
+                    1.0
+                } else if span <= 60.0 {
+                    5.0
+                } else {
+                    10.0
+                };
+                let first_tick = (fx_start / tick_step).ceil() * tick_step;
+                let mut tk = first_tick;
+                while tk <= fx_end + 1e-4 {
+                    let tx = time_to_x(tk);
+                    painter.line_segment(
+                        [pos2(tx, wave_rect.min.y), pos2(tx, wave_rect.max.y)],
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 14)),
+                    );
+                    painter.text(
+                        pos2(tx + 2.0, ruler_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        format!("{tk:.1}s"),
+                        FontId::monospace(9.5),
+                        theme::text_muted(),
+                    );
+                    tk += tick_step;
+                }
+
+                // Draw bass/kick audio waveform bars from BeatEnvelope.rms
+                let mid_y = wave_rect.center().y;
+                painter.line_segment(
+                    [pos2(wave_rect.min.x, mid_y), pos2(wave_rect.max.x, mid_y)],
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+                );
+                if let Some(env) = &beat_env {
+                    if !env.rms.is_empty() && env.sample_rate_hz > 0.0 {
+                        let bar_cols = ((wave_rect.width() - 16.0) / 3.0).floor().max(16.0) as usize;
+                        let half_h = (wave_rect.height() * 0.44).max(8.0);
+                        let wf_col = Color32::from_rgba_unmultiplied(
+                            theme::cyan().r(),
+                            theme::cyan().g(),
+                            theme::cyan().b(),
+                            135,
+                        );
+                        let pk_col = Color32::from_rgba_unmultiplied(
+                            theme::cyan_bright().r(),
+                            theme::cyan_bright().g(),
+                            theme::cyan_bright().b(),
+                            210,
+                        );
+                        for col in 0..bar_cols {
+                            let u0 = col as f64 / bar_cols as f64;
+                            let u1 = (col + 1) as f64 / bar_cols as f64;
+                            let t0 = fx_start + u0 * span;
+                            let t1 = fx_start + u1 * span;
+                            let i0 = ((t0 * env.sample_rate_hz as f64).floor() as usize)
+                                .min(env.rms.len().saturating_sub(1));
+                            let i1 = ((t1 * env.sample_rate_hz as f64).ceil() as usize)
+                                .clamp(i0 + 1, env.rms.len());
+                            let mut amp = 0.0_f32;
+                            for &v in &env.rms[i0..i1] {
+                                amp = amp.max(v);
+                            }
+                            let h = (amp * half_h).max(1.5);
+                            let bx = wave_rect.min.x + 8.0 + (col as f32 + 0.5) * ((wave_rect.width() - 16.0) / bar_cols as f32);
+                            painter.line_segment(
+                                [pos2(bx, mid_y - h), pos2(bx, mid_y + h)],
+                                Stroke::new(2.0_f32, if amp > 0.65 { pk_col } else { wf_col }),
+                            );
+                        }
+                    } else {
+                        painter.text(
+                            wave_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "No audio energy detected — click anywhere on the track to place beat bumps",
+                            FontId::proportional(11.5),
+                            theme::text_muted(),
+                        );
+                    }
+                } else {
+                    painter.text(
+                        wave_rect.center(),
+                        Align2::CENTER_CENTER,
+                        if analyzing {
+                            "Analyzing audio waveform..."
+                        } else {
+                            "Click anywhere on the track to place beat bumps"
+                        },
+                        FontId::proportional(11.5),
+                        theme::text_muted(),
+                    );
+                }
+
+                // Hover detection for beat markers
+                let hover_pos = resp.hover_pos();
+                let mut hovered_beat_idx: Option<usize> = None;
+                if let Some(hp) = hover_pos {
+                    if wave_rect.contains(hp) || ruler_rect.contains(hp) {
+                        let mut best_dist = 9.0_f32;
+                        for (bi, &bt) in working_beats.iter().enumerate() {
+                            let bx = time_to_x(bt);
+                            let d = (hp.x - bx).abs();
+                            if d < best_dist {
+                                best_dist = d;
+                                hovered_beat_idx = Some(bi);
+                            }
+                        }
+                    }
+                }
+
+                // Interaction: scrub ruler, drag beat handle, right-click delete beat, left-click add beat
+                if resp.drag_started_by(PointerButton::Primary) {
+                    if let Some(p) = resp.interact_pointer_pos() {
+                        if ruler_rect.contains(p) {
+                            self.phonk_beat_editor_dragging_idx = None;
+                            seek_to_time = Some(x_to_time(p.x));
+                        } else if let Some(bi) = hovered_beat_idx {
+                            self.phonk_beat_editor_dragging_idx = Some(bi);
+                            need_undo = true;
+                        }
+                    }
+                }
+                if resp.dragged_by(PointerButton::Primary) {
+                    if let Some(p) = resp.interact_pointer_pos() {
+                        if let Some(bi) = self.phonk_beat_editor_dragging_idx {
+                            if let Some(slot) = working_beats.get_mut(bi) {
+                                *slot = (x_to_time(p.x) * 1000.0).round() / 1000.0;
+                                beats_mutated = true;
+                            }
+                        } else if ruler_rect.expand2(Vec2::new(0.0, 24.0)).contains(p) {
+                            seek_to_time = Some(x_to_time(p.x));
+                        }
+                    }
+                }
+                if resp.drag_stopped() {
+                    self.phonk_beat_editor_dragging_idx = None;
+                }
+                if resp.clicked_by(PointerButton::Primary) {
+                    if let Some(p) = resp.interact_pointer_pos() {
+                        if ruler_rect.contains(p) {
+                            seek_to_time = Some(x_to_time(p.x));
+                        } else if wave_rect.contains(p) && hovered_beat_idx.is_none() {
+                            let t = (x_to_time(p.x) * 1000.0).round() / 1000.0;
+                            working_beats.push(t);
+                            beats_mutated = true;
+                            need_undo = true;
+                        }
+                    }
+                }
+                if resp.secondary_clicked() {
+                    if let Some(bi) = hovered_beat_idx {
+                        if bi < working_beats.len() {
+                            working_beats.remove(bi);
+                            beats_mutated = true;
+                            need_undo = true;
+                        }
+                    }
+                }
+
+                // Draw beat bump stems + diamond handles + decay preview shadow
+                let beat_col = Color32::from_rgb(fx_color[0], fx_color[1], fx_color[2]);
+                for (bi, &bt) in working_beats.iter().enumerate() {
+                    if bt < fx_start - 0.05 || bt > fx_end + 0.05 {
+                        continue;
+                    }
+                    let bx = time_to_x(bt);
+                    let active = hovered_beat_idx == Some(bi)
+                        || self.phonk_beat_editor_dragging_idx == Some(bi);
+                    let decay_x = time_to_x((bt + 0.14).min(fx_end));
+                    painter.rect_filled(
+                        Rect::from_min_max(
+                            pos2(bx, wave_rect.min.y + 1.0),
+                            pos2(decay_x.max(bx + 2.0), wave_rect.max.y - 1.0),
+                        ),
+                        CornerRadius::ZERO,
+                        Color32::from_rgba_unmultiplied(
+                            beat_col.r(),
+                            beat_col.g(),
+                            beat_col.b(),
+                            if active { 72 } else { 36 },
+                        ),
+                    );
+                    painter.line_segment(
+                        [pos2(bx, wave_rect.min.y), pos2(bx, wave_rect.max.y)],
+                        Stroke::new(
+                            if active { 2.6_f32 } else { 1.8_f32 },
+                            if active { Color32::WHITE } else { beat_col },
+                        ),
+                    );
+                    // Diamond handle at top of waveform lane
+                    let hy = wave_rect.min.y + 8.0;
+                    let r = if active { 6.5_f32 } else { 5.0_f32 };
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![
+                            pos2(bx, hy - r),
+                            pos2(bx + r, hy),
+                            pos2(bx, hy + r),
+                            pos2(bx - r, hy),
+                        ],
+                        if active { theme::amber() } else { beat_col },
+                        Stroke::new(1.2_f32, Color32::WHITE),
+                    ));
+                    if active {
+                        painter.text(
+                            pos2(bx + 8.0, wave_rect.min.y + 18.0),
+                            Align2::LEFT_CENTER,
+                            format!("{bt:.2}s"),
+                            FontId::monospace(10.0),
+                            Color32::WHITE,
+                        );
+                    }
+                }
+
+                // Draw live playhead needle
+                if playhead >= fx_start - 0.02 && playhead <= fx_end + 0.02 {
+                    let px = time_to_x(playhead);
+                    let live_hit = BeatEnvelope::sample_from_beat_times(&working_beats, playhead);
+                    let ph_col = if live_hit > 0.25 {
+                        theme::amber()
+                    } else {
+                        Color32::WHITE
+                    };
+                    painter.line_segment(
+                        [pos2(px, ruler_rect.min.y), pos2(px, wave_rect.max.y)],
+                        Stroke::new(1.6 + live_hit * 1.4, ph_col),
+                    );
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![
+                            pos2(px - 5.0, ruler_rect.min.y + 1.0),
+                            pos2(px + 5.0, ruler_rect.min.y + 1.0),
+                            pos2(px, ruler_rect.min.y + 9.0),
+                        ],
+                        ph_col,
+                        Stroke::NONE,
+                    ));
+                }
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(
+                            "Left-click waveform: Add bump  •  Drag diamond: Move  •  Right-click diamond: Delete  •  Drag top ruler: Scrub",
+                        )
+                        .size(10.5)
+                        .color(theme::text_muted()),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Done").clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            });
+
+        if close_clicked {
+            open = false;
+        }
+
+        if need_undo {
+            self.push_undo_now();
+        }
+        if let Some(fx) = self.effects.get_mut(fx_idx) {
+            fx.phonk_bump_strength = bump_strength;
+            if reset_to_auto {
+                fx.phonk_custom_beats = None;
+            } else if beats_mutated {
+                working_beats.sort_by(|a, b| a.total_cmp(b));
+                let mut deduped: Vec<f64> = Vec::with_capacity(working_beats.len());
+                for t in working_beats {
+                    let tc = t.clamp(fx_start, fx_end);
+                    if deduped.last().is_none_or(|&prev| (tc - prev).abs() >= 0.025) {
+                        deduped.push(tc);
+                    }
+                }
+                fx.phonk_custom_beats = Some(deduped);
+                if fx.effective_phonk_pulse_mode() == PhonkPulseMode::Off {
+                    fx.phonk_pulse = true;
+                    fx.phonk_pulse_mode = PhonkPulseMode::AudioBeatSync;
+                }
+            }
+        }
+        if toggle_play {
+            self.toggle_play_pause_in_clip(ctx);
+        }
+        if let Some(t) = seek_to_time {
+            self.player.seek_to(t, ctx);
+        }
+        if !open {
+            self.phonk_beat_editor_effect_id = None;
+            self.phonk_beat_editor_dragging_idx = None;
+        }
+    }
+
+    fn render_clip_drop_target_popup(&mut self, ctx: &egui::Context) {
+        let hovered_files = ctx.input(|i| i.raw.hovered_files.clone());
+        if hovered_files.is_empty() || self.is_exporting() {
+            return;
+        }
+        let has_loaded_source =
+            self.player.has_media() || !self.segments.is_empty() || self.active_load.is_some();
+        if !has_loaded_source {
+            return;
+        }
+
+        // If all hovered file paths are known and are audio-only, show a clean single audio banner;
+        // otherwise show the 3 large unmistakable Drop Target Cards!
+        let known_paths: Vec<&PathBuf> = hovered_files
+            .iter()
+            .filter_map(|f| f.path.as_ref())
+            .collect();
+        let audio_only = !known_paths.is_empty()
+            && known_paths.iter().all(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| {
+                        ["mp3", "wav", "flac", "ogg", "opus", "m4a", "aac", "wma"]
+                            .iter()
+                            .any(|a| a.eq_ignore_ascii_case(ext))
+                    })
+            });
+
+        let screen = ctx.screen_rect();
+        let live_cursor = crate::platform::live_os_cursor_in_window(ctx);
+
+        egui::Area::new(egui::Id::new("clip_drop_target_popup_overlay"))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let painter = ui.painter();
+                // Translucent dark backdrop so the drop cards pop immediately
+                painter.rect_filled(
+                    screen,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(6, 8, 12, 175),
+                );
+
+                let modal_w = (screen.width() * 0.80).clamp(520.0, 940.0).min(screen.width() - 28.0);
+                let modal_h = if audio_only { 132.0 } else { 268.0 };
+                let modal_rect = Rect::from_center_size(screen.center(), Vec2::new(modal_w, modal_h));
+
+                painter.rect(
+                    modal_rect,
+                    CornerRadius::same(12),
+                    theme::bg_panel(),
+                    Stroke::new(2.0_f32, theme::cyan()),
+                    egui::StrokeKind::Inside,
+                );
+
+                if audio_only {
+                    painter.text(
+                        pos2(modal_rect.center().x, modal_rect.center().y - 16.0),
+                        Align2::CENTER_CENTER,
+                        "DROP AUDIO TO ADD TRACK",
+                        FontId::proportional(22.0),
+                        theme::emerald_bright(),
+                    );
+                    painter.text(
+                        pos2(modal_rect.center().x, modal_rect.center().y + 18.0),
+                        Align2::CENTER_CENTER,
+                        "Release anywhere to add as an external audio track on the timeline",
+                        FontId::proportional(13.0),
+                        theme::text_secondary(),
+                    );
+                    return;
+                }
+
+                // Header
+                painter.text(
+                    pos2(modal_rect.center().x, modal_rect.min.y + 26.0),
+                    Align2::CENTER_CENTER,
+                    "DROP MEDIA — CHOOSE ACTION",
+                    FontId::proportional(18.0),
+                    theme::cyan_bright(),
+                );
+                painter.text(
+                    pos2(modal_rect.center().x, modal_rect.min.y + 48.0),
+                    Align2::CENTER_CENTER,
+                    "Move cursor onto a zone and release  •  Audio files always add as audio tracks",
+                    FontId::proportional(11.5),
+                    theme::text_secondary(),
+                );
+
+                // 3 huge side-by-side drop target cards
+                let pad_x = 18.0_f32;
+                let gap = 14.0_f32;
+                let cards_top = modal_rect.min.y + 68.0;
+                let cards_bottom = modal_rect.max.y - 18.0;
+                let inner_w = (modal_rect.width() - pad_x * 2.0 - gap * 2.0).max(180.0);
+                let card_w = inner_w / 3.0;
+
+                let overlay_card = Rect::from_min_max(
+                    pos2(modal_rect.min.x + pad_x, cards_top),
+                    pos2(modal_rect.min.x + pad_x + card_w, cards_bottom),
+                );
+                let add_card = Rect::from_min_max(
+                    pos2(overlay_card.max.x + gap, cards_top),
+                    pos2(overlay_card.max.x + gap + card_w, cards_bottom),
+                );
+                let insert_card = Rect::from_min_max(
+                    pos2(add_card.max.x + gap, cards_top),
+                    pos2(add_card.max.x + gap + card_w, cards_bottom),
+                );
+
+                // Keep any non-overlapping bottom button rects, strip background rects hidden behind the
+                // Overlay card, and register our giant forgiving popup hitboxes!
+                self.pending_add_clip_drop_rects
+                    .retain(|r| !r.intersects(overlay_card) && !r.intersects(insert_card));
+                self.pending_insert_clip_drop_rects
+                    .retain(|r| !r.intersects(overlay_card) && !r.intersects(add_card));
+                let add_hit = Rect::from_min_max(
+                    pos2(add_card.min.x - gap * 0.45, add_card.min.y - 12.0),
+                    pos2(add_card.max.x + gap * 0.45, add_card.max.y + 18.0),
+                );
+                let insert_hit = Rect::from_min_max(
+                    pos2(insert_card.min.x - gap * 0.45, insert_card.min.y - 12.0),
+                    pos2(insert_card.max.x + pad_x, insert_card.max.y + 18.0),
+                );
+                self.pending_add_clip_drop_rects.push(add_hit);
+                self.pending_insert_clip_drop_rects.push(insert_hit);
+
+                // Match exact drop routing priority in `handle_shortcuts_and_drops` (Insert > Add > Overlay)
+                let over_insert = live_cursor.is_some_and(|p| {
+                    insert_hit.contains(p)
+                        || self
+                            .insert_clip_drop_rects
+                            .iter()
+                            .any(|r| !r.intersects(overlay_card) && r.contains(p))
+                });
+                let over_add = !over_insert
+                    && live_cursor.is_some_and(|p| {
+                        add_hit.contains(p)
+                            || self
+                                .add_clip_drop_rects
+                                .iter()
+                                .any(|r| !r.intersects(overlay_card) && r.contains(p))
+                    });
+                let over_overlay = !over_add && !over_insert;
+
+                let draw_card = |rect: Rect,
+                                 active: bool,
+                                 accent: Color32,
+                                 badge: &str,
+                                 title: &str,
+                                 desc1: &str,
+                                 desc2: &str| {
+                    let fill = if active {
+                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 68)
+                    } else {
+                        theme::bg_well()
+                    };
+                    let stroke = Stroke::new(
+                        if active { 3.0_f32 } else { 1.4_f32 },
+                        if active {
+                            accent
+                        } else {
+                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 120)
+                        },
+                    );
+                    painter.rect(
+                        rect,
+                        CornerRadius::same(10),
+                        fill,
+                        stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                    let cx = rect.center().x;
+                    let cy = rect.center().y;
+                    painter.text(
+                        pos2(cx, cy - 42.0),
+                        Align2::CENTER_CENTER,
+                        badge,
+                        FontId::monospace(11.0),
+                        if active { Color32::WHITE } else { accent },
+                    );
+                    painter.text(
+                        pos2(cx, cy - 12.0),
+                        Align2::CENTER_CENTER,
+                        title,
+                        FontId::proportional(20.0),
+                        if active {
+                            Color32::WHITE
+                        } else {
+                            theme::text_primary()
+                        },
+                    );
+                    painter.text(
+                        pos2(cx, cy + 20.0),
+                        Align2::CENTER_CENTER,
+                        desc1,
+                        FontId::proportional(12.0),
+                        if active {
+                            Color32::from_rgb(245, 248, 252)
+                        } else {
+                            theme::text_secondary()
+                        },
+                    );
+                    painter.text(
+                        pos2(cx, cy + 38.0),
+                        Align2::CENTER_CENTER,
+                        desc2,
+                        FontId::proportional(11.5),
+                        if active {
+                            theme::emerald_bright()
+                        } else {
+                            theme::text_muted()
+                        },
+                    );
+                };
+
+                draw_card(
+                    overlay_card,
+                    over_overlay,
+                    theme::cyan(),
+                    if over_overlay { "● ACTIVE TARGET" } else { "LAYER" },
+                    "Add as Overlay",
+                    "Place video, GIF, or image",
+                    if over_overlay {
+                        "Release to layer on top!"
+                    } else {
+                        "on top of the current video"
+                    },
+                );
+                draw_card(
+                    add_card,
+                    over_add,
+                    theme::emerald(),
+                    if over_add { "● ACTIVE TARGET" } else { "APPEND" },
+                    "+ Add Clip",
+                    "Append after the last clip",
+                    if over_add {
+                        "Release to append clip!"
+                    } else {
+                        "in the timeline sequence"
+                    },
+                );
+                draw_card(
+                    insert_card,
+                    over_insert,
+                    theme::amber(),
+                    if over_insert { "● ACTIVE TARGET" } else { "SPLIT & INSERT" },
+                    "Insert Clip",
+                    "Split active clip & insert",
+                    if over_insert {
+                        "Release to insert at playhead!"
+                    } else {
+                        "at the current playhead"
+                    },
+                );
+            });
+    }
+
     fn reset_new_project(&mut self) {
         // Clip Editor state
         self.player.unload();
@@ -27103,6 +27987,8 @@ impl ClipatronApp {
         self.phonk_beat_envelope_key = 0;
         self.phonk_beat_envelope = None;
         self.phonk_beat_rx = None;
+        self.phonk_beat_editor_effect_id = None;
+        self.phonk_beat_editor_dragging_idx = None;
         self.fx_preview_texture = None;
         self.fx_preview_key = None;
         self.viewport_zone_select_effect_id = None;
@@ -27289,6 +28175,8 @@ impl eframe::App for ClipatronApp {
                 self.refresh_caption_preview(ctx);
                 self.render_viewport(ctx);
                 self.render_item_timeline_window(ctx);
+                self.render_phonk_beat_editor_window(ctx);
+                self.render_clip_drop_target_popup(ctx);
                 self.record_undo_checkpoint_if_needed();
             }
             AppMode::BatchCrawler => {
@@ -28711,6 +29599,14 @@ fn render_item_internal_timeline(
                         fx.phonk_pulse_mode = m;
                         fx.phonk_pulse = m != PhonkPulseMode::Off;
                     }
+                }
+                if cur_mode != PhonkPulseMode::Off {
+                    ui.add(
+                        egui::Slider::new(&mut fx.phonk_bump_strength, 0.0..=3.0)
+                            .clamping(egui::SliderClamping::Never)
+                            .text("Beat Bump"),
+                    );
+                    fx.phonk_bump_strength = fx.phonk_bump_strength.clamp(0.0, 10.0);
                 }
                 ui.checkbox(&mut fx.phonk_grain, "Grain & Vignette");
                 ui.checkbox(&mut fx.phonk_color_flash, "Color Flash");
