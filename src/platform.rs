@@ -274,11 +274,100 @@ pub fn tool_command(program: &str) -> Command {
     cmd
 }
 
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+fn default_export_kind_str() -> String {
+    "video".to_string()
+}
+
+fn default_codec_preset() -> crate::export::CodecPreset {
+    crate::export::CodecPreset::H264
+}
+
+fn default_quality_high() -> crate::export::QualityPreset {
+    crate::export::QualityPreset::High
+}
+
+fn default_anim_format() -> crate::anim_export::AnimFormat {
+    crate::anim_export::AnimFormat::Gif
+}
+
+fn default_still_format() -> crate::image_export::StillImageFormat {
+    crate::image_export::StillImageFormat::Png
+}
+
+fn default_res_original() -> crate::export::ResolutionPreset {
+    crate::export::ResolutionPreset::Original
+}
+
+fn default_ar_original() -> crate::export::AspectRatioMode {
+    crate::export::AspectRatioMode::Original
+}
+
+fn default_target_mb_str() -> String {
+    "8.0".to_string()
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AppSettings {
+    #[serde(default)]
     pub global_output_dir: Option<PathBuf>,
     #[serde(default)]
     pub quick_save_to_output_dir: bool,
+
+    // Default Export Settings (applied on startup and New Project)
+    #[serde(default = "default_export_kind_str")]
+    pub default_export_kind: String, // "video" | "anim" | "image"
+    #[serde(default = "default_codec_preset")]
+    pub default_video_codec: crate::export::CodecPreset,
+    #[serde(default = "default_quality_high")]
+    pub default_video_quality: crate::export::QualityPreset,
+    #[serde(default = "default_anim_format")]
+    pub default_anim_format: crate::anim_export::AnimFormat,
+    #[serde(default = "default_quality_high")]
+    pub default_anim_quality: crate::export::QualityPreset,
+    #[serde(default = "default_still_format")]
+    pub default_still_format: crate::image_export::StillImageFormat,
+    #[serde(default = "default_quality_high")]
+    pub default_still_quality: crate::export::QualityPreset,
+    #[serde(default = "default_res_original")]
+    pub default_resolution: crate::export::ResolutionPreset,
+    #[serde(default = "default_ar_original")]
+    pub default_aspect_ratio: crate::export::AspectRatioMode,
+    #[serde(default)]
+    pub default_web_optimize: bool,
+    #[serde(default = "default_target_mb_str")]
+    pub default_target_mb: String,
+    #[serde(default = "default_true")]
+    pub default_allow_resize: bool,
+
+    // Customizable UI Theme Colors
+    #[serde(default)]
+    pub theme_colors: crate::theme::ThemeColors,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            global_output_dir: None,
+            quick_save_to_output_dir: false,
+            default_export_kind: default_export_kind_str(),
+            default_video_codec: default_codec_preset(),
+            default_video_quality: default_quality_high(),
+            default_anim_format: default_anim_format(),
+            default_anim_quality: default_quality_high(),
+            default_still_format: default_still_format(),
+            default_still_quality: default_quality_high(),
+            default_resolution: default_res_original(),
+            default_aspect_ratio: default_ar_original(),
+            default_web_optimize: false,
+            default_target_mb: default_target_mb_str(),
+            default_allow_resize: true,
+            theme_colors: crate::theme::ThemeColors::default(),
+        }
+    }
 }
 
 fn config_file_path() -> PathBuf {

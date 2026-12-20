@@ -1,63 +1,289 @@
+use std::sync::{OnceLock, RwLock};
+
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, Stroke, Vec2,
 };
+use serde::{Deserialize, Serialize};
 
-// OG sleek obsidian palette recolored in Garfield Orange & Black (#garfield)
-pub const BG_VOID: Color32 = Color32::from_rgb(8, 8, 10);
-pub const BG_PANEL: Color32 = Color32::from_rgb(16, 15, 18);
-pub const BG_WELL: Color32 = Color32::from_rgb(11, 10, 13);
-pub const BG_MONITOR: Color32 = Color32::from_rgb(5, 5, 7);
-pub const BG_BTN_IDLE: Color32 = Color32::from_rgb(28, 22, 19);
+fn mix_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let r = (a[0] as f32 * (1.0 - t) + b[0] as f32 * t).round().clamp(0.0, 255.0) as u8;
+    let g = (a[1] as f32 * (1.0 - t) + b[1] as f32 * t).round().clamp(0.0, 255.0) as u8;
+    let bl = (a[2] as f32 * (1.0 - t) + b[2] as f32 * t).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(r, g, bl)
+}
 
-pub const BORDER_DECK: Color32 = Color32::from_rgb(76, 46, 20);
-pub const BORDER_WELL: Color32 = Color32::from_rgb(54, 34, 16);
+fn scale_rgb(c: [u8; 3], factor: f32) -> Color32 {
+    Color32::from_rgb(
+        (c[0] as f32 * factor).round().clamp(0.0, 255.0) as u8,
+        (c[1] as f32 * factor).round().clamp(0.0, 255.0) as u8,
+        (c[2] as f32 * factor).round().clamp(0.0, 255.0) as u8,
+    )
+}
 
-// Primary Garfield Orange (replaces OG Cyan/Blue)
-pub const CYAN: Color32 = Color32::from_rgb(255, 132, 0);
-pub const CYAN_BRIGHT: Color32 = Color32::from_rgb(255, 198, 112);
-pub const CYAN_FILL: Color32 = Color32::from_rgb(168, 76, 8);
-pub const CYAN_DIM_BG: Color32 = Color32::from_rgb(44, 24, 8);
+/// User-customizable application color scheme (persisted in `settings.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThemeColors {
+    /// Primary accent (active tabs, buttons, highlights, grid, borders)
+    pub primary: [u8; 3],
+    /// Secondary accent (transforms, free-floating badges, secondary glow)
+    pub secondary: [u8; 3],
+    /// Highlight / warm accent (markers, speed zones, amber badges)
+    pub highlight: [u8; 3],
+    /// Active / status accent (ON toggles, ready badges, success states)
+    pub status_active: [u8; 3],
+    /// Danger / alert accent (errors, delete, mute/cancel)
+    pub danger: [u8; 3],
+    /// Deep background (outer window void & monitor canvas)
+    pub bg_void: [u8; 3],
+    /// Panel surface (cards, sidebars, timeline containers)
+    pub bg_panel: [u8; 3],
+    /// Primary text color
+    pub text_primary: [u8; 3],
+}
 
-// Secondary Warm Tiger Gold / Burnt Tangerine (replaces OG Violet/Purple-Pink)
-pub const VIOLET: Color32 = Color32::from_rgb(255, 174, 34);
-pub const VIOLET_DIM_BG: Color32 = Color32::from_rgb(44, 28, 10);
+impl Default for ThemeColors {
+    fn default() -> Self {
+        Self::garfield_orange()
+    }
+}
 
-// Active / Export Accent
-pub const EMERALD: Color32 = Color32::from_rgb(0, 224, 148);
-pub const EMERALD_BRIGHT: Color32 = Color32::from_rgb(174, 252, 222);
-pub const EMERALD_FILL: Color32 = Color32::from_rgb(12, 62, 46);
-pub const EMERALD_BTN: Color32 = Color32::from_rgb(16, 128, 86);
+impl ThemeColors {
+    pub fn garfield_orange() -> Self {
+        Self {
+            primary: [255, 132, 0],
+            secondary: [255, 174, 34],
+            highlight: [255, 196, 68],
+            status_active: [0, 224, 148],
+            danger: [255, 68, 96],
+            bg_void: [8, 8, 10],
+            bg_panel: [16, 15, 18],
+            text_primary: [246, 240, 232],
+        }
+    }
 
-pub const AMBER: Color32 = Color32::from_rgb(255, 196, 68);
+    pub fn cyber_cyan() -> Self {
+        Self {
+            primary: [0, 212, 255],
+            secondary: [168, 85, 247],
+            highlight: [245, 158, 11],
+            status_active: [0, 224, 148],
+            danger: [255, 68, 96],
+            bg_void: [7, 9, 15],
+            bg_panel: [14, 18, 28],
+            text_primary: [236, 242, 250],
+        }
+    }
 
-pub const CRIMSON: Color32 = Color32::from_rgb(255, 68, 96);
-pub const CRIMSON_FILL: Color32 = Color32::from_rgb(168, 28, 56);
-pub const CRIMSON_BG: Color32 = Color32::from_rgb(40, 14, 20);
-pub const CRIMSON_TEXT: Color32 = Color32::from_rgb(255, 186, 198);
+    pub fn matrix_green() -> Self {
+        Self {
+            primary: [0, 230, 118],
+            secondary: [64, 255, 168],
+            highlight: [190, 255, 92],
+            status_active: [0, 255, 128],
+            danger: [255, 72, 96],
+            bg_void: [4, 9, 6],
+            bg_panel: [9, 18, 12],
+            text_primary: [224, 248, 232],
+        }
+    }
 
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(246, 240, 232);
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(186, 166, 146);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(122, 106, 92);
+    pub fn crimson_arcade() -> Self {
+        Self {
+            primary: [255, 56, 86],
+            secondary: [255, 124, 68],
+            highlight: [255, 204, 64],
+            status_active: [56, 218, 156],
+            danger: [255, 48, 72],
+            bg_void: [10, 6, 8],
+            bg_panel: [20, 12, 16],
+            text_primary: [248, 238, 240],
+        }
+    }
+
+    pub fn ultraviolet() -> Self {
+        Self {
+            primary: [168, 85, 247],
+            secondary: [236, 72, 153],
+            highlight: [251, 191, 36],
+            status_active: [52, 211, 153],
+            danger: [244, 63, 94],
+            bg_void: [9, 7, 15],
+            bg_panel: [18, 14, 28],
+            text_primary: [242, 236, 252],
+        }
+    }
+
+    pub fn monochrome_pro() -> Self {
+        Self {
+            primary: [212, 216, 224],
+            secondary: [164, 172, 184],
+            highlight: [240, 208, 128],
+            status_active: [120, 224, 168],
+            danger: [240, 92, 108],
+            bg_void: [9, 9, 10],
+            bg_panel: [18, 18, 20],
+            text_primary: [244, 244, 246],
+        }
+    }
+
+    pub const PRESETS: [(&'static str, fn() -> Self); 6] = [
+        ("Garfield Orange", Self::garfield_orange),
+        ("Cyber Cyan", Self::cyber_cyan),
+        ("Matrix Green", Self::matrix_green),
+        ("Crimson Arcade", Self::crimson_arcade),
+        ("Ultraviolet", Self::ultraviolet),
+        ("Monochrome Pro", Self::monochrome_pro),
+    ];
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ResolvedPalette {
+    colors: ThemeColors,
+    bg_void: Color32,
+    bg_panel: Color32,
+    bg_well: Color32,
+    bg_monitor: Color32,
+    bg_btn_idle: Color32,
+    border_deck: Color32,
+    border_well: Color32,
+    cyan: Color32,
+    cyan_bright: Color32,
+    cyan_fill: Color32,
+    cyan_dim_bg: Color32,
+    violet: Color32,
+    violet_dim_bg: Color32,
+    emerald: Color32,
+    emerald_bright: Color32,
+    emerald_fill: Color32,
+    emerald_btn: Color32,
+    amber: Color32,
+    crimson: Color32,
+    crimson_fill: Color32,
+    crimson_bg: Color32,
+    crimson_text: Color32,
+    text_primary: Color32,
+    text_secondary: Color32,
+    text_muted: Color32,
+}
+
+impl ResolvedPalette {
+    fn from_colors(c: ThemeColors) -> Self {
+        let p = c.primary;
+        let s = c.secondary;
+        let h = c.highlight;
+        let st = c.status_active;
+        let d = c.danger;
+        let v = c.bg_void;
+        let pn = c.bg_panel;
+        let tx = c.text_primary;
+        Self {
+            colors: c,
+            bg_void: Color32::from_rgb(v[0], v[1], v[2]),
+            bg_panel: Color32::from_rgb(pn[0], pn[1], pn[2]),
+            bg_well: mix_rgb(v, pn, 0.45),
+            bg_monitor: scale_rgb(v, 0.65),
+            bg_btn_idle: mix_rgb(pn, p, 0.09),
+            border_deck: mix_rgb(pn, p, 0.28),
+            border_well: mix_rgb(pn, p, 0.17),
+            cyan: Color32::from_rgb(p[0], p[1], p[2]),
+            cyan_bright: mix_rgb(p, [255, 255, 255], 0.44),
+            cyan_fill: mix_rgb(v, p, 0.64),
+            cyan_dim_bg: mix_rgb(v, p, 0.16),
+            violet: Color32::from_rgb(s[0], s[1], s[2]),
+            violet_dim_bg: mix_rgb(v, s, 0.16),
+            emerald: Color32::from_rgb(st[0], st[1], st[2]),
+            emerald_bright: mix_rgb(st, [255, 255, 255], 0.50),
+            emerald_fill: mix_rgb(v, st, 0.22),
+            emerald_btn: mix_rgb(v, st, 0.55),
+            amber: Color32::from_rgb(h[0], h[1], h[2]),
+            crimson: Color32::from_rgb(d[0], d[1], d[2]),
+            crimson_fill: mix_rgb(v, d, 0.64),
+            crimson_bg: mix_rgb(v, d, 0.16),
+            crimson_text: mix_rgb(d, [255, 255, 255], 0.56),
+            text_primary: Color32::from_rgb(tx[0], tx[1], tx[2]),
+            text_secondary: mix_rgb(tx, pn, 0.28),
+            text_muted: mix_rgb(tx, pn, 0.54),
+        }
+    }
+}
+
+fn palette_lock() -> &'static RwLock<ResolvedPalette> {
+    static LOCK: OnceLock<RwLock<ResolvedPalette>> = OnceLock::new();
+    LOCK.get_or_init(|| RwLock::new(ResolvedPalette::from_colors(ThemeColors::default())))
+}
+
+#[inline]
+fn pal() -> ResolvedPalette {
+    *palette_lock().read().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn set_colors(colors: ThemeColors) {
+    if let Ok(mut guard) = palette_lock().write() {
+        *guard = ResolvedPalette::from_colors(colors);
+    }
+}
+
+#[allow(dead_code)]
+pub fn current_colors() -> ThemeColors {
+    pal().colors
+}
+
+#[inline] pub fn bg_void() -> Color32 { pal().bg_void }
+#[inline] pub fn bg_panel() -> Color32 { pal().bg_panel }
+#[inline] pub fn bg_well() -> Color32 { pal().bg_well }
+#[inline] pub fn bg_monitor() -> Color32 { pal().bg_monitor }
+#[inline] pub fn bg_btn_idle() -> Color32 { pal().bg_btn_idle }
+
+#[inline] pub fn border_deck() -> Color32 { pal().border_deck }
+#[inline] pub fn border_well() -> Color32 { pal().border_well }
+
+#[inline] pub fn cyan() -> Color32 { pal().cyan }
+#[inline] pub fn cyan_bright() -> Color32 { pal().cyan_bright }
+#[inline] pub fn cyan_fill() -> Color32 { pal().cyan_fill }
+#[inline] pub fn cyan_dim_bg() -> Color32 { pal().cyan_dim_bg }
+
+#[inline] pub fn violet() -> Color32 { pal().violet }
+#[inline] pub fn violet_dim_bg() -> Color32 { pal().violet_dim_bg }
+
+#[inline] pub fn emerald() -> Color32 { pal().emerald }
+#[inline] pub fn emerald_bright() -> Color32 { pal().emerald_bright }
+#[inline] pub fn emerald_fill() -> Color32 { pal().emerald_fill }
+#[inline] pub fn emerald_btn() -> Color32 { pal().emerald_btn }
+
+#[inline] pub fn amber() -> Color32 { pal().amber }
+
+#[inline] pub fn crimson() -> Color32 { pal().crimson }
+#[inline] pub fn crimson_fill() -> Color32 { pal().crimson_fill }
+#[inline] pub fn crimson_bg() -> Color32 { pal().crimson_bg }
+#[inline] pub fn crimson_text() -> Color32 { pal().crimson_text }
+
+#[inline] pub fn text_primary() -> Color32 { pal().text_primary }
+#[inline] pub fn text_secondary() -> Color32 { pal().text_secondary }
+#[inline] pub fn text_muted() -> Color32 { pal().text_muted }
 
 pub fn deck_frame() -> Frame {
+    let p = pal();
     Frame::new()
-        .fill(BG_PANEL)
-        .stroke(Stroke::new(1.0_f32, BORDER_DECK))
+        .fill(p.bg_panel)
+        .stroke(Stroke::new(1.0_f32, p.border_deck))
         .corner_radius(CornerRadius::same(6))
 }
 
 pub fn well_frame() -> Frame {
+    let p = pal();
     Frame::new()
-        .fill(BG_WELL)
-        .stroke(Stroke::new(1.0_f32, BORDER_WELL))
+        .fill(p.bg_well)
+        .stroke(Stroke::new(1.0_f32, p.border_well))
         .corner_radius(CornerRadius::same(5))
         .inner_margin(Margin::same(8))
 }
 
 pub fn telemetry_badge_frame() -> Frame {
+    let p = pal();
     Frame::new()
-        .fill(BG_WELL)
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(86, 52, 22)))
+        .fill(p.bg_well)
+        .stroke(Stroke::new(1.0_f32, p.border_deck))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(8, 5))
 }
@@ -66,7 +292,7 @@ pub fn section_heading(title: &str) -> egui::RichText {
     egui::RichText::new(title)
         .strong()
         .size(12.0)
-        .color(CYAN)
+        .color(cyan())
 }
 
 pub const FONT_NOTO_SANS_BOLD: &[u8] = include_bytes!("../assets/fonts/NotoSans-Bold.ttf");
@@ -160,57 +386,66 @@ pub fn install_ui_fallback_fonts(ctx: &egui::Context) {
     ctx.set_fonts(build_ui_font_definitions());
 }
 
-/// Apply the OG CLIPATRON9000 visuals recolored in Garfield Orange & Black (#garfield).
+/// Apply the active CLIPATRON9000 visuals + install embedded multilingual/emoji fallback fonts.
 pub fn apply_futuristic_theme(ctx: &egui::Context) {
     install_ui_fallback_fonts(ctx);
+    apply_theme_visuals(ctx);
+}
+
+/// Live-update egui visuals from the active `ThemeColors` palette without reloading fonts.
+pub fn apply_theme_visuals(ctx: &egui::Context) {
+    let p = pal();
     let mut visuals = egui::Visuals::dark();
 
-    visuals.window_fill = BG_PANEL;
-    visuals.panel_fill = BG_VOID;
-    visuals.faint_bg_color = BG_WELL;
-    visuals.extreme_bg_color = BG_WELL;
-    visuals.code_bg_color = BG_WELL;
+    visuals.window_fill = p.bg_panel;
+    visuals.panel_fill = p.bg_void;
+    visuals.faint_bg_color = p.bg_well;
+    visuals.extreme_bg_color = p.bg_well;
+    visuals.code_bg_color = p.bg_well;
 
-    visuals.window_stroke = Stroke::new(1.0_f32, BORDER_DECK);
+    visuals.window_stroke = Stroke::new(1.0_f32, p.border_deck);
     visuals.window_corner_radius = CornerRadius::same(6);
     visuals.menu_corner_radius = CornerRadius::same(5);
 
     visuals.override_text_color = None;
-    visuals.hyperlink_color = CYAN;
-    visuals.warn_fg_color = AMBER;
-    visuals.error_fg_color = CRIMSON;
+    visuals.hyperlink_color = p.cyan;
+    visuals.warn_fg_color = p.amber;
+    visuals.error_fg_color = p.crimson;
 
-    visuals.selection.bg_fill = Color32::from_rgb(142, 62, 6);
-    visuals.selection.stroke = Stroke::new(1.0_f32, CYAN);
+    visuals.selection.bg_fill = mix_rgb(p.colors.bg_void, p.colors.primary, 0.52);
+    visuals.selection.stroke = Stroke::new(1.0_f32, p.cyan);
 
-    visuals.widgets.noninteractive.bg_fill = BG_PANEL;
-    visuals.widgets.noninteractive.weak_bg_fill = BG_WELL;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_WELL);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(206, 188, 170));
+    visuals.widgets.noninteractive.bg_fill = p.bg_panel;
+    visuals.widgets.noninteractive.weak_bg_fill = p.bg_well;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border_well);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text_secondary);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(4);
 
-    visuals.widgets.inactive.bg_fill = BG_BTN_IDLE;
-    visuals.widgets.inactive.weak_bg_fill = BG_BTN_IDLE;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(76, 46, 20));
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.widgets.inactive.bg_fill = p.bg_btn_idle;
+    visuals.widgets.inactive.weak_bg_fill = p.bg_btn_idle;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border_deck);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
 
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(48, 32, 18);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(48, 32, 18);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, CYAN);
+    let hover_bg = mix_rgb(p.colors.bg_panel, p.colors.primary, 0.18);
+    visuals.widgets.hovered.bg_fill = hover_bg;
+    visuals.widgets.hovered.weak_bg_fill = hover_bg;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.cyan);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.2_f32, Color32::WHITE);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
 
-    visuals.widgets.active.bg_fill = Color32::from_rgb(108, 48, 8);
-    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(108, 48, 8);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.2_f32, CYAN_BRIGHT);
+    let active_bg = mix_rgb(p.colors.bg_void, p.colors.primary, 0.42);
+    visuals.widgets.active.bg_fill = active_bg;
+    visuals.widgets.active.weak_bg_fill = active_bg;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.2_f32, p.cyan_bright);
     visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
     visuals.widgets.active.corner_radius = CornerRadius::same(4);
 
-    visuals.widgets.open.bg_fill = Color32::from_rgb(42, 26, 14);
-    visuals.widgets.open.weak_bg_fill = Color32::from_rgb(42, 26, 14);
-    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, CYAN);
-    visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, CYAN_BRIGHT);
+    let open_bg = mix_rgb(p.colors.bg_panel, p.colors.primary, 0.14);
+    visuals.widgets.open.bg_fill = open_bg;
+    visuals.widgets.open.weak_bg_fill = open_bg;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, p.cyan);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, p.cyan_bright);
     visuals.widgets.open.corner_radius = CornerRadius::same(4);
 
     visuals.slider_trailing_fill = true;
@@ -273,52 +508,132 @@ pub fn paint_hud_brackets(painter: &egui::Painter, rect: Rect, arm_len: f32, col
     painter.line_segment([r.right_bottom(), Pos2::new(r.right(), r.bottom() - arm_len)], stroke);
 }
 
-/// OG clean empty-viewport placeholder with subtle Garfield orange grid & target rings.
-pub fn paint_standby_hud(painter: &egui::Painter, rect: Rect) {
+/// Return `c` with its alpha channel replaced by `alpha`.
+pub fn with_alpha(c: Color32, alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
+}
+
+/// Paint the dark monitor background + subtle themed coordinate grid inside `rect`.
+pub fn paint_monitor_grid(painter: &egui::Painter, rect: Rect) {
+    let p = pal();
     let cp = painter.with_clip_rect(rect);
-    let grid_color = Color32::from_rgba_unmultiplied(255, 132, 0, 14);
+    cp.rect_filled(rect, CornerRadius::same(4), p.bg_monitor);
+
+    let grid_color = Color32::from_rgba_unmultiplied(p.cyan.r(), p.cyan.g(), p.cyan.b(), 16);
     let grid_stroke = Stroke::new(1.0_f32, grid_color);
     let step = 34.0;
     let mut x = rect.left() + step;
     while x < rect.right() {
-        cp.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], grid_stroke);
+        cp.line_segment(
+            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+            grid_stroke,
+        );
         x += step;
     }
     let mut y = rect.top() + step;
     while y < rect.bottom() {
-        cp.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], grid_stroke);
+        cp.line_segment(
+            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+            grid_stroke,
+        );
         y += step;
+    }
+}
+
+/// Clean empty-workspace placeholder with subtle themed grid, target rings, optional HUD brackets & wrapped centered copy.
+pub fn paint_empty_workspace_hud(
+    painter: &egui::Painter,
+    rect: Rect,
+    title: &str,
+    subtitle: &str,
+    hint: &str,
+    draw_brackets: bool,
+) {
+    let p = pal();
+    paint_monitor_grid(painter, rect);
+    let cp = painter.with_clip_rect(rect);
+
+    if draw_brackets {
+        paint_hud_brackets(
+            &cp,
+            rect,
+            22.0,
+            Color32::from_rgba_unmultiplied(p.cyan.r(), p.cyan.g(), p.cyan.b(), 135),
+        );
     }
 
     let c = rect.center();
-    let ring_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 132, 0, 42));
-    cp.circle_stroke(c - Vec2::new(0.0, 28.0), 46.0, ring_stroke);
+    let ring_center = c - Vec2::new(0.0, 34.0);
     cp.circle_stroke(
-        c - Vec2::new(0.0, 28.0),
-        62.0,
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 174, 34, 28)),
+        ring_center,
+        42.0,
+        Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(p.cyan.r(), p.cyan.g(), p.cyan.b(), 42),
+        ),
+    );
+    cp.circle_stroke(
+        ring_center,
+        58.0,
+        Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(p.violet.r(), p.violet.g(), p.violet.b(), 28),
+        ),
     );
 
     cp.text(
-        c - Vec2::new(0.0, 28.0),
+        ring_center,
         Align2::CENTER_CENTER,
+        title,
+        FontId::monospace(21.0),
+        p.cyan_bright,
+    );
+
+    let max_text_w = (rect.width() - 48.0).max(140.0);
+    let sub_galley = cp.fonts(|f| {
+        let mut job = egui::text::LayoutJob::simple(
+            subtitle.to_owned(),
+            FontId::proportional(13.5),
+            p.text_primary,
+            max_text_w,
+        );
+        job.halign = egui::Align::Center;
+        f.layout_job(job)
+    });
+    let sub_y = c.y + 8.0;
+    cp.galley(
+        Pos2::new(c.x, sub_y),
+        sub_galley.clone(),
+        p.text_primary,
+    );
+
+    let hint_galley = cp.fonts(|f| {
+        let mut job = egui::text::LayoutJob::simple(
+            hint.to_owned(),
+            FontId::proportional(12.0),
+            p.text_secondary,
+            max_text_w,
+        );
+        job.halign = egui::Align::Center;
+        f.layout_job(job)
+    });
+    let hint_y = sub_y + sub_galley.size().y + 8.0;
+    cp.galley(
+        Pos2::new(c.x, hint_y),
+        hint_galley,
+        p.text_secondary,
+    );
+}
+
+/// Clip Editor empty-viewport placeholder sharing the same grid + target rings.
+pub fn paint_standby_hud(painter: &egui::Painter, rect: Rect) {
+    paint_empty_workspace_hud(
+        painter,
+        rect,
         "CLIPATRON9000",
-        FontId::monospace(23.0),
-        CYAN_BRIGHT,
-    );
-    cp.text(
-        c - Vec2::new(0.0, 2.0),
-        Align2::CENTER_CENTER,
         "No Video Loaded",
-        FontId::proportional(14.0),
-        TEXT_PRIMARY,
-    );
-    cp.text(
-        c + Vec2::new(0.0, 24.0),
-        Align2::CENTER_CENTER,
         "Paste a video or GIF URL/path above, click Browse, or drop a file here.",
-        FontId::proportional(13.0),
-        TEXT_SECONDARY,
+        false,
     );
 }
 
@@ -347,7 +662,7 @@ pub fn paint_app_icon_or_fallback(
             rect,
             CornerRadius::same(5),
             Color32::from_rgb(252, 244, 232),
-            Stroke::new(1.2_f32, CYAN),
+            Stroke::new(1.2_f32, cyan()),
             egui::StrokeKind::Inside,
         );
         let inner = rect.shrink(2.0);
@@ -372,14 +687,14 @@ pub fn paint_wireframe_scissors_icon(painter: &egui::Painter, rect: Rect) {
     painter.rect(
         rect,
         CornerRadius::same((s * 0.22).round().max(3.0) as u8),
-        BG_VOID,
-        Stroke::new(1.0_f32, BORDER_DECK),
+        bg_void(),
+        Stroke::new(1.0_f32, border_deck()),
         egui::StrokeKind::Inside,
     );
 
-    let wire = Stroke::new((s * 0.068).max(1.25), CYAN);
-    let wire_hi = Stroke::new((s * 0.068).max(1.25), CYAN_BRIGHT);
-    let wire_lo = Stroke::new((s * 0.068).max(1.25), VIOLET);
+    let wire = Stroke::new((s * 0.068).max(1.25), cyan());
+    let wire_hi = Stroke::new((s * 0.068).max(1.25), cyan_bright());
+    let wire_lo = Stroke::new((s * 0.068).max(1.25), violet());
 
     let r = s * 0.11;
     painter.circle_stroke(p(0.29, 0.33), r, wire_hi);
@@ -390,8 +705,8 @@ pub fn paint_wireframe_scissors_icon(painter: &egui::Painter, rect: Rect) {
     painter.circle(
         piv,
         (s * 0.055).max(1.8),
-        BG_VOID,
-        Stroke::new(1.1_f32, CYAN_BRIGHT),
+        bg_void(),
+        Stroke::new(1.1_f32, cyan_bright()),
     );
 }
 
@@ -405,7 +720,7 @@ mod tests {
         let defs = build_ui_font_definitions();
         let required_ui_chars = [
             // UI symbols, arrows, math & emoji
-            '←', '→', '↔', '−', '▣', '▲', '▶', '▼', '◀', '♪', '✓', '✗', '✦', '°', '±', '²', '×',
+            '←', '→', '↔', '−', '■', '▣', '▲', '▶', '▼', '◀', '♪', '✓', '✗', '✦', '°', '±', '²', '×',
             '–', '—', '•', '…', '∑', '∞', '√', '≠', '🔥', '😂',
             // European: Latin-Ext, Vietnamese, Greek, Cyrillic
             'é', 'ñ', 'ü', 'ß', 'Ł', 'ệ', 'Ω', 'π', 'Ж', 'Я',

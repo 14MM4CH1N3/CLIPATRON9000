@@ -305,5 +305,16 @@ mod tests {
         assert_eq!(loaded.speed_regions[0].speed, 2.0);
         assert!(!loaded.export_allow_resize);
         assert_eq!(loaded.export_target_mb_input, "15.0");
+
+        // AppSettings JSON roundtrip (including custom theme colors & export defaults)
+        let mut s = crate::platform::AppSettings::default();
+        s.default_export_kind = "image".to_string();
+        s.default_still_format = StillImageFormat::WebP;
+        s.theme_colors = crate::theme::ThemeColors::cyber_cyan();
+        let js = serde_json::to_string(&s).expect("serialize settings");
+        let back: crate::platform::AppSettings = serde_json::from_str(&js).expect("deserialize settings");
+        assert_eq!(back.default_export_kind, "image");
+        assert_eq!(back.default_still_format, StillImageFormat::WebP);
+        assert_eq!(back.theme_colors, crate::theme::ThemeColors::cyber_cyan());
     }
 }
