@@ -326,6 +326,7 @@ pub fn paint_standby_hud(painter: &egui::Painter, rect: Rect) {
 pub const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 /// Render the embedded app icon inside `rect` (or fall back cleanly if unavailable).
+#[allow(dead_code)]
 pub fn paint_app_icon_or_fallback(
     ctx: &egui::Context,
     painter: &egui::Painter,

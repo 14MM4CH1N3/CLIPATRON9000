@@ -5033,10 +5033,6 @@ impl ClipatronApp {
                     .show(ui, |ui| {
                         // Branded CLIPATRON9000 header
                         ui.horizontal(|ui| {
-                            let (icon_rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-                            theme::paint_app_icon_or_fallback(ctx, ui.painter(), icon_rect);
-                            ui.add_space(4.0);
                             ui.label(
                                 RichText::new("CLIPATRON")
                                     .monospace()
