@@ -410,6 +410,10 @@ pub struct ImageOverlay {
     pub source_end_secs: Option<f64>,
     pub audio_fx: crate::export::AudioFxSettings,
     pub item_effects: Vec<crate::effects::VideoEffect>,
+    /// Optional entrance / transition animation (Slam Top/Bottom, Slide, Pop In, Bounce).
+    pub entrance_anim: crate::caption::TextAnimationKind,
+    /// Duration of the entrance animation in seconds (no 10s cap — up to 3600s).
+    pub entrance_anim_duration_secs: f32,
 }
 
 impl ImageOverlay {
@@ -451,6 +455,8 @@ impl ImageOverlay {
             source_end_secs: None,
             audio_fx: crate::export::AudioFxSettings::default(),
             item_effects: Vec::new(),
+            entrance_anim: crate::caption::TextAnimationKind::None,
+            entrance_anim_duration_secs: 0.55,
         }
     }
 
@@ -512,6 +518,8 @@ impl ImageOverlay {
                     source_end_secs: None,
                     audio_fx: crate::export::AudioFxSettings::default(),
                     item_effects: Vec::new(),
+                    entrance_anim: crate::caption::TextAnimationKind::None,
+                    entrance_anim_duration_secs: 0.55,
                 });
             }
         }
@@ -559,6 +567,8 @@ impl ImageOverlay {
             source_end_secs: None,
             audio_fx: crate::export::AudioFxSettings::default(),
             item_effects: Vec::new(),
+            entrance_anim: crate::caption::TextAnimationKind::None,
+            entrance_anim_duration_secs: 0.55,
         })
     }
 
@@ -723,6 +733,7 @@ impl ImageOverlay {
             || self.applied_transforms.iter().any(|t| t.enabled)
             || self.fade_in_secs > 0.005
             || self.fade_out_secs > 0.005
+            || self.entrance_anim != crate::caption::TextAnimationKind::None
     }
 
     /// Summary tags of all active effects/transforms on this overlay (for layer list badges).
@@ -735,6 +746,9 @@ impl ImageOverlay {
                     tags.push(tag);
                 }
             }
+        }
+        if self.entrance_anim != crate::caption::TextAnimationKind::None {
+            tags.push(self.entrance_anim.label());
         }
         if self.keyframes.len() >= 2 && !tags.contains(&"KF") {
             tags.push("KF");
@@ -813,8 +827,18 @@ impl ImageOverlay {
         );
         // 2) Stack all enabled tracked timed transforms on top
         apply_transform_effects_to_pose(&mut pose, &self.applied_transforms, t_secs, 0.05, 4.0);
-        // 3) Apply optional Fade-In / Fade-Out envelope
+        // 2b) Apply optional entrance / transition animation (Slam Top/Bottom, Slide, Pop In, Bounce)
         let ov_start = self.start_secs.unwrap_or(clip_start_secs);
+        if self.entrance_anim != crate::caption::TextAnimationKind::None {
+            let elapsed = (t_secs - ov_start).max(0.0);
+            pose = crate::caption::apply_entrance_animation(
+                self.entrance_anim,
+                self.entrance_anim_duration_secs,
+                elapsed,
+                pose,
+            );
+        }
+        // 3) Apply optional Fade-In / Fade-Out envelope
         let ov_end = self
             .end_secs
             .or_else(|| (clip_end_secs > 0.0).then_some(clip_end_secs));
@@ -1736,6 +1760,8 @@ fn load_video_overlay(id: u64, name: String, path: PathBuf) -> Result<ImageOverl
         source_end_secs: None,
         audio_fx: crate::export::AudioFxSettings::default(),
         item_effects: Vec::new(),
+        entrance_anim: crate::caption::TextAnimationKind::None,
+        entrance_anim_duration_secs: 0.55,
     })
 }
 
@@ -1987,5 +2013,20 @@ mod tests {
         let p_disabled = tracked.evaluate_pose_at(3.0, 0.0, 4.0);
         assert!((p_disabled.rotation_deg - 0.0).abs() < 1e-3);
         assert!((p_disabled.opacity - 0.5).abs() < 1e-3);
+
+        // Entrance / transition animation works on ImageOverlay (including >10s duration)
+        let mut anim_ov = ImageOverlay::from_rgba_image(
+            3,
+            "slam.png".to_string(),
+            PathBuf::from("slam.png"),
+            RgbaImage::from_pixel(24, 24, Rgba([0, 200, 255, 255])),
+        );
+        anim_ov.entrance_anim = crate::caption::TextAnimationKind::SlamTop;
+        anim_ov.entrance_anim_duration_secs = 20.0;
+        assert!(anim_ov.has_motion_animation());
+        let p_start = anim_ov.evaluate_pose_at(0.0, 0.0, 25.0);
+        let p_done = anim_ov.evaluate_pose_at(20.0, 0.0, 25.0);
+        assert!(p_start.pos_y < 0.0 && p_start.scale > anim_ov.scale * 1.3);
+        assert!((p_done.pos_y - anim_ov.pos_y).abs() < 1e-4);
     }
 }

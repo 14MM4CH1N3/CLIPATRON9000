@@ -585,6 +585,8 @@ pub enum TextAnimationKind {
     None,
     SlamTop,
     SlamBottom,
+    SlideTop,
+    SlideBottom,
     SlideLeft,
     SlideRight,
     PopIn,
@@ -593,14 +595,29 @@ pub enum TextAnimationKind {
 }
 
 impl TextAnimationKind {
-    pub const ALL: [TextAnimationKind; 8] = [
+    pub const ALL: [TextAnimationKind; 10] = [
         TextAnimationKind::None,
         TextAnimationKind::SlamTop,
         TextAnimationKind::SlamBottom,
+        TextAnimationKind::SlideTop,
+        TextAnimationKind::SlideBottom,
         TextAnimationKind::SlideLeft,
         TextAnimationKind::SlideRight,
         TextAnimationKind::PopIn,
         TextAnimationKind::Typewriter,
+        TextAnimationKind::Bounce,
+    ];
+
+    /// Transition / entrance animations applicable to any image, GIF, or video overlay (all except Typewriter).
+    pub const OVERLAY_ALL: [TextAnimationKind; 9] = [
+        TextAnimationKind::None,
+        TextAnimationKind::SlamTop,
+        TextAnimationKind::SlamBottom,
+        TextAnimationKind::SlideTop,
+        TextAnimationKind::SlideBottom,
+        TextAnimationKind::SlideLeft,
+        TextAnimationKind::SlideRight,
+        TextAnimationKind::PopIn,
         TextAnimationKind::Bounce,
     ];
 
@@ -609,6 +626,8 @@ impl TextAnimationKind {
             TextAnimationKind::None => "None",
             TextAnimationKind::SlamTop => "Slam Top",
             TextAnimationKind::SlamBottom => "Slam Bottom",
+            TextAnimationKind::SlideTop => "Slide Top",
+            TextAnimationKind::SlideBottom => "Slide Bottom",
             TextAnimationKind::SlideLeft => "Slide Left",
             TextAnimationKind::SlideRight => "Slide Right",
             TextAnimationKind::PopIn => "Pop In",
@@ -2610,7 +2629,7 @@ fn eval_animated_caption_pose(
     let mut tw_idx: Option<usize> = None;
     if layer.animation != TextAnimationKind::None {
         if layer.animation == TextAnimationKind::Typewriter && !layer.typewriter_stages.is_empty() {
-            let dur = layer.anim_duration_secs.clamp(0.05, 10.0) as f64;
+            let dur = layer.anim_duration_secs.clamp(0.05, 3600.0) as f64;
             let u = (elapsed / dur).clamp(0.0, 1.0);
             let n = layer.typewriter_stages.len();
             let k = ((u * n as f64).ceil() as usize).clamp(1, n);
@@ -2906,58 +2925,98 @@ pub fn render_animated_caption_layer_mkv(
     Ok((box_x, box_y, box_w, box_h, fps))
 }
 
-/// Evaluate a simple freeform text entrance/loop animation (`SlamTop`, `Typewriter`, `PopIn`, etc.).
-pub fn apply_text_animation(
+/// Shared entrance / transition pose animation for text, images, GIFs, and video overlays.
+/// - `SlamTop` / `SlamBottom`: heavy accelerating gravity slam (`k^3`) with incoming scale rush + damped impact squash/rebound & shudder!
+/// - `SlideTop` / `SlideBottom` / `SlideLeft` / `SlideRight`: smooth cubic ease-out glide into position.
+/// - `PopIn`: elastic scale pop-in with overshoot.
+/// - `Bounce`: continuous rhythmic bounce.
+pub fn apply_entrance_animation(
     kind: TextAnimationKind,
     dur_secs: f32,
     elapsed_secs: f64,
     mut pose: EvaluatedOverlayPose,
+) -> EvaluatedOverlayPose {
+    if kind == TextAnimationKind::None || kind == TextAnimationKind::Typewriter {
+        return pose;
+    }
+    let dur = dur_secs.clamp(0.05, 3600.0);
+    let u = (elapsed_secs.max(0.0) as f32 / dur).clamp(0.0, 1.0);
+    let ease_out_cubic = 1.0 - (1.0 - u).powi(3);
+    match kind {
+        TextAnimationKind::None | TextAnimationKind::Typewriter => pose,
+        TextAnimationKind::SlamTop | TextAnimationKind::SlamBottom => {
+            let dir = if kind == TextAnimationKind::SlamTop { -1.0 } else { 1.0 };
+            if u < 0.55 {
+                // Phase 1: Accelerating gravity slam + dramatic incoming oversized rush
+                let k = (u / 0.55).clamp(0.0, 1.0);
+                let drop = k * k * k;
+                pose.pos_y += dir * (1.0 - drop) * 0.85;
+                pose.scale *= 1.45 - 0.45 * drop;
+            } else if u < 1.0 {
+                // Phase 2: Heavy impact hit — damped squash/rebound, recoil bounce & brief shudder
+                let imp = ((u - 0.55) / 0.45).clamp(0.0, 1.0);
+                let decay = (-imp * 5.2).exp() * (1.0 - imp);
+                pose.scale *= (1.0 - 0.18 * decay * (imp * 14.0).sin()).max(0.2);
+                pose.pos_y -= dir * 0.045 * decay * (imp * 15.0).sin();
+                pose.pos_x += 0.018 * decay * (imp * 29.0).sin();
+                pose.rotation_deg += 4.2 * decay * (imp * 21.0).sin();
+            }
+            pose
+        }
+        TextAnimationKind::SlideTop => {
+            pose.pos_y -= (1.0 - ease_out_cubic) * 0.72;
+            pose
+        }
+        TextAnimationKind::SlideBottom => {
+            pose.pos_y += (1.0 - ease_out_cubic) * 0.72;
+            pose
+        }
+        TextAnimationKind::SlideLeft => {
+            pose.pos_x -= (1.0 - ease_out_cubic) * 0.78;
+            pose
+        }
+        TextAnimationKind::SlideRight => {
+            pose.pos_x += (1.0 - ease_out_cubic) * 0.78;
+            pose
+        }
+        TextAnimationKind::PopIn => {
+            let overshoot = (u * std::f32::consts::PI).sin() * 0.16;
+            pose.scale *= (0.06 + 0.94 * ease_out_cubic + overshoot).max(0.05);
+            pose
+        }
+        TextAnimationKind::Bounce => {
+            pose.pos_y -= (elapsed_secs as f32 * 7.5).sin().abs() * 0.06;
+            pose
+        }
+    }
+}
+
+/// Evaluate a freeform text entrance/loop animation (`SlamTop`, `SlideTop`, `Typewriter`, `PopIn`, etc.).
+pub fn apply_text_animation(
+    kind: TextAnimationKind,
+    dur_secs: f32,
+    elapsed_secs: f64,
+    pose: EvaluatedOverlayPose,
     full_text: &str,
 ) -> (EvaluatedOverlayPose, String) {
     if kind == TextAnimationKind::None {
         return (pose, full_text.to_string());
     }
-    let dur = dur_secs.max(0.05);
-    let u = (elapsed_secs.max(0.0) as f32 / dur).clamp(0.0, 1.0);
-    let ease = 1.0 - (1.0 - u) * (1.0 - u);
-    match kind {
-        TextAnimationKind::None => (pose, full_text.to_string()),
-        TextAnimationKind::SlamTop => {
-            pose.pos_y -= (1.0 - ease) * 0.65;
-            (pose, full_text.to_string())
+    if kind == TextAnimationKind::Typewriter {
+        let dur = dur_secs.clamp(0.05, 3600.0);
+        let u = (elapsed_secs.max(0.0) as f32 / dur).clamp(0.0, 1.0);
+        let total = full_text.chars().count();
+        if total == 0 || u >= 0.999 {
+            return (pose, full_text.to_string());
         }
-        TextAnimationKind::SlamBottom => {
-            pose.pos_y += (1.0 - ease) * 0.65;
-            (pose, full_text.to_string())
-        }
-        TextAnimationKind::SlideLeft => {
-            pose.pos_x -= (1.0 - ease) * 0.75;
-            (pose, full_text.to_string())
-        }
-        TextAnimationKind::SlideRight => {
-            pose.pos_x += (1.0 - ease) * 0.75;
-            (pose, full_text.to_string())
-        }
-        TextAnimationKind::PopIn => {
-            let overshoot = (u * std::f32::consts::PI).sin() * 0.14;
-            pose.scale *= (0.08 + 0.92 * ease + overshoot).max(0.05);
-            (pose, full_text.to_string())
-        }
-        TextAnimationKind::Bounce => {
-            pose.pos_y -= (elapsed_secs as f32 * 7.5).sin().abs() * 0.06;
-            (pose, full_text.to_string())
-        }
-        TextAnimationKind::Typewriter => {
-            let total = full_text.chars().count();
-            if total == 0 || u >= 0.999 {
-                (pose, full_text.to_string())
-            } else {
-                let keep = ((u * total as f32).ceil() as usize).clamp(1, total);
-                let sliced: String = full_text.chars().take(keep).collect();
-                (pose, sliced)
-            }
-        }
+        let keep = ((u * total as f32).ceil() as usize).clamp(1, total);
+        let sliced: String = full_text.chars().take(keep).collect();
+        return (pose, sliced);
     }
+    (
+        apply_entrance_animation(kind, dur_secs, elapsed_secs, pose),
+        full_text.to_string(),
+    )
 }
 
 fn paint_text_bg_box(img: &mut RgbaImage, bg: TextBackgroundSettings) {
@@ -5022,6 +5081,18 @@ mod tests {
         };
         let (p_slam, _) = apply_text_animation(TextAnimationKind::SlamTop, 0.5, 0.0, pose, "HELLO");
         assert!(p_slam.pos_y < 0.0, "SlamTop should start above target");
+        assert!(p_slam.scale > 1.3, "SlamTop should rush in oversized for heavy impact, got {}", p_slam.scale);
+        let (p_slam_imp, _) = apply_text_animation(TextAnimationKind::SlamTop, 1.0, 0.62, pose, "HELLO");
+        assert!(
+            p_slam_imp.rotation_deg.abs() > 0.1 || (p_slam_imp.scale - 1.0).abs() > 0.01,
+            "SlamTop should exhibit impact recoil/squash after hitting target"
+        );
+        let (p_slide_top, _) = apply_text_animation(TextAnimationKind::SlideTop, 1.0, 0.0, pose, "HELLO");
+        assert!(p_slide_top.pos_y < 0.0 && (p_slide_top.scale - 1.0).abs() < 1e-4, "SlideTop should slide smoothly with constant scale");
+        // Duration > 10s must NOT clamp to 10s
+        let (p_slow_12, _) = apply_text_animation(TextAnimationKind::SlideLeft, 25.0, 12.5, pose, "HELLO");
+        let (p_slow_25, _) = apply_text_animation(TextAnimationKind::SlideLeft, 25.0, 25.0, pose, "HELLO");
+        assert!(p_slow_12.pos_x < p_slow_25.pos_x - 0.05, "25s transition must still be animating at t=12.5s");
         let (p_end, t_end) =
             apply_text_animation(TextAnimationKind::Typewriter, 0.5, 0.5, pose, "HELLO");
         assert_eq!(t_end, "HELLO");

@@ -136,6 +136,10 @@ enum AppMode {
     Combine,
 }
 
+/// Sentinel value for `selected_free_text_id` meaning NO freeform text block is selected
+/// (`0` represents the primary freeform text block, while `1..` represent extra freeform blocks).
+const FREE_TEXT_NONE: u64 = u64::MAX;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SideTab {
     Export,
@@ -2082,21 +2086,28 @@ impl ClipatronApp {
     }
 
     /// Deselect all active overlays, audio tracks, effects, speed/mute/audio-FX regions, text items,
-    /// and interactive viewport pickers (triggered by clicking the top-left VIDEO timeline header).
-    fn deselect_all_timeline_items(&mut self) {
+    /// interactive viewport pickers, and any focused text field (triggered by clicking VIDEO in the timeline).
+    fn deselect_all_timeline_items(&mut self, ctx: &egui::Context) {
         self.selected_overlay_id = None;
         self.selected_audio_id = None;
         self.selected_effect_id = None;
         self.selected_mute_region_id = None;
         self.selected_speed_region_id = None;
         self.selected_audio_effect_id = None;
-        self.selected_free_text_id = 0;
+        self.selected_free_text_id = FREE_TEXT_NONE;
+        self.dragging_overlay_id = None;
+        self.dragging_free_text_id = None;
         self.group_selection.clear();
         self.timeline_paint_target = None;
         self.viewport_zone_select_effect_id = None;
         self.viewport_zone_drag_start = None;
         self.viewport_focus_pick_effect_id = None;
         self.item_timeline_overlay_id = None;
+        ctx.memory_mut(|m| {
+            if let Some(fid) = m.focused() {
+                m.surrender_focus(fid);
+            }
+        });
     }
 
     /// Create a new timed paintable Audio FX region (optionally preconfigured) and enter Paint mode.
@@ -3900,20 +3911,32 @@ impl ClipatronApp {
             HoveredTimelineItem::MuteRegion(id) => {
                 self.remove_mute_region_by_id(id, ctx);
             }
-            HoveredTimelineItem::TimedText(target) => match target {
-                TimedTextTarget::TopBottom => {
-                    self.caption.top_bottom_timed = false;
-                }
-                TimedTextTarget::FreePrimary => {
-                    self.caption.free_primary_timed = false;
-                }
-                TimedTextTarget::ExtraFree(id) => {
-                    self.caption.extra_free_texts.retain(|it| it.id != id);
-                    if self.selected_free_text_id == id {
-                        self.selected_free_text_id = 0;
+            HoveredTimelineItem::TimedText(target) => {
+                self.push_undo_now();
+                match target {
+                    TimedTextTarget::TopBottom => {
+                        self.caption.top_text.clear();
+                        self.caption.bottom_text.clear();
+                        self.caption.top_bottom_timed = false;
+                    }
+                    TimedTextTarget::FreePrimary => {
+                        self.caption.free_text.clear();
+                        self.caption.free_primary_timed = false;
+                        if self.caption.extra_free_texts.is_empty() {
+                            self.caption.free_enabled = false;
+                        }
+                        if self.selected_free_text_id == 0 {
+                            self.selected_free_text_id = FREE_TEXT_NONE;
+                        }
+                    }
+                    TimedTextTarget::ExtraFree(id) => {
+                        self.caption.extra_free_texts.retain(|it| it.id != id);
+                        if self.selected_free_text_id == id {
+                            self.selected_free_text_id = FREE_TEXT_NONE;
+                        }
                     }
                 }
-            },
+            }
             HoveredTimelineItem::Effect(id) => {
                 self.effects.retain(|e| e.id != id);
                 if self.selected_effect_id == Some(id) {
@@ -4111,6 +4134,8 @@ impl ClipatronApp {
             o.audio_pitch_semitones.to_bits().hash(&mut h);
             o.playback_speed.to_bits().hash(&mut h);
             o.loop_playback.hash(&mut h);
+            o.entrance_anim.hash(&mut h);
+            o.entrance_anim_duration_secs.to_bits().hash(&mut h);
         }
         self.caption.render_key(1, 1).hash(&mut h);
         self.caption.top_bottom_timed.hash(&mut h);
@@ -4426,14 +4451,16 @@ impl ClipatronApp {
                 .and_then(|id| self.effects.iter().find(|e| e.id == id).cloned())
                 .map(ClipboardItem::Effect),
             SideTab::Text => {
-                if self.selected_free_text_id > 0 {
+                if self.selected_free_text_id != FREE_TEXT_NONE && self.selected_free_text_id > 0 {
                     self.caption
                         .extra_free_texts
                         .iter()
                         .find(|t| t.id == self.selected_free_text_id)
                         .cloned()
                         .map(ClipboardItem::FreeText)
-                } else if !self.caption.free_text.trim().is_empty() {
+                } else if self.selected_free_text_id == 0
+                    && !self.caption.free_text.trim().is_empty()
+                {
                     Some(ClipboardItem::FreeText(FloatingTextItem {
                         id: 0,
                         text: self.caption.free_text.clone(),
@@ -4848,15 +4875,15 @@ impl ClipatronApp {
         // Remove hovered timeline item or selected image/text overlay with Backspace or Delete (when not typing)
         if !ctx.wants_keyboard_input() && !self.is_exporting() {
             let can_del_hover = self.hovered_timeline_item.is_some();
-            let can_del_overlay =
-                self.side_tab == SideTab::Images && self.selected_overlay_id.is_some();
-            let can_del_text = self.side_tab == SideTab::Text
-                && (self.selected_free_text_id > 0
-                    || self.caption.free_enabled
-                    || !self.caption.top_text.is_empty()
+            let can_del_overlay = self.selected_overlay_id.is_some();
+            let can_del_free_text = self.caption.free_enabled
+                && self.selected_free_text_id != FREE_TEXT_NONE
+                && (self.selected_free_text_id > 0 || !self.caption.free_text.is_empty());
+            let can_del_text_tab = self.side_tab == SideTab::Text
+                && (!self.caption.top_text.is_empty()
                     || !self.caption.bottom_text.is_empty()
                     || !self.caption.caption_text.is_empty());
-            if can_del_hover || can_del_overlay || can_del_text {
+            if can_del_hover || can_del_overlay || can_del_free_text || can_del_text_tab {
                 let del_pressed = ctx.input_mut(|i| {
                     i.consume_key(Modifiers::NONE, Key::Backspace)
                         || i.consume_key(Modifiers::NONE, Key::Delete)
@@ -4864,25 +4891,45 @@ impl ClipatronApp {
                 if del_pressed {
                     if let Some(hovered) = self.hovered_timeline_item {
                         self.delete_hovered_timeline_item(hovered, ctx);
+                    } else if can_del_free_text && self.side_tab == SideTab::Text {
+                        self.push_undo_now();
+                        if self.selected_free_text_id > 0 {
+                            let tid = self.selected_free_text_id;
+                            self.caption.extra_free_texts.retain(|t| t.id != tid);
+                            self.selected_free_text_id = FREE_TEXT_NONE;
+                        } else {
+                            self.caption.free_text.clear();
+                            self.caption.free_primary_timed = false;
+                            if self.caption.extra_free_texts.is_empty() {
+                                self.caption.free_enabled = false;
+                            }
+                            self.selected_free_text_id = FREE_TEXT_NONE;
+                        }
                     } else if can_del_overlay {
+                        self.push_undo_now();
                         self.remove_selected_overlay(ctx);
-                    } else if self.selected_free_text_id > 0 {
-                        let tid = self.selected_free_text_id;
-                        self.caption.extra_free_texts.retain(|t| t.id != tid);
-                        self.selected_free_text_id = self
-                            .caption
-                            .extra_free_texts
-                            .first()
-                            .map(|t| t.id)
-                            .unwrap_or(0);
-                    } else if self.caption.free_enabled && !self.caption.free_text.is_empty() {
-                        self.caption.free_text.clear();
-                        self.caption.free_enabled = false;
+                    } else if can_del_free_text {
+                        self.push_undo_now();
+                        if self.selected_free_text_id > 0 {
+                            let tid = self.selected_free_text_id;
+                            self.caption.extra_free_texts.retain(|t| t.id != tid);
+                            self.selected_free_text_id = FREE_TEXT_NONE;
+                        } else {
+                            self.caption.free_text.clear();
+                            self.caption.free_primary_timed = false;
+                            if self.caption.extra_free_texts.is_empty() {
+                                self.caption.free_enabled = false;
+                            }
+                            self.selected_free_text_id = FREE_TEXT_NONE;
+                        }
                     } else if !self.caption.caption_text.is_empty() {
+                        self.push_undo_now();
                         self.caption.caption_text.clear();
                     } else if !self.caption.top_text.is_empty() {
+                        self.push_undo_now();
                         self.caption.top_text.clear();
                     } else if !self.caption.bottom_text.is_empty() {
+                        self.push_undo_now();
                         self.caption.bottom_text.clear();
                     }
                 }
@@ -9114,6 +9161,35 @@ impl ClipatronApp {
                                 ui.separator();
                                 ui.add_space(4.0);
 
+                                // Entrance / Transition animation (Slam Top/Bottom, Slide, Pop In, Bounce)
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("Transition")
+                                            .size(11.0)
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
+                                    egui::ComboBox::from_id_salt(("ov_entrance_anim", ov.id))
+                                        .width(116.0)
+                                        .truncate()
+                                        .selected_text(ov.entrance_anim.label())
+                                        .show_ui(ui, |ui| {
+                                            for kind in crate::caption::TextAnimationKind::OVERLAY_ALL {
+                                                ui.selectable_value(&mut ov.entrance_anim, kind, kind.label());
+                                            }
+                                        });
+                                    if ov.entrance_anim != crate::caption::TextAnimationKind::None {
+                                        ui.add(
+                                            egui::DragValue::new(&mut ov.entrance_anim_duration_secs)
+                                                .range(0.05..=3600.0)
+                                                .speed(0.05)
+                                                .suffix("s"),
+                                        )
+                                        .on_hover_text("Transition / entrance animation duration in seconds");
+                                    }
+                                });
+
+                                ui.add_space(4.0);
+
                                 // ANIMATION: Timed Transforms ("Rotate / Move / Scale / Fade from X to Y") + Tracked Effects List
                                 ui.label(
                                     RichText::new("TIMED TRANSFORMS & ANIMATION")
@@ -10802,19 +10878,22 @@ impl ClipatronApp {
                         });
                     });
 
-                    // Ensure selected_free_text_id points to a valid block
-                    if self.selected_free_text_id != 0
+                    // Ensure selected_free_text_id points to a valid block (preserve FREE_TEXT_NONE when deselected!)
+                    if self.selected_free_text_id != FREE_TEXT_NONE
+                        && self.selected_free_text_id != 0
                         && !self
                             .caption
                             .extra_free_texts
                             .iter()
                             .any(|it| it.id == self.selected_free_text_id)
                     {
-                        self.selected_free_text_id = 0;
+                        self.selected_free_text_id = FREE_TEXT_NONE;
                     }
 
-                    // Compact selector chips when there are multiple floating text blocks
-                    if !self.caption.extra_free_texts.is_empty() {
+                    // Compact selector chips when there are multiple floating text blocks or none selected
+                    if !self.caption.extra_free_texts.is_empty()
+                        || self.selected_free_text_id == FREE_TEXT_NONE
+                    {
                         ui.add_space(3.0);
                         let mut remove_extra: Option<u64> = None;
                         ui.horizontal_wrapped(|ui| {
@@ -11411,6 +11490,12 @@ impl ClipatronApp {
                         ) {
                             jump_to_text_kf = Some(jt);
                         }
+                    } else {
+                        ui.label(
+                            RichText::new("No text block selected — click a block above or on the video to edit it.")
+                                .size(10.5)
+                                .color(theme::TEXT_MUTED),
+                        );
                     }
                 });
             }
@@ -11885,7 +11970,8 @@ impl ClipatronApp {
                             || !self.audio_effect_regions.is_empty()
                             || self.caption.has_any_timed_text()
                             || (self.images_enabled && !self.overlays.is_empty());
-                        let gutter_w: f32 = if show_lanes { 112.0 } else { 0.0 };
+                        let show_video_gutter = show_lanes || has_media;
+                        let gutter_w: f32 = if show_video_gutter { 112.0 } else { 0.0 };
                         let full_w = ui.available_width().max(180.0);
                         let rail_w = (full_w - gutter_w).max(120.0);
 
@@ -11920,7 +12006,7 @@ impl ClipatronApp {
                         );
                         let video_rail_rect = rail_rect;
 
-                        if show_lanes {
+                        if show_video_gutter {
                             let gutter_rect = egui::Rect::from_min_max(
                                 row_rect.min,
                                 egui::pos2(rail_rect.left() - 6.0, row_rect.bottom()),
@@ -11936,7 +12022,7 @@ impl ClipatronApp {
                                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
                             if vid_g_resp.clicked() {
-                                self.deselect_all_timeline_items();
+                                self.deselect_all_timeline_items(ctx);
                             }
                             ui.painter().rect(
                                 gutter_rect,
@@ -12350,6 +12436,7 @@ impl ClipatronApp {
                                     }
                                 }
                             } else if video_resp.clicked() && self.timeline_drag.is_none() {
+                                self.deselect_all_timeline_items(ctx);
                                 if let Some(pos) = pointer_pos {
                                     let t = x_to_time(rail_rect, pos.x);
                                     self.player.seek_to(t, ctx);
@@ -17123,6 +17210,7 @@ impl ClipatronApp {
                                     .map(|(id, _)| *id);
 
                                 if let Some(ft_id) = pill_ft {
+                                    ctx.memory_mut(|m| if let Some(fid) = m.focused() { m.surrender_focus(fid); });
                                     self.dragging_free_text_id = Some(ft_id);
                                     self.selected_free_text_id = ft_id;
                                     self.side_tab = SideTab::Text;
@@ -17130,6 +17218,7 @@ impl ClipatronApp {
                                         grab_offset: (0.0, 0.0),
                                     };
                                 } else if let Some(ov_id) = pill_ov {
+                                    ctx.memory_mut(|m| if let Some(fid) = m.focused() { m.surrender_focus(fid); });
                                     self.dragging_overlay_id = Some(ov_id);
                                     self.selected_overlay_id = Some(ov_id);
                                     self.side_tab = SideTab::Images;
@@ -17137,6 +17226,7 @@ impl ClipatronApp {
                                         grab_offset: (0.0, 0.0),
                                     };
                                 } else if let Some((ft_id, mode)) = hit_test_free_text(pos) {
+                                    ctx.memory_mut(|m| if let Some(fid) = m.focused() { m.surrender_focus(fid); });
                                     self.dragging_free_text_id = Some(ft_id);
                                     self.selected_free_text_id = ft_id;
                                     self.free_text_drag_mode = mode;
@@ -17516,6 +17606,11 @@ impl ClipatronApp {
                             self.dragging_overlay_id = None;
                             self.dragging_free_text_id = None;
                         } else if drag_resp.clicked() {
+                            ctx.memory_mut(|m| {
+                                if let Some(fid) = m.focused() {
+                                    m.surrender_focus(fid);
+                                }
+                            });
                             if let Some(ft_id) = hovered_free_text_id {
                                 self.selected_free_text_id = ft_id;
                                 self.side_tab = SideTab::Text;
@@ -22402,6 +22497,8 @@ impl ClipatronApp {
                     source_end_secs: o.source_end_secs,
                     audio_fx: o.audio_fx.clone(),
                     item_effects: o.item_effects.clone(),
+                    entrance_anim: o.entrance_anim,
+                    entrance_anim_duration_secs: o.entrance_anim_duration_secs,
                 })
                 .collect(),
             images_enabled: self.images_enabled,
@@ -22575,6 +22672,8 @@ impl ClipatronApp {
                 ov.source_end_secs = ov_s.source_end_secs;
                 ov.audio_fx = ov_s.audio_fx;
                 ov.item_effects = ov_s.item_effects;
+                ov.entrance_anim = ov_s.entrance_anim;
+                ov.entrance_anim_duration_secs = ov_s.entrance_anim_duration_secs;
                 let cimg = ColorImage::from_rgba_unmultiplied(
                     [ov.image.width() as usize, ov.image.height() as usize],
                     ov.image.as_raw(),
@@ -23721,7 +23820,7 @@ fn render_text_bg_and_anim_controls(
         if *anim != crate::caption::TextAnimationKind::None {
             ui.add(
                 egui::DragValue::new(anim_dur)
-                    .range(0.05..=10.0)
+                    .range(0.05..=3600.0)
                     .speed(0.05)
                     .suffix("s"),
             );

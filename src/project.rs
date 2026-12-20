@@ -73,6 +73,14 @@ pub struct SavedOverlay {
     pub audio_fx: crate::export::AudioFxSettings,
     #[serde(default)]
     pub item_effects: Vec<crate::effects::VideoEffect>,
+    #[serde(default)]
+    pub entrance_anim: crate::caption::TextAnimationKind,
+    #[serde(default = "default_entrance_anim_dur")]
+    pub entrance_anim_duration_secs: f32,
+}
+
+fn default_entrance_anim_dur() -> f32 {
+    0.55
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
