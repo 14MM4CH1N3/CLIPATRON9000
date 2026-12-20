@@ -1,4 +1,251 @@
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PhonkPulseMode {
+    Off,
+    #[default]
+    Fixed130Bpm,
+    AudioBeatSync,
+}
+
+impl PhonkPulseMode {
+    pub const ALL: [PhonkPulseMode; 3] = [
+        PhonkPulseMode::Off,
+        PhonkPulseMode::Fixed130Bpm,
+        PhonkPulseMode::AudioBeatSync,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PhonkPulseMode::Off => "Off",
+            PhonkPulseMode::Fixed130Bpm => "130 BPM",
+            PhonkPulseMode::AudioBeatSync => "Audio Beat Sync",
+        }
+    }
+}
+
+/// One audio source contributing to the timeline beat-sync analyzer.
+#[derive(Debug, Clone)]
+pub struct BeatAudioSource {
+    pub path: PathBuf,
+    pub audio_track: Option<usize>,
+    pub source_start_secs: f64,
+    pub source_end_secs: Option<f64>,
+    pub timeline_start_secs: f64,
+    pub timeline_end_secs: f64,
+    pub playback_speed: f64,
+    pub volume: f32,
+    pub loop_audio: bool,
+}
+
+/// 50 Hz (20 ms hop) bass/kick beat-pump envelope extracted from the timeline's audio tracks.
+#[derive(Debug, Clone, Default)]
+pub struct BeatEnvelope {
+    pub sample_rate_hz: f32,
+    pub values: Vec<f32>,
+    pub beat_times: Vec<f64>,
+}
+
+impl BeatEnvelope {
+    /// Sample the smoothed beat-hit pump strength (`0.0..=1.0`) at `t_secs`.
+    pub fn sample_at(&self, t_secs: f64) -> f32 {
+        if self.values.is_empty() || self.sample_rate_hz <= 0.0 || t_secs < 0.0 {
+            return 0.0;
+        }
+        let f = (t_secs as f32) * self.sample_rate_hz;
+        let idx = f.floor() as usize;
+        if idx >= self.values.len() {
+            return 0.0;
+        }
+        let frac = f - idx as f32;
+        let a = self.values[idx];
+        let b = self.values.get(idx + 1).copied().unwrap_or(a);
+        (a * (1.0 - frac) + b * frac).clamp(0.0, 1.0)
+    }
+}
+
+/// Analyze bass/kick beat energy across all active timeline audio tracks using bundled FFmpeg.
+/// Runs fast (~30–60 ms for typical clips) by decoding 8 kHz mono low-passed (160 Hz) PCM.
+pub fn analyze_timeline_beat_envelope(
+    sources: &[BeatAudioSource],
+    total_duration_secs: f64,
+) -> BeatEnvelope {
+    const HOP_HZ: usize = 50; // 20 ms per bin
+    const SAMPLE_RATE: usize = 8000;
+    const SAMPLES_PER_HOP: usize = SAMPLE_RATE / HOP_HZ; // 160 samples = 20 ms
+
+    let total_dur = total_duration_secs.clamp(0.1, 3600.0);
+    let num_bins = ((total_dur * HOP_HZ as f64).ceil() as usize).clamp(1, HOP_HZ * 3600);
+    let mut energy = vec![0.0_f32; num_bins];
+
+    for src in sources {
+        if src.volume <= 0.001 || src.timeline_end_secs <= src.timeline_start_secs + 0.02 {
+            continue;
+        }
+        let spd = src.playback_speed.clamp(0.05, 100.0);
+        let tl_span = (src.timeline_end_secs - src.timeline_start_secs).max(0.05);
+        let needed_src_dur = if src.loop_audio {
+            src.source_end_secs
+                .map(|e| (e - src.source_start_secs).max(0.05))
+                .unwrap_or((tl_span * spd).min(300.0))
+        } else {
+            let max_by_end = src
+                .source_end_secs
+                .map(|e| (e - src.source_start_secs).max(0.05))
+                .unwrap_or(f64::INFINITY);
+            (tl_span * spd).min(max_by_end).min(300.0)
+        };
+
+        let mut cmd = crate::platform::tool_command("ffmpeg");
+        cmd.args(["-v", "error", "-nostdin"]);
+        if src.source_start_secs > 0.005 {
+            cmd.args(["-ss", &format!("{:.3}", src.source_start_secs)]);
+        }
+        cmd.arg("-i").arg(&src.path);
+        let map_spec = match src.audio_track {
+            Some(idx) => format!("0:a:{idx}"),
+            None => "0:a:0".to_string(),
+        };
+        cmd.args([
+            "-map",
+            &map_spec,
+            "-vn",
+            "-sn",
+            "-dn",
+            "-t",
+            &format!("{needed_src_dur:.3}"),
+            "-af",
+            "lowpass=f=160,highpass=f=28",
+            "-ac",
+            "1",
+            "-ar",
+            "8000",
+            "-f",
+            "s16le",
+            "pipe:1",
+        ]);
+        let Ok(out) = cmd.output() else {
+            continue;
+        };
+        if !out.status.success() || out.stdout.len() < SAMPLES_PER_HOP * 2 {
+            continue;
+        }
+        let pcm = &out.stdout;
+        let total_samples = pcm.len() / 2;
+        let src_hops = total_samples / SAMPLES_PER_HOP;
+        if src_hops == 0 {
+            continue;
+        }
+        let mut src_rms = Vec::with_capacity(src_hops);
+        for h in 0..src_hops {
+            let base = h * SAMPLES_PER_HOP * 2;
+            let mut sum_sq = 0.0_f64;
+            for k in 0..SAMPLES_PER_HOP {
+                let b0 = pcm[base + k * 2];
+                let b1 = pcm[base + k * 2 + 1];
+                let sample = i16::from_le_bytes([b0, b1]) as f64 / 32768.0;
+                sum_sq += sample * sample;
+            }
+            src_rms.push((sum_sq / SAMPLES_PER_HOP as f64).sqrt() as f32);
+        }
+
+        let start_bin = ((src.timeline_start_secs.max(0.0)) * HOP_HZ as f64).floor() as usize;
+        let end_bin = ((src.timeline_end_secs.min(total_dur)) * HOP_HZ as f64).ceil() as usize;
+        let vol = src.volume.clamp(0.0, 4.0);
+        for bin in start_bin..end_bin.min(num_bins) {
+            let rel_tl = (bin as f64 / HOP_HZ as f64) - src.timeline_start_secs;
+            if rel_tl < 0.0 {
+                continue;
+            }
+            let src_hop_f = rel_tl * spd * HOP_HZ as f64;
+            let src_idx = if src.loop_audio {
+                (src_hop_f.floor() as usize) % src_hops
+            } else {
+                let i = src_hop_f.floor() as usize;
+                if i >= src_hops {
+                    break;
+                }
+                i
+            };
+            energy[bin] += src_rms[src_idx] * vol;
+        }
+    }
+
+    build_beat_envelope_from_rms(&energy, HOP_HZ as f32)
+}
+
+/// Convert a 50 Hz bass RMS curve into a punchy onset/beat envelope + discrete beat peak timestamps.
+pub fn build_beat_envelope_from_rms(energy: &[f32], hop_hz: f32) -> BeatEnvelope {
+    let n = energy.len();
+    if n == 0 || hop_hz <= 0.0 {
+        return BeatEnvelope::default();
+    }
+    let max_e = energy.iter().copied().fold(0.0_f32, f32::max);
+    if max_e <= 1e-5 {
+        return BeatEnvelope {
+            sample_rate_hz: hop_hz,
+            values: vec![0.0; n],
+            beat_times: Vec::new(),
+        };
+    }
+
+    // Compute bass onset flux relative to local moving average (~320 ms window)
+    let mut flux = vec![0.0_f32; n];
+    for i in 0..n {
+        let lo = i.saturating_sub(12);
+        let hi = (i + 4).min(n - 1);
+        let count = (hi - lo + 1) as f32;
+        let avg: f32 = energy[lo..=hi].iter().sum::<f32>() / count;
+        let delta = (energy[i] - avg * 1.04).max(0.0);
+        flux[i] = delta + 0.18 * energy[i];
+    }
+
+    let mut sorted = flux.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let p98 = sorted[((n - 1) as f32 * 0.98).round() as usize].max(1e-5);
+    let norm: Vec<f32> = flux.iter().map(|&v| (v / p98).clamp(0.0, 1.0)).collect();
+
+    // Peak-pick strong beat hits with 180 ms refractory spacing (~330 BPM ceiling)
+    let min_gap = ((0.18 * hop_hz).round() as usize).max(2);
+    let mut beat_times = Vec::new();
+    let mut last_peak: Option<usize> = None;
+    for i in 0..n {
+        let v = norm[i];
+        if v < 0.30 {
+            continue;
+        }
+        let prev = if i > 0 { norm[i - 1] } else { 0.0 };
+        let next = if i + 1 < n { norm[i + 1] } else { 0.0 };
+        if v >= prev && v >= next {
+            if last_peak.is_none_or(|lp| i >= lp + min_gap) {
+                beat_times.push(i as f64 / hop_hz as f64);
+                last_peak = Some(i);
+            }
+        }
+    }
+
+    // Build punchy fast-attack / exponential-decay visual pump envelope
+    let mut values = vec![0.0_f32; n];
+    let decay = (-1.0_f32 / (0.14 * hop_hz)).exp(); // crisp ~140 ms punch decay
+    let mut env = 0.0_f32;
+    for i in 0..n {
+        let hit = if norm[i] >= 0.25 {
+            ((norm[i] - 0.18) / 0.82).clamp(0.0, 1.0).powf(0.75)
+        } else {
+            0.0
+        };
+        env = (env * decay).max(hit);
+        values[i] = env.clamp(0.0, 1.0);
+    }
+
+    BeatEnvelope {
+        sample_rate_hz: hop_hz,
+        values,
+        beat_times,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EffectKind {
@@ -150,6 +397,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_phonk_pulse_mode() -> PhonkPulseMode {
+    PhonkPulseMode::Fixed130Bpm
+}
+
+fn default_tuff_color_shift_strength() -> f32 {
+    0.75
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoEffect {
     pub id: u64,
@@ -211,12 +466,21 @@ pub struct VideoEffect {
     /// (`Nightmare`, `Heaven`, `Lost Media`, `Phonk`, `Tuff`). Set `false` for video-only.
     #[serde(default = "default_true")]
     pub audio_enabled: bool,
-    /// Phonk: rhythmic 130 BPM bass-pump micro-zoom & chromatic split pulse (default `true`).
+    /// Phonk: rhythmic beat-pump toggle (legacy bool kept in sync with `phonk_pulse_mode`).
     #[serde(default = "default_true")]
     pub phonk_pulse: bool,
+    /// Phonk: Beat Pump mode (`Off`, `130 BPM`, or `Audio Beat Sync`).
+    #[serde(default = "default_phonk_pulse_mode")]
+    pub phonk_pulse_mode: PhonkPulseMode,
     /// Phonk: gritty drift-phonk grain & moody edge vignette (default `true`).
     #[serde(default = "default_true")]
     pub phonk_grain: bool,
+    /// Tuff: optional dedicated Color Shifter wash/grade on top of the high-clarity Tuff look.
+    #[serde(default)]
+    pub tuff_color_shift: bool,
+    /// Tuff: independent Color Shifter strength (0.0..=10.0, default `0.75`).
+    #[serde(default = "default_tuff_color_shift_strength")]
+    pub tuff_color_shift_strength: f32,
 }
 
 impl VideoEffect {
@@ -250,7 +514,18 @@ impl VideoEffect {
             lost_media_noise: true,
             audio_enabled: true,
             phonk_pulse: true,
+            phonk_pulse_mode: PhonkPulseMode::Fixed130Bpm,
             phonk_grain: true,
+            tuff_color_shift: false,
+            tuff_color_shift_strength: 0.75,
+        }
+    }
+
+    pub fn effective_phonk_pulse_mode(&self) -> PhonkPulseMode {
+        if !self.phonk_pulse {
+            PhonkPulseMode::Off
+        } else {
+            self.phonk_pulse_mode
         }
     }
 
@@ -316,6 +591,8 @@ pub enum PixelEffectOpKind {
         strength: f32,
         tint_color: [u8; 3],
         impact: f32,
+        color_shift: bool,
+        color_shift_strength: f32,
     },
 }
 
@@ -527,11 +804,15 @@ impl EvaluatedEffectsPreview {
                     strength,
                     tint_color,
                     impact,
+                    color_shift,
+                    color_shift_strength,
                 } => {
                     12u8.hash(&mut h);
                     ((strength * 100.0).round() as u32).hash(&mut h);
                     tint_color.hash(&mut h);
                     ((impact * 100.0).round() as u32).hash(&mut h);
+                    color_shift.hash(&mut h);
+                    ((color_shift_strength * 100.0).round() as u32).hash(&mut h);
                 }
             }
         }
@@ -543,6 +824,14 @@ impl EvaluatedEffectsPreview {
 }
 
 pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> EvaluatedEffectsPreview {
+    evaluate_effects_preview_with_beats(effects, time_secs, None)
+}
+
+pub fn evaluate_effects_preview_with_beats(
+    effects: &[VideoEffect],
+    time_secs: f64,
+    beats: Option<&BeatEnvelope>,
+) -> EvaluatedEffectsPreview {
     let mut out = EvaluatedEffectsPreview::default();
     out.frame_seed = (time_secs * 60.0).floor() as u32;
 
@@ -788,15 +1077,23 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
             EffectKind::Phonk => {
                 let ps = inten.clamp(0.01, 100.0);
                 let elapsed = (time_secs - fx.start_secs).max(0.0);
-                // 130 BPM drift-phonk cowbell/808 thump cadence (~2.1667 Hz)
-                let beat_phase = ((elapsed * 2.1667) % 1.0) as f32;
-                let beat_hit = if fx.phonk_pulse {
-                    (-beat_phase * 7.5).exp()
-                } else {
-                    0.0
+                let pulse_mode = fx.effective_phonk_pulse_mode();
+                let beat_hit = match pulse_mode {
+                    PhonkPulseMode::Off => 0.0,
+                    PhonkPulseMode::Fixed130Bpm => {
+                        let beat_phase = ((elapsed * 2.1667) % 1.0) as f32;
+                        (-beat_phase * 7.5).exp()
+                    }
+                    PhonkPulseMode::AudioBeatSync => beats
+                        .map(|b| b.sample_at(time_secs))
+                        .unwrap_or_else(|| {
+                            let beat_phase = ((elapsed * 2.1667) % 1.0) as f32;
+                            (-beat_phase * 7.5).exp()
+                        }),
                 };
-                if fx.phonk_pulse && beat_hit > 0.02 {
-                    let punch_zoom = 1.0 + 0.065 * beat_hit * ps.sqrt().clamp(0.3, 3.0);
+                let pulse_on = pulse_mode != PhonkPulseMode::Off;
+                if pulse_on && beat_hit > 0.02 {
+                    let punch_zoom = 1.0 + 0.075 * beat_hit * ps.sqrt().clamp(0.3, 3.0);
                     if fx.main_clip_only {
                         out.zoom_factor = (out.zoom_factor * punch_zoom).clamp(1.0, 12.0);
                     } else {
@@ -808,7 +1105,7 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
                         strength: ps,
                         tint_color: fx.color,
                         beat_hit,
-                        pulse: fx.phonk_pulse,
+                        pulse: pulse_on,
                         grain: fx.phonk_grain,
                     },
                     region: None,
@@ -833,6 +1130,8 @@ pub fn evaluate_effects_preview(effects: &[VideoEffect], time_secs: f64) -> Eval
                         strength: ts,
                         tint_color: fx.color,
                         impact,
+                        color_shift: fx.tuff_color_shift,
+                        color_shift_strength: fx.tuff_color_shift_strength.clamp(0.0, 10.0),
                     },
                     region: None,
                     post_composite: !fx.main_clip_only,
@@ -1388,10 +1687,13 @@ fn apply_single_pixel_op(
             strength,
             tint_color,
             impact,
+            color_shift,
+            color_shift_strength,
         } => {
             // Ultra-hard "Tuff" / skull-edit look:
             // - Razor-sharp unsharp-mask local clarity pop
             // - Bleach-bypass desaturated cold steel-silver / crushed pitch-black contrast
+            // - Optional dedicated Color Shifter with its own strength bar
             // - Dramatic cold impact flash on entry + crisp dark cinematic radial vignette
             let ts = strength.clamp(0.01, 100.0);
             let src = buf[..width * height * 4].to_vec();
@@ -1403,7 +1705,11 @@ fn apply_single_pixel_op(
             let tr = tint_color[0] as f32 / 255.0;
             let tg = tint_color[1] as f32 / 255.0;
             let tb = tint_color[2] as f32 / 255.0;
-            let tint_amt = (0.24 + 0.10 * (ts - 1.0).max(0.0)).clamp(0.08, 0.72);
+            let cs_str = if color_shift {
+                color_shift_strength.clamp(0.0, 10.0)
+            } else {
+                0.0
+            };
             let flash_add = impact * 68.0 * ts.sqrt().min(2.5);
             let vig_strength = (0.52 + 0.10 * (ts - 1.0).max(0.0)).clamp(0.18, 0.88);
             let cx = (width as f32 - 1.0).max(1.0) * 0.5;
@@ -1433,12 +1739,18 @@ fn apply_single_pixel_op(
                     let mut ng = (dg - 122.0) * contrast + 116.0 + flash_add;
                     let mut nb = (db - 120.0) * contrast + 122.0 + flash_add * 1.08;
 
-                    // Cool metallic steel / custom highlight tint
-                    let l_norm = (luma / 255.0).clamp(0.0, 1.0);
-                    let tw = (0.35 + 0.65 * l_norm) * tint_amt;
-                    nr = nr * (1.0 - tw) + (nr * (0.65 + 0.55 * tr)) * tw;
-                    ng = ng * (1.0 - tw) + (ng * (0.65 + 0.55 * tg)) * tw;
-                    nb = nb * (1.0 - tw) + (nb * (0.65 + 0.55 * tb)) * tw;
+                    if color_shift && cs_str > 0.005 {
+                        // Dedicated Tuff Color Shifter driven independently by `color_shift_strength`
+                        let l_norm = (luma / 255.0).clamp(0.0, 1.0);
+                        let mix = (cs_str * 0.52).clamp(0.0, 0.94);
+                        let gain = (1.15 + 0.35 * (cs_str - 1.0).max(0.0)).clamp(1.0, 2.6);
+                        let target_r = (l_norm * 255.0 * tr * gain + tr * 32.0 * cs_str.min(2.0)).clamp(0.0, 255.0);
+                        let target_g = (l_norm * 255.0 * tg * gain + tg * 32.0 * cs_str.min(2.0)).clamp(0.0, 255.0);
+                        let target_b = (l_norm * 255.0 * tb * gain + tb * 32.0 * cs_str.min(2.0)).clamp(0.0, 255.0);
+                        nr = nr * (1.0 - mix) + target_r * mix;
+                        ng = ng * (1.0 - mix) + target_g * mix;
+                        nb = nb * (1.0 - mix) + target_b * mix;
+                    }
 
                     // Smooth dark radial vignette
                     let dx = (x as f32 - cx) / cx.max(1.0);
@@ -1508,6 +1820,26 @@ pub fn compile_effects_ffmpeg_filters(
     out_w: u32,
     out_h: u32,
 ) -> Vec<String> {
+    compile_effects_ffmpeg_filters_with_beats(
+        effects,
+        clip_start,
+        clip_end,
+        speed,
+        out_w,
+        out_h,
+        &[],
+    )
+}
+
+pub fn compile_effects_ffmpeg_filters_with_beats(
+    effects: &[VideoEffect],
+    clip_start: f64,
+    clip_end: f64,
+    speed: f64,
+    out_w: u32,
+    out_h: u32,
+    beat_times: &[f64],
+) -> Vec<String> {
     compile_effects_ffmpeg_filters_tagged(
         effects,
         clip_start,
@@ -1517,6 +1849,7 @@ pub fn compile_effects_ffmpeg_filters(
         out_h,
         "fx",
         FxCompileStage::PreCompositeOnly,
+        beat_times,
     )
 }
 
@@ -1540,7 +1873,106 @@ pub fn compile_item_effects_ffmpeg_filters(
         out_h,
         tag_prefix,
         FxCompileStage::All,
+        &[],
     )
+}
+
+/// Collect active timeline audio sources for beat-sync analysis (main clip segments + external audio tracks + video-overlay audio).
+#[allow(clippy::too_many_arguments)]
+pub fn collect_timeline_beat_sources(
+    segments: &[crate::media::ClipSegment],
+    external_audios: &[crate::export::ExternalAudioConfig],
+    overlays: &[crate::overlay::ImageOverlay],
+    images_enabled: bool,
+    mute_video_audio: bool,
+    source_audio_volume: f32,
+    trim_start_secs: f64,
+    trim_end_secs: f64,
+    total_duration_secs: f64,
+) -> Vec<BeatAudioSource> {
+    let mut sources = Vec::new();
+    let dur = total_duration_secs.max(0.1);
+
+    if !mute_video_audio && source_audio_volume > 0.001 {
+        let spans = crate::media::sequence_spans(segments);
+        for (idx, seg) in segments.iter().enumerate() {
+            if seg.is_static_duration() {
+                continue;
+            }
+            if let Some(track_idx) = seg.audio_track {
+                if track_idx < seg.media.audio_tracks.len() {
+                    let (_, tl_s, tl_e) = spans
+                        .get(idx)
+                        .copied()
+                        .unwrap_or((idx, 0.0, seg.duration_secs()));
+                    let (src_s, src_e) = seg.resolved_trim_bounds();
+                    sources.push(BeatAudioSource {
+                        path: seg.media.path.clone(),
+                        audio_track: Some(track_idx),
+                        source_start_secs: src_s,
+                        source_end_secs: Some(src_e),
+                        timeline_start_secs: tl_s,
+                        timeline_end_secs: tl_e,
+                        playback_speed: seg.effective_speed(),
+                        volume: source_audio_volume,
+                        loop_audio: false,
+                    });
+                }
+            }
+        }
+    }
+
+    for ext in external_audios {
+        if !ext.enabled || ext.volume <= 0.001 {
+            continue;
+        }
+        let (tl_s, tl_e) = ext.resolved_timeline_span(trim_start_secs, trim_end_secs, dur);
+        if tl_e <= tl_s + 0.02 {
+            continue;
+        }
+        sources.push(BeatAudioSource {
+            path: ext.path.clone(),
+            audio_track: None,
+            source_start_secs: ext.offset_secs.max(0.0),
+            source_end_secs: ext.source_end_secs,
+            timeline_start_secs: tl_s,
+            timeline_end_secs: tl_e,
+            playback_speed: ext.playback_speed.clamp(0.05, 100.0),
+            volume: ext.volume,
+            loop_audio: ext.loop_audio,
+        });
+    }
+
+    if images_enabled {
+        let clip_e = if trim_end_secs > trim_start_secs {
+            trim_end_secs
+        } else {
+            dur
+        };
+        for ov in overlays {
+            if !ov.enabled || !ov.is_video || !ov.has_audio || !ov.audio_enabled || ov.audio_volume <= 0.001 {
+                continue;
+            }
+            let tl_s = ov.start_secs.unwrap_or(trim_start_secs);
+            let tl_e = ov.end_secs.unwrap_or(clip_e);
+            if tl_e <= tl_s + 0.02 {
+                continue;
+            }
+            sources.push(BeatAudioSource {
+                path: ov.path.clone(),
+                audio_track: None,
+                source_start_secs: ov.source_start_secs.max(0.0),
+                source_end_secs: ov.source_end_secs,
+                timeline_start_secs: tl_s,
+                timeline_end_secs: tl_e,
+                playback_speed: ov.playback_speed.clamp(0.05, 100.0),
+                volume: ov.audio_volume,
+                loop_audio: ov.loop_playback,
+            });
+        }
+    }
+
+    sources
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1553,6 +1985,7 @@ fn compile_effects_ffmpeg_filters_tagged(
     out_h: u32,
     tag_prefix: &str,
     stage: FxCompileStage,
+    beat_times: &[f64],
 ) -> Vec<String> {
     let spd = speed.clamp(0.05, 100.0);
     let mut filters = Vec::new();
@@ -1837,6 +2270,9 @@ fn compile_effects_ffmpeg_filters_tagged(
                     oh,
                     rs,
                     re,
+                    clip_start,
+                    spd,
+                    beat_times,
                 ) {
                     filters.push(f);
                 }
@@ -1914,6 +2350,7 @@ fn build_safe_noise_chain(total_strength: u32) -> String {
     parts.join(",")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_single_post_composite_filter(
     fx: &VideoEffect,
     fx_idx: usize,
@@ -1922,6 +2359,9 @@ fn compile_single_post_composite_filter(
     oh: u32,
     rs: f64,
     re: f64,
+    clip_start: f64,
+    spd: f64,
+    beat_times: &[f64],
 ) -> Option<String> {
     let inten = fx.intensity.clamp(0.01, 100.0) as f64;
     let hex_color = format!(
@@ -2101,9 +2541,12 @@ fn compile_single_post_composite_filter(
         EffectKind::Phonk => {
             // Drift Phonk / Brazilian Phonk edit FFmpeg video filter:
             // RGB chromatic split + crushed high-contrast neon tint + optional grain + dark vignette
+            // + either 130 BPM beat flash or real Audio Beat-Sync flash pulses!
             let ps = inten.clamp(0.01, 100.0);
+            let pulse_mode = fx.effective_phonk_pulse_mode();
+            let pulse_on = pulse_mode != PhonkPulseMode::Off;
             let max_shift = ((ow / 2).saturating_sub(1) as f64).max(2.0);
-            let shift = ((5.5 + if fx.phonk_pulse { 3.5 } else { 0.0 }) * ps.sqrt())
+            let shift = ((5.5 + if pulse_on { 3.5 } else { 0.0 }) * ps.sqrt())
                 .round()
                 .clamp(1.0, max_shift) as i32;
             let vshift = (shift / 3).max(1);
@@ -2128,15 +2571,43 @@ fn compile_single_post_composite_filter(
             } else {
                 String::new()
             };
-            let pulse_part = if fx.phonk_pulse {
-                // Rhythmic 130 BPM subtle flash pulse synchronized with the beat
-                let fa = (0.14 * ps.sqrt()).clamp(0.04, 0.38);
-                format!(
-                    ",drawbox=x=0:y=0:w=iw:h=ih:color=0x{:02X}{:02X}{:02X}@{fa:.3}:t=fill:enable='lt(mod(t-{rs:.4},0.4615),0.09)'",
-                    fx.color[0], fx.color[1], fx.color[2]
-                )
-            } else {
-                String::new()
+            let pulse_part = match pulse_mode {
+                PhonkPulseMode::Off => String::new(),
+                PhonkPulseMode::Fixed130Bpm => {
+                    let fa = (0.14 * ps.sqrt()).clamp(0.04, 0.38);
+                    format!(
+                        ",drawbox=x=0:y=0:w=iw:h=ih:color=0x{:02X}{:02X}{:02X}@{fa:.3}:t=fill:enable='lt(mod(t-{rs:.4},0.4615),0.09)'",
+                        fx.color[0], fx.color[1], fx.color[2]
+                    )
+                }
+                PhonkPulseMode::AudioBeatSync => {
+                    let fa = (0.18 * ps.sqrt()).clamp(0.05, 0.44);
+                    let mut terms: Vec<String> = Vec::new();
+                    for &bt in beat_times {
+                        let rt = (bt - clip_start) / spd.max(0.05);
+                        if rt >= rs - 0.02 && rt <= re + 0.02 {
+                            let b0 = rt.max(rs);
+                            let b1 = (rt + 0.10).min(re);
+                            if b1 > b0 + 0.005 {
+                                terms.push(format!("between(t,{b0:.3},{b1:.3})"));
+                                if terms.len() >= 110 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if terms.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            ",drawbox=x=0:y=0:w=iw:h=ih:color=0x{:02X}{:02X}{:02X}@{fa:.3}:t=fill:enable='{}'",
+                            fx.color[0],
+                            fx.color[1],
+                            fx.color[2],
+                            terms.join("+")
+                        )
+                    }
+                }
             };
             let tag = format!("{tag_prefix}ph{fx_idx}");
             Some(format!(
@@ -2145,24 +2616,34 @@ fn compile_single_post_composite_filter(
         }
         EffectKind::Tuff => {
             // Ultra-hard "Tuff" edit FFmpeg video filter:
-            // Unsharp-mask local clarity pop + bleach-bypass crushed contrast + cool steel metallic tint + vignette + entry impact flash
+            // Unsharp-mask local clarity pop + bleach-bypass crushed contrast + optional Color Shifter (with its own strength!) + vignette + entry impact flash
             let ts = inten.clamp(0.01, 100.0);
             let luma_amount = (1.8 + 0.9 * (ts - 1.0).max(0.0)).clamp(0.4, 5.0);
             let contrast = (1.58 + 0.40 * (ts - 1.0).max(0.0)).clamp(1.1, 5.0);
             let sat = (0.34 / ts.sqrt().max(0.6)).clamp(0.04, 0.72);
             let gamma = (0.84 / (1.0 + 0.08 * (ts - 1.0).max(0.0))).clamp(0.35, 0.95);
-            let tr = ((fx.color[0] as f64 / 255.0) - 0.5) * (0.48 * ts.sqrt().min(2.0));
-            let tg = ((fx.color[1] as f64 / 255.0) - 0.5) * (0.48 * ts.sqrt().min(2.0));
-            let tb = ((fx.color[2] as f64 / 255.0) - 0.5) * (0.48 * ts.sqrt().min(2.0));
-            let cb_r = tr.clamp(-0.85, 0.85);
-            let cb_g = tg.clamp(-0.85, 0.85);
-            let cb_b = tb.clamp(-0.85, 0.85);
+            let color_shift_part = if fx.tuff_color_shift && fx.tuff_color_shift_strength > 0.005 {
+                let cs = (fx.tuff_color_shift_strength as f64).clamp(0.01, 10.0);
+                let tr = ((fx.color[0] as f64 / 255.0) - 0.5) * (0.95 * cs.sqrt().min(2.5));
+                let tg = ((fx.color[1] as f64 / 255.0) - 0.5) * (0.95 * cs.sqrt().min(2.5));
+                let tb = ((fx.color[2] as f64 / 255.0) - 0.5) * (0.95 * cs.sqrt().min(2.5));
+                let cb_r = tr.clamp(-0.95, 0.95);
+                let cb_g = tg.clamp(-0.95, 0.95);
+                let cb_b = tb.clamp(-0.95, 0.95);
+                let wash = (0.24 * cs).clamp(0.02, 0.78);
+                format!(
+                    ",colorbalance=rs={cb_r:.2}:gs={cb_g:.2}:bs={cb_b:.2}:rm={cb_r:.2}:gm={cb_g:.2}:bm={cb_b:.2}:rh={cb_r:.2}:gh={cb_g:.2}:bh={cb_b:.2},drawbox=x=0:y=0:w=iw:h=ih:color=0x{:02X}{:02X}{:02X}@{wash:.3}:t=fill",
+                    fx.color[0], fx.color[1], fx.color[2]
+                )
+            } else {
+                ",colorbalance=rm=-0.03:gm=0.0:bm=0.05:rh=-0.02:gh=0.0:bh=0.04".to_string()
+            };
             let vig_angle = (1.0 + 0.12 * (ts - 1.0).max(0.0)).clamp(0.5, 1.48);
             let flash_end = (rs + 0.14).min(re);
             let flash_alpha = (0.32 * ts.sqrt()).clamp(0.10, 0.72);
             let tag = format!("{tag_prefix}tf{fx_idx}");
             Some(format!(
-                "split[{tag}bg][{tag}fg];[{tag}fg]format=rgba,unsharp=5:5:{luma_amount:.2}:5:5:0.0,eq=contrast={contrast:.2}:saturation={sat:.2}:brightness=-0.03:gamma={gamma:.2},colorbalance=rm={cb_r:.2}:gm={cb_g:.2}:bm={cb_b:.2}:rh={cb_r:.2}:gh={cb_g:.2}:bh={cb_b:.2},vignette=angle={vig_angle:.3},drawbox=x=0:y=0:w=iw:h=ih:color=white@{flash_alpha:.3}:t=fill:enable='between(t,{rs:.4},{flash_end:.4})'[{tag}p];[{tag}bg][{tag}p]overlay=x=0:y=0:format=auto:enable='between(t,{rs:.4},{re:.4})'"
+                "split[{tag}bg][{tag}fg];[{tag}fg]format=rgba,unsharp=5:5:{luma_amount:.2}:5:5:0.0,eq=contrast={contrast:.2}:saturation={sat:.2}:brightness=-0.03:gamma={gamma:.2}{color_shift_part},vignette=angle={vig_angle:.3},drawbox=x=0:y=0:w=iw:h=ih:color=white@{flash_alpha:.3}:t=fill:enable='between(t,{rs:.4},{flash_end:.4})'[{tag}p];[{tag}bg][{tag}p]overlay=x=0:y=0:format=auto:enable='between(t,{rs:.4},{re:.4})'"
             ))
         }
         _ => None,
@@ -2178,6 +2659,26 @@ pub fn compile_post_composite_effects_ffmpeg_filters(
     out_w: u32,
     out_h: u32,
 ) -> Vec<String> {
+    compile_post_composite_effects_ffmpeg_filters_with_beats(
+        effects,
+        clip_start,
+        clip_end,
+        speed,
+        out_w,
+        out_h,
+        &[],
+    )
+}
+
+pub fn compile_post_composite_effects_ffmpeg_filters_with_beats(
+    effects: &[VideoEffect],
+    clip_start: f64,
+    clip_end: f64,
+    speed: f64,
+    out_w: u32,
+    out_h: u32,
+    beat_times: &[f64],
+) -> Vec<String> {
     compile_effects_ffmpeg_filters_tagged(
         effects,
         clip_start,
@@ -2187,6 +2688,7 @@ pub fn compile_post_composite_effects_ffmpeg_filters(
         out_h,
         "fxp",
         FxCompileStage::PostCompositeOnly,
+        beat_times,
     )
 }
 
@@ -2690,5 +3192,103 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+
+        // Real Audio Beat-Sync Phonk analysis + Tuff Color Shifter strength check
+        // Build a synthetic 2.0s audio file with sharp 60Hz bass kicks at t=0.5s and t=1.2s
+        let dir = tempfile::tempdir().expect("tempdir");
+        let kick_wav = dir.path().join("kicks.wav");
+        let kick_gen = crate::platform::tool_command("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc='sin(2*PI*65*t)*(between(t,0.48,0.58)+between(t,1.18,1.28))':s=48000:d=2.0",
+                "-c:a",
+                "pcm_s16le",
+            ])
+            .arg(&kick_wav)
+            .output()
+            .expect("generate kick wav");
+        assert!(
+            kick_gen.status.success(),
+            "kick wav gen failed: {}",
+            String::from_utf8_lossy(&kick_gen.stderr)
+        );
+        let beat_env = analyze_timeline_beat_envelope(
+            &[BeatAudioSource {
+                path: kick_wav,
+                audio_track: None,
+                source_start_secs: 0.0,
+                source_end_secs: Some(2.0),
+                timeline_start_secs: 0.0,
+                timeline_end_secs: 2.0,
+                playback_speed: 1.0,
+                volume: 1.0,
+                loop_audio: false,
+            }],
+            2.0,
+        );
+        assert!(
+            beat_env.beat_times.len() >= 2,
+            "expected >=2 detected bass beats, got {:?}",
+            beat_env.beat_times
+        );
+        assert!(
+            beat_env.sample_at(0.52) > 0.5 && beat_env.sample_at(0.15) < 0.15,
+            "beat envelope must spike on bass kick (0.52s={}) and stay quiet in silence (0.15s={})",
+            beat_env.sample_at(0.52),
+            beat_env.sample_at(0.15)
+        );
+
+        let mut ph_sync = VideoEffect::new(30, EffectKind::Phonk, 0.0, 2.0);
+        ph_sync.phonk_pulse_mode = PhonkPulseMode::AudioBeatSync;
+        let ev_kick = evaluate_effects_preview_with_beats(&[ph_sync.clone()], 0.52, Some(&beat_env));
+        let ev_quiet = evaluate_effects_preview_with_beats(&[ph_sync.clone()], 0.15, Some(&beat_env));
+        assert!(
+            ev_kick.post_zoom_factor > ev_quiet.post_zoom_factor + 0.03,
+            "Audio Beat Sync Phonk must zoom-pump harder on the kick ({}) than in silence ({})",
+            ev_kick.post_zoom_factor,
+            ev_quiet.post_zoom_factor
+        );
+        let vf_sync = compile_post_composite_effects_ffmpeg_filters_with_beats(
+            &[ph_sync],
+            0.0,
+            2.0,
+            1.0,
+            160,
+            120,
+            &beat_env.beat_times,
+        );
+        assert!(
+            vf_sync[0].contains("between(t,"),
+            "Audio Beat Sync Phonk export filter must embed detected beat intervals: {}",
+            vf_sync[0]
+        );
+
+        // Tuff Color Shifter toggle + independent strength bar
+        let mut tf_no_cs = VideoEffect::new(31, EffectKind::Tuff, 0.0, 2.0);
+        tf_no_cs.tuff_color_shift = false;
+        let mut tf_cs = tf_no_cs.clone();
+        tf_cs.tuff_color_shift = true;
+        tf_cs.color = [235, 32, 64];
+        tf_cs.tuff_color_shift_strength = 1.6;
+        let out_tf_no_cs =
+            apply_pixel_effects_preview(&img, w, h, &evaluate_effects_preview(&[tf_no_cs], 1.0));
+        let out_tf_cs =
+            apply_pixel_effects_preview(&img, w, h, &evaluate_effects_preview(&[tf_cs.clone()], 1.0));
+        assert_ne!(
+            out_tf_no_cs, out_tf_cs,
+            "Enabling Tuff Color Shifter must visibly tint the frame"
+        );
+        let vf_tf_cs =
+            compile_post_composite_effects_ffmpeg_filters(&[tf_cs], 0.0, 2.0, 1.0, 160, 120);
+        assert!(
+            vf_tf_cs[0].contains("0xEB2040@"),
+            "Tuff Color Shifter export filter must include chosen color wash: {}",
+            vf_tf_cs[0]
+        );
     }
 }

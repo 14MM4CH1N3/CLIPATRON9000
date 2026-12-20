@@ -2912,13 +2912,45 @@ fn build_ffmpeg_command(
         || has_timed_audio_fx
         || has_fx_audio;
 
-    let effect_filters = crate::effects::compile_effects_ffmpeg_filters(
+    let needs_phonk_audio_beats = req.effects.iter().any(|f| {
+        f.enabled
+            && f.kind == crate::effects::EffectKind::Phonk
+            && f.effective_phonk_pulse_mode() == crate::effects::PhonkPulseMode::AudioBeatSync
+            && f.end_secs > f.start_secs + 0.005
+    });
+    let phonk_beat_times: Vec<f64> = if needs_phonk_audio_beats {
+        let segs_for_beats: Vec<ClipSegment> = if req.segments.is_empty() {
+            let mut s = ClipSegment::from_media(1, req.media.clone());
+            s.audio_track = req.audio_track;
+            vec![s]
+        } else {
+            req.segments.clone()
+        };
+        let total_dur = crate::media::sequence_total_duration(&segs_for_beats).max(req.end_secs);
+        let beat_sources = crate::effects::collect_timeline_beat_sources(
+            &segs_for_beats,
+            &req.external_audios,
+            &req.overlays,
+            true,
+            mute_video_audio,
+            req.source_audio.volume,
+            req.start_secs,
+            req.end_secs,
+            total_dur,
+        );
+        crate::effects::analyze_timeline_beat_envelope(&beat_sources, total_dur).beat_times
+    } else {
+        Vec::new()
+    };
+
+    let effect_filters = crate::effects::compile_effects_ffmpeg_filters_with_beats(
         &req.effects,
         req.start_secs,
         req.end_secs,
         speed,
         layers.out_w,
         layers.out_h,
+        &phonk_beat_times,
     );
     let has_effects = !effect_filters.is_empty();
     let has_post_effects = req
@@ -3177,14 +3209,15 @@ fn build_ffmpeg_command(
                 current_v = "[vposter]".to_string();
             }
 
-            // 3a) Post-composite FX (e.g. Nightmare Mode) applied OVER all overlays & text
-            let post_fx = crate::effects::compile_post_composite_effects_ffmpeg_filters(
+            // 3a) Post-composite FX (e.g. Nightmare, Phonk, Tuff) applied OVER all overlays & text
+            let post_fx = crate::effects::compile_post_composite_effects_ffmpeg_filters_with_beats(
                 &req.effects,
                 req.start_secs,
                 req.end_secs,
                 speed,
                 layers.final_w,
                 layers.final_h,
+                &phonk_beat_times,
             );
             if !post_fx.is_empty() {
                 let mut chain = format!("{current_v}");

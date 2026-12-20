@@ -438,6 +438,147 @@ pub fn save_app_settings(settings: &AppSettings) {
     }
 }
 
+/// Query the live OS cursor position converted into egui window-local logical points.
+/// Essential during OS file drag-and-drop (`hovered_files` / `dropped_files`) because
+/// winit 0.30 does not emit `CursorMoved` events while an external XDND/OLE drag is active.
+pub fn live_os_cursor_in_window(ctx: &eframe::egui::Context) -> Option<eframe::egui::Pos2> {
+    let inner_rect = ctx.input(|i| i.viewport().inner_rect);
+    let ppp = ctx.pixels_per_point().max(0.25);
+
+    #[cfg(target_os = "linux")]
+    {
+        if let (Some(rect), Some((root_x, root_y))) = (inner_rect, query_x11_root_cursor_px()) {
+            let local_x = (root_x as f32 / ppp) - rect.min.x;
+            let local_y = (root_y as f32 / ppp) - rect.min.y;
+            return Some(eframe::egui::pos2(local_x, local_y));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let (Some(rect), Some((root_x, root_y))) = (inner_rect, query_win32_cursor_px()) {
+            let local_x = (root_x as f32 / ppp) - rect.min.x;
+            let local_y = (root_y as f32 / ppp) - rect.min.y;
+            return Some(eframe::egui::pos2(local_x, local_y));
+        }
+    }
+
+    let _ = (inner_rect, ppp);
+    ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()))
+}
+
+#[cfg(target_os = "linux")]
+fn query_x11_root_cursor_px() -> Option<(i32, i32)> {
+    use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
+    use std::sync::{Mutex, OnceLock};
+
+    type XOpenDisplayFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    type XDefaultRootWindowFn = unsafe extern "C" fn(*mut c_void) -> c_ulong;
+    type XQueryPointerFn = unsafe extern "C" fn(
+        *mut c_void,
+        c_ulong,
+        *mut c_ulong,
+        *mut c_ulong,
+        *mut c_int,
+        *mut c_int,
+        *mut c_int,
+        *mut c_int,
+        *mut c_uint,
+    ) -> c_int;
+
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    struct X11CursorApi {
+        display: usize,
+        root: c_ulong,
+        query_pointer: XQueryPointerFn,
+    }
+
+    static X11_API: OnceLock<Option<Mutex<X11CursorApi>>> = OnceLock::new();
+    let api_opt = X11_API.get_or_init(|| unsafe {
+        const RTLD_LAZY: c_int = 1;
+        const RTLD_NOLOAD: c_int = 4;
+        let lib_name = c"libX11.so.6";
+        let mut handle = dlopen(lib_name.as_ptr(), RTLD_LAZY | RTLD_NOLOAD);
+        if handle.is_null() {
+            handle = dlopen(lib_name.as_ptr(), RTLD_LAZY);
+        }
+        if handle.is_null() {
+            return None;
+        }
+        let open_sym = dlsym(handle, c"XOpenDisplay".as_ptr());
+        let root_sym = dlsym(handle, c"XDefaultRootWindow".as_ptr());
+        let query_sym = dlsym(handle, c"XQueryPointer".as_ptr());
+        if open_sym.is_null() || root_sym.is_null() || query_sym.is_null() {
+            return None;
+        }
+        let open_fn: XOpenDisplayFn = std::mem::transmute(open_sym);
+        let root_fn: XDefaultRootWindowFn = std::mem::transmute(root_sym);
+        let query_fn: XQueryPointerFn = std::mem::transmute(query_sym);
+        let dpy = open_fn(std::ptr::null());
+        if dpy.is_null() {
+            return None;
+        }
+        let root = root_fn(dpy);
+        Some(Mutex::new(X11CursorApi {
+            display: dpy as usize,
+            root,
+            query_pointer: query_fn,
+        }))
+    });
+
+    let api_mutex = api_opt.as_ref()?;
+    let api = api_mutex.lock().ok()?;
+    let mut root_ret: c_ulong = 0;
+    let mut child_ret: c_ulong = 0;
+    let mut root_x: c_int = 0;
+    let mut root_y: c_int = 0;
+    let mut win_x: c_int = 0;
+    let mut win_y: c_int = 0;
+    let mut mask: c_uint = 0;
+    let ok = unsafe {
+        (api.query_pointer)(
+            api.display as *mut c_void,
+            api.root,
+            &mut root_ret,
+            &mut child_ret,
+            &mut root_x,
+            &mut root_y,
+            &mut win_x,
+            &mut win_y,
+            &mut mask,
+        )
+    };
+    if ok != 0 {
+        Some((root_x, root_y))
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn query_win32_cursor_px() -> Option<(i32, i32)> {
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetCursorPos(lp_point: *mut Point) -> i32;
+    }
+    let mut pt = Point { x: 0, y: 0 };
+    let ok = unsafe { GetCursorPos(&mut pt) };
+    if ok != 0 {
+        Some((pt.x, pt.y))
+    } else {
+        None
+    }
+}
+
 #[cfg(all(test, feature = "bundled-ffmpeg"))]
 mod tests {
     use super::*;

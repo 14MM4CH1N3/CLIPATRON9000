@@ -33,7 +33,8 @@ use crate::combine::{
     MirrorMode,
 };
 use crate::effects::{
-    apply_pixel_effects_preview, evaluate_effects_preview, EffectKind, VideoEffect,
+    analyze_timeline_beat_envelope, apply_pixel_effects_preview, collect_timeline_beat_sources,
+    evaluate_effects_preview_with_beats, BeatEnvelope, EffectKind, PhonkPulseMode, VideoEffect,
 };
 use crate::image_export::{
     start_still_image_export, StillImageAdvancedSettings, StillImageExportRequest, StillImageFormat,
@@ -842,6 +843,11 @@ pub struct ClipatronApp {
     kdenlive_left_tab: KdenliveLeftTab,
     kdenlive_tool: KdenliveTimelineTool,
 
+    // Cached timeline audio beat envelope for Phonk "Audio Beat Sync" mode
+    phonk_beat_envelope_key: u64,
+    phonk_beat_envelope: Option<std::sync::Arc<BeatEnvelope>>,
+    phonk_beat_rx: Option<(u64, mpsc::Receiver<BeatEnvelope>)>,
+
     // Combine GIFs / Images mode state
     combine_items: Vec<CombineItem>,
     combine_next_id: u64,
@@ -1162,6 +1168,9 @@ impl ClipatronApp {
             pending_insert_clip_drop_rects: Vec::new(),
             kdenlive_left_tab: KdenliveLeftTab::ProjectBin,
             kdenlive_tool: KdenliveTimelineTool::Select,
+            phonk_beat_envelope_key: 0,
+            phonk_beat_envelope: None,
+            phonk_beat_rx: None,
             combine_items: Vec::new(),
             combine_next_id: 1,
             combine_selected_id: None,
@@ -2676,13 +2685,13 @@ impl ClipatronApp {
         });
     }
 
-    /// Create a new timed paintable Audio FX region (optionally preconfigured) and enter Paint mode.
+    /// Create a new timed Audio FX region at the playhead (never auto-enters Paint mode).
     fn add_audio_effect_region(
         &mut self,
         target: AudioEffectTarget,
         pitch_semitones: f32,
         fx: AudioFxSettings,
-        start_painting: bool,
+        _start_painting: bool,
     ) {
         self.push_undo_now();
         let dur = self.player.duration_secs().max(0.1);
@@ -2706,9 +2715,6 @@ impl ClipatronApp {
         });
         self.selected_audio_effect_id = Some(id);
         self.side_tab = SideTab::Effects;
-        if start_painting {
-            self.timeline_paint_target = Some(TimelinePaintTarget::AudioEffect(id));
-        }
     }
 
     fn audio_effect_target_label(&self, target: AudioEffectTarget) -> String {
@@ -3842,6 +3848,108 @@ impl ClipatronApp {
         self.batch_preview_rx = Some(spawn_batch_preview_load(item, ctx.clone()));
     }
 
+    fn refresh_phonk_beat_envelope(&mut self, ctx: &egui::Context) {
+        if let Some((key, rx)) = &self.phonk_beat_rx {
+            match rx.try_recv() {
+                Ok(env) => {
+                    self.phonk_beat_envelope_key = *key;
+                    self.phonk_beat_envelope = Some(std::sync::Arc::new(env));
+                    self.phonk_beat_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.phonk_beat_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        let needs_beats = self.effects.iter().any(|f| {
+            f.enabled
+                && f.kind == EffectKind::Phonk
+                && f.effective_phonk_pulse_mode() == PhonkPulseMode::AudioBeatSync
+        }) || self.overlays.iter().any(|ov| {
+            ov.enabled
+                && ov.item_effects.iter().any(|f| {
+                    f.enabled
+                        && f.kind == EffectKind::Phonk
+                        && f.effective_phonk_pulse_mode() == PhonkPulseMode::AudioBeatSync
+                })
+        });
+        if !needs_beats || !self.player.has_media() {
+            return;
+        }
+
+        let total_dur = self.player.duration_secs().max(0.1);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.mute_video_audio.hash(&mut h);
+        (self.source_audio.volume.to_bits()).hash(&mut h);
+        ((self.trim_start_secs * 100.0).round() as i64).hash(&mut h);
+        ((self.trim_end_secs * 100.0).round() as i64).hash(&mut h);
+        ((total_dur * 100.0).round() as i64).hash(&mut h);
+        for seg in &self.segments {
+            seg.media.path.hash(&mut h);
+            seg.audio_track.hash(&mut h);
+            ((seg.trim_start_secs * 100.0).round() as i64).hash(&mut h);
+            seg.trim_end_secs
+                .map(|v| (v * 100.0).round() as i64)
+                .hash(&mut h);
+            ((seg.effective_speed() * 1000.0).round() as i64).hash(&mut h);
+        }
+        for ext in &self.external_audios {
+            ext.enabled.hash(&mut h);
+            ext.path.hash(&mut h);
+            ext.loop_audio.hash(&mut h);
+            (ext.volume.to_bits()).hash(&mut h);
+            ((ext.offset_secs * 100.0).round() as i64).hash(&mut h);
+            ext.source_end_secs
+                .map(|v| (v * 100.0).round() as i64)
+                .hash(&mut h);
+            ext.play_at_secs
+                .map(|v| (v * 100.0).round() as i64)
+                .hash(&mut h);
+            ext.end_at_secs
+                .map(|v| (v * 100.0).round() as i64)
+                .hash(&mut h);
+            ((ext.playback_speed * 1000.0).round() as i64).hash(&mut h);
+        }
+        for ov in &self.overlays {
+            if ov.is_video && ov.has_audio {
+                ov.enabled.hash(&mut h);
+                ov.audio_enabled.hash(&mut h);
+                ov.path.hash(&mut h);
+                (ov.audio_volume.to_bits()).hash(&mut h);
+            }
+        }
+        let key = h.finish();
+
+        if self.phonk_beat_envelope_key == key && self.phonk_beat_envelope.is_some() {
+            return;
+        }
+        if self.phonk_beat_rx.as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+
+        let sources = collect_timeline_beat_sources(
+            &self.segments,
+            &self.external_audios,
+            &self.overlays,
+            self.images_enabled,
+            self.mute_video_audio,
+            self.source_audio.volume,
+            self.trim_start_secs,
+            self.trim_end_secs,
+            total_dur,
+        );
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        self.phonk_beat_rx = Some((key, rx));
+        std::thread::spawn(move || {
+            let env = analyze_timeline_beat_envelope(&sources, total_dur);
+            let _ = tx.send(env);
+            ctx_clone.request_repaint();
+        });
+    }
+
     fn refresh_caption_preview(&mut self, ctx: &egui::Context) {
         if !self.caption.is_active() {
             self.caption_preview_key = None;
@@ -3868,7 +3976,12 @@ impl ClipatronApp {
         } else {
             self.player.position_secs()
         };
-        let global_post_fx = evaluate_effects_preview(&self.effects, cur_time).post_composite_subset();
+        let global_post_fx = evaluate_effects_preview_with_beats(
+            &self.effects,
+            cur_time,
+            self.phonk_beat_envelope.as_deref(),
+        )
+        .post_composite_subset();
         let global_post_hash = if global_post_fx.has_pixel_fx() {
             global_post_fx.pixel_fx_hash()
         } else {
@@ -5494,6 +5607,10 @@ impl ClipatronApp {
     }
 
     fn handle_shortcuts_and_drops(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            // Keep polling live OS cursor coordinates smoothly while external files are dragged over the window
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        }
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if !dropped.is_empty() {
             let paths: Vec<PathBuf> = dropped.into_iter().filter_map(|f| f.path).collect();
@@ -5525,7 +5642,7 @@ impl ClipatronApp {
                     || !self.segments.is_empty()
                     || self.active_load.is_some();
                 let file_paths: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
-                let drop_pos = ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()));
+                let drop_pos = crate::platform::live_os_cursor_in_window(ctx);
                 let dropped_on_insert_clip = drop_pos.is_some_and(|pos| {
                     self.insert_clip_drop_rects.iter().any(|r| r.contains(pos))
                 });
@@ -8827,54 +8944,53 @@ impl ClipatronApp {
         let duration = self.player.duration_secs().max(0.0);
 
         theme::well_frame().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let heading = if self.external_audios.is_empty() {
-                    "AUDIO TRACKS".to_string()
-                } else {
-                    format!("AUDIO TRACKS ({})", self.external_audios.len())
-                };
-                ui.label(
-                    RichText::new(heading)
-                        .monospace()
-                        .strong()
-                        .size(11.5)
-                        .color(theme::cyan()),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if !self.external_audios.is_empty() && ui.small_button("Clear").clicked() {
-                        clear_all = true;
-                    }
-                    if ui
-                        .add_enabled(
-                            self.audio_dialog_rx.is_none(),
-                            egui::Button::new("+ Add Audio...").small(),
-                        )
-                        .on_hover_text(
-                            "Add one or more audio tracks (MP3, WAV, FLAC, OGG, M4A, etc.)",
-                        )
-                        .clicked()
-                    {
-                        self.open_external_audio_picker(ctx);
-                    }
-                    let can_decouple = !self.segments.is_empty()
-                        && !self.is_exporting()
-                        && self
-                            .segments
-                            .get(self.selected_segment_idx.min(self.segments.len() - 1))
-                            .is_some_and(|s| !s.is_static_duration() && s.audio_track.is_some());
-                    if ui
-                        .add_enabled(
-                            can_decouple,
-                            egui::Button::new("Decouple Main Audio").small(),
-                        )
-                        .on_hover_text(
-                            "Detach the main clip's audio onto its own editable timeline audio track (move, trim, pitch, speed, or delete independently)",
-                        )
-                        .clicked()
-                    {
-                        decouple_main_audio = true;
-                    }
-                });
+            let heading = if self.external_audios.is_empty() {
+                "AUDIO TRACKS".to_string()
+            } else {
+                format!("AUDIO TRACKS ({})", self.external_audios.len())
+            };
+            ui.label(
+                RichText::new(heading)
+                    .monospace()
+                    .strong()
+                    .size(11.5)
+                    .color(theme::cyan()),
+            );
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        self.audio_dialog_rx.is_none(),
+                        egui::Button::new("+ Add Audio...").small(),
+                    )
+                    .on_hover_text(
+                        "Add one or more audio tracks (MP3, WAV, FLAC, OGG, M4A, etc.)",
+                    )
+                    .clicked()
+                {
+                    self.open_external_audio_picker(ctx);
+                }
+                let can_decouple = !self.segments.is_empty()
+                    && !self.is_exporting()
+                    && self
+                        .segments
+                        .get(self.selected_segment_idx.min(self.segments.len() - 1))
+                        .is_some_and(|s| !s.is_static_duration() && s.audio_track.is_some());
+                if ui
+                    .add_enabled(
+                        can_decouple,
+                        egui::Button::new("Decouple Main Audio").small(),
+                    )
+                    .on_hover_text(
+                        "Detach the main clip's audio onto its own editable timeline audio track (move, trim, pitch, speed, or delete independently)",
+                    )
+                    .clicked()
+                {
+                    decouple_main_audio = true;
+                }
+                if !self.external_audios.is_empty() && ui.small_button("Clear").clicked() {
+                    clear_all = true;
+                }
             });
 
             if self.external_audios.is_empty() {
@@ -9605,8 +9721,35 @@ impl ClipatronApp {
                         }
                         if fx.kind == EffectKind::Phonk {
                             ui.horizontal_wrapped(|ui| {
-                                ui.checkbox(&mut fx.phonk_pulse, "Beat Pump")
-                                    .on_hover_text("Toggle rhythmic 130 BPM bass-pump zoom & chromatic split pulse");
+                                ui.label(
+                                    RichText::new("Beat Pump:")
+                                        .size(11.0)
+                                        .color(theme::text_secondary()),
+                                );
+                                let cur_mode = fx.effective_phonk_pulse_mode();
+                                for m in PhonkPulseMode::ALL {
+                                    if ui.selectable_label(cur_mode == m, m.label()).clicked() {
+                                        fx.phonk_pulse_mode = m;
+                                        fx.phonk_pulse = m != PhonkPulseMode::Off;
+                                    }
+                                }
+                                if cur_mode == PhonkPulseMode::AudioBeatSync {
+                                    let status = if self.phonk_beat_rx.is_some() {
+                                        "Analyzing beats...".to_string()
+                                    } else if let Some(env) = &self.phonk_beat_envelope {
+                                        format!("{} beats synced", env.beat_times.len())
+                                    } else {
+                                        "Syncing audio...".to_string()
+                                    };
+                                    ui.label(
+                                        RichText::new(status)
+                                            .monospace()
+                                            .size(10.0)
+                                            .color(theme::emerald_bright()),
+                                    );
+                                }
+                            });
+                            ui.horizontal_wrapped(|ui| {
                                 ui.checkbox(&mut fx.phonk_grain, "Grain & Vignette")
                                     .on_hover_text("Toggle gritty drift-phonk grain and moody dark vignette");
                                 if ui.small_button("Purple").clicked() {
@@ -9622,17 +9765,54 @@ impl ClipatronApp {
                         }
                         if fx.kind == EffectKind::Tuff {
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("Grade:").size(11.0).color(theme::text_secondary()));
-                                if ui.small_button("Steel").clicked() {
-                                    fx.color = [140, 195, 255];
-                                }
-                                if ui.small_button("Crimson").clicked() {
-                                    fx.color = [235, 64, 78];
-                                }
-                                if ui.small_button("B&W").clicked() {
-                                    fx.color = [210, 215, 220];
+                                ui.checkbox(&mut fx.tuff_color_shift, "Color Shifter")
+                                    .on_hover_text(
+                                        "Enable a dedicated color-shift tint grade over the high-clarity Tuff filter",
+                                    );
+                                if fx.tuff_color_shift {
+                                    if ui.small_button("Steel").clicked() {
+                                        fx.color = [140, 195, 255];
+                                    }
+                                    if ui.small_button("Crimson").clicked() {
+                                        fx.color = [235, 42, 64];
+                                    }
+                                    if ui.small_button("Gold").clicked() {
+                                        fx.color = [255, 196, 56];
+                                    }
+                                    if ui.small_button("Purple").clicked() {
+                                        fx.color = [188, 72, 255];
+                                    }
+                                    if ui.small_button("B&W").clicked() {
+                                        fx.color = [210, 215, 220];
+                                    }
                                 }
                             });
+                            if fx.tuff_color_shift {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("Shift Strength")
+                                            .size(11.0)
+                                            .color(theme::text_secondary()),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut fx.tuff_color_shift_strength,
+                                            0.0..=3.0,
+                                        )
+                                        .clamping(egui::SliderClamping::Never)
+                                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                                        .custom_parser(|s| {
+                                            s.trim()
+                                                .trim_end_matches('%')
+                                                .parse::<f64>()
+                                                .ok()
+                                                .map(|v| v / 100.0)
+                                        }),
+                                    );
+                                    fx.tuff_color_shift_strength =
+                                        fx.tuff_color_shift_strength.clamp(0.0, 10.0);
+                                });
+                            }
                         }
                         if fx.kind.affects_audio() {
                             ui.horizontal_wrapped(|ui| {
@@ -14055,63 +14235,6 @@ impl ClipatronApp {
                                         .unwrap_or(3.0);
                                     self.insert_freeze_frame_at_playhead(dur_hold, ctx);
                                 }
-                                let hovering_files_ins =
-                                    ctx.input(|i| !i.raw.hovered_files.is_empty());
-                                let over_insert_zone = hovering_files_ins
-                                    && ctx
-                                        .input(|i| {
-                                            i.pointer
-                                                .hover_pos()
-                                                .or_else(|| i.pointer.latest_pos())
-                                        })
-                                        .is_some_and(|p| {
-                                            self.insert_clip_drop_rects
-                                                .iter()
-                                                .any(|r| r.contains(p))
-                                        });
-                                let insert_btn = if hovering_files_ins {
-                                    egui::Button::new(
-                                        RichText::new(if over_insert_zone {
-                                            "Drop: Insert @ Playhead!"
-                                        } else {
-                                            "Drop: Insert Clip"
-                                        })
-                                        .strong()
-                                        .size(11.0)
-                                        .color(Color32::WHITE),
-                                    )
-                                    .small()
-                                    .fill(if over_insert_zone {
-                                        theme::emerald_btn()
-                                    } else {
-                                        theme::cyan_fill()
-                                    })
-                                    .stroke(Stroke::new(
-                                        1.5_f32,
-                                        if over_insert_zone {
-                                            theme::emerald()
-                                        } else {
-                                            theme::cyan_bright()
-                                        },
-                                    ))
-                                } else {
-                                    egui::Button::new("Insert Clip").small()
-                                };
-                                let insert_resp = ui.add(insert_btn).on_hover_text(
-                                    "Click or drag & drop a video, GIF, or image here to insert it at the current playhead (splits the active clip)",
-                                );
-                                self.pending_insert_clip_drop_rects
-                                    .push(insert_resp.rect.expand(12.0));
-                                if insert_resp.clicked() {
-                                    if let Some(paths) = rfd::FileDialog::new()
-                                        .add_filter("Media", OVERLAY_MEDIA_EXTENSIONS)
-                                        .pick_files()
-                                    {
-                                        if !paths.is_empty() {
-                                            self.insert_local_clip_paths_at_playhead(paths, ctx);
-                                        }
-                                    }
-                                }
                                 if ui
                                     .small_button(RichText::new("+ Marker").color(theme::amber()))
                                     .on_hover_text("Toggle a magnetic snap marker at the current playhead (shortcut: M)")
@@ -18442,70 +18565,8 @@ impl ClipatronApp {
                                                     Some(HoveredTimelineItem::Segment(idx));
                                             }
                                         }
-
-                                        let hovering_files_here =
-                                            ctx.input(|i| !i.raw.hovered_files.is_empty());
-                                        let ptr_pos_here = ctx.input(|i| {
-                                            i.pointer.hover_pos().or_else(|| i.pointer.latest_pos())
-                                        });
-                                        let over_add_zone = hovering_files_here
-                                            && ptr_pos_here.is_some_and(|p| {
-                                                self.add_clip_drop_rects
-                                                    .iter()
-                                                    .any(|r| r.contains(p))
-                                            });
-                                        let add_btn_label = if over_add_zone {
-                                            "Drop to Append Clip(s)!"
-                                        } else if hovering_files_here {
-                                            "Drop here to + Add Clip"
-                                        } else {
-                                            "+ Add Clip"
-                                        };
-                                        let add_btn_widget = if hovering_files_here {
-                                            egui::Button::new(
-                                                RichText::new(add_btn_label)
-                                                    .strong()
-                                                    .size(11.0)
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .fill(if over_add_zone {
-                                                theme::emerald_btn()
-                                            } else {
-                                                theme::cyan_fill()
-                                            })
-                                            .stroke(Stroke::new(
-                                                1.5_f32,
-                                                if over_add_zone {
-                                                    theme::emerald()
-                                                } else {
-                                                    theme::cyan_bright()
-                                                },
-                                            ))
-                                            .min_size(Vec2::new(150.0, 22.0))
-                                        } else {
-                                            egui::Button::new("+ Add Clip").small()
-                                        };
-                                        let add_btn_resp = ui
-                                            .add(add_btn_widget)
-                                            .on_hover_text(
-                                                "Click or drag & drop videos, images, or GIFs here to append them directly to the clip sequence",
-                                            );
-                                        self.pending_add_clip_drop_rects
-                                            .push(add_btn_resp.rect.expand(14.0));
-                                        if add_btn_resp.clicked() {
-                                            self.open_add_clips_picker(ctx);
-                                        }
                                     });
                                 });
-                            // Also register the entire bottom clip strip row as a drop zone when files are dragged over it
-                            let strip_rect = ui.min_rect();
-                            if strip_rect.height() > 8.0 {
-                                let row_drop = egui::Rect::from_min_max(
-                                    egui::pos2(strip_rect.left(), strip_rect.bottom() - 34.0),
-                                    egui::pos2(strip_rect.right(), strip_rect.bottom() + 6.0),
-                                );
-                                self.pending_add_clip_drop_rects.push(row_drop);
-                            }
 
                             if let Some((idx, new_dur)) = pending_still_dur {
                                 let old_total = sequence_total_duration(&self.segments);
@@ -18784,7 +18845,7 @@ impl ClipatronApp {
                         let mut next_subtitle = current_seg_sub;
                         let multi_clip = self.segments.len() > 1;
 
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if ui
                                 .add_enabled(
                                     has_media,
@@ -18968,37 +19029,162 @@ impl ClipatronApp {
                                     });
                             });
 
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let mut vol = self.player.volume() * 100.0;
-                                ui.spacing_mut().slider_width = 90.0;
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut vol, 0.0..=100.0)
-                                            .show_value(false),
-                                    )
-                                    .on_hover_text(format!("Volume: {:.0}%", vol))
-                                    .changed()
-                                {
-                                    self.player.set_volume(vol / 100.0);
-                                }
+                            ui.separator();
 
-                                let mute_label =
-                                    if self.player.is_muted() || self.player.volume() == 0.0 {
-                                        "Unmute"
-                                    } else {
-                                        "Mute"
-                                    };
-                                if ui
-                                    .add(
-                                        egui::Button::new(mute_label)
-                                            .min_size(Vec2::new(58.0, 28.0)),
-                                    )
-                                    .on_hover_text("Mute / Unmute (M)")
-                                    .clicked()
-                                {
-                                    self.player.toggle_mute();
-                                }
+                            // + Add Clip (append) and Insert Clip (at playhead) right beside Audio & Subs controls,
+                            // both acting as live OS drag-and-drop targets!
+                            let hovering_files_btm = ctx.input(|i| !i.raw.hovered_files.is_empty());
+                            let live_cursor_btm = if hovering_files_btm {
+                                crate::platform::live_os_cursor_in_window(ctx)
+                            } else {
+                                None
+                            };
+                            let over_add_btm = live_cursor_btm.is_some_and(|p| {
+                                self.add_clip_drop_rects.iter().any(|r| r.contains(p))
                             });
+                            let over_ins_btm = live_cursor_btm.is_some_and(|p| {
+                                self.insert_clip_drop_rects.iter().any(|r| r.contains(p))
+                            });
+
+                            let add_lbl = if over_add_btm {
+                                "Drop: Append Clip!"
+                            } else if hovering_files_btm {
+                                "Drop: + Add Clip"
+                            } else {
+                                "+ Add Clip"
+                            };
+                            let add_btn = ui
+                                .add_enabled(
+                                    !self.is_loading()
+                                        && !self.is_exporting()
+                                        && self.add_clips_dialog_rx.is_none(),
+                                    egui::Button::new(
+                                        RichText::new(add_lbl)
+                                            .strong()
+                                            .size(11.5)
+                                            .color(if hovering_files_btm {
+                                                Color32::WHITE
+                                            } else {
+                                                theme::cyan_bright()
+                                            }),
+                                    )
+                                    .fill(if over_add_btm {
+                                        theme::emerald_btn()
+                                    } else if hovering_files_btm {
+                                        theme::cyan_fill()
+                                    } else {
+                                        theme::cyan_dim_bg()
+                                    })
+                                    .stroke(Stroke::new(
+                                        if hovering_files_btm { 1.6_f32 } else { 1.0_f32 },
+                                        if over_add_btm {
+                                            theme::emerald()
+                                        } else {
+                                            theme::cyan()
+                                        },
+                                    ))
+                                    .min_size(Vec2::new(
+                                        if hovering_files_btm { 126.0 } else { 80.0 },
+                                        26.0,
+                                    )),
+                                )
+                                .on_hover_text(
+                                    "Click or drag & drop video(s), GIF(s), or image(s) here to append after the last clip",
+                                );
+                            self.pending_add_clip_drop_rects
+                                .push(add_btn.rect.expand(14.0));
+                            if add_btn.clicked() {
+                                self.open_add_clips_picker(ctx);
+                            }
+
+                            let ins_lbl = if over_ins_btm {
+                                "Drop: Insert Here!"
+                            } else if hovering_files_btm {
+                                "Drop: Insert Clip"
+                            } else {
+                                "Insert Clip"
+                            };
+                            let ins_btn = ui
+                                .add_enabled(
+                                    has_media && !self.is_exporting(),
+                                    egui::Button::new(
+                                        RichText::new(ins_lbl)
+                                            .strong()
+                                            .size(11.5)
+                                            .color(if hovering_files_btm {
+                                                Color32::WHITE
+                                            } else {
+                                                theme::text_primary()
+                                            }),
+                                    )
+                                    .fill(if over_ins_btm {
+                                        theme::emerald_btn()
+                                    } else if hovering_files_btm {
+                                        theme::cyan_fill()
+                                    } else {
+                                        theme::bg_btn_idle()
+                                    })
+                                    .stroke(Stroke::new(
+                                        if hovering_files_btm { 1.6_f32 } else { 1.0_f32 },
+                                        if over_ins_btm {
+                                            theme::emerald()
+                                        } else if hovering_files_btm {
+                                            theme::cyan_bright()
+                                        } else {
+                                            theme::border_well()
+                                        },
+                                    ))
+                                    .min_size(Vec2::new(
+                                        if hovering_files_btm { 126.0 } else { 78.0 },
+                                        26.0,
+                                    )),
+                                )
+                                .on_hover_text(
+                                    "Click or drag & drop video(s), GIF(s), or image(s) here to insert at the current playhead (splits active clip)",
+                                );
+                            self.pending_insert_clip_drop_rects
+                                .push(ins_btn.rect.expand(14.0));
+                            if ins_btn.clicked() {
+                                if let Some(paths) = rfd::FileDialog::new()
+                                    .add_filter("Media", OVERLAY_MEDIA_EXTENSIONS)
+                                    .pick_files()
+                                {
+                                    if !paths.is_empty() {
+                                        self.insert_local_clip_paths_at_playhead(paths, ctx);
+                                    }
+                                }
+                            }
+
+                            ui.separator();
+
+                            let mute_label =
+                                if self.player.is_muted() || self.player.volume() == 0.0 {
+                                    "Unmute"
+                                } else {
+                                    "Mute"
+                                };
+                            if ui
+                                .add(
+                                    egui::Button::new(mute_label)
+                                        .min_size(Vec2::new(56.0, 26.0)),
+                                )
+                                .on_hover_text("Mute / Unmute (M)")
+                                .clicked()
+                            {
+                                self.player.toggle_mute();
+                            }
+                            let mut vol = self.player.volume() * 100.0;
+                            ui.spacing_mut().slider_width = 86.0;
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut vol, 0.0..=100.0)
+                                        .show_value(false),
+                                )
+                                .on_hover_text(format!("Volume: {:.0}%", vol))
+                                .changed()
+                            {
+                                self.player.set_volume(vol / 100.0);
+                            }
                         });
 
                         if next_audio != current_seg_audio {
@@ -19272,7 +19458,11 @@ impl ClipatronApp {
                     } else {
                         self.player.position_secs()
                     };
-                    let fx_eval = evaluate_effects_preview(&self.effects, viewport_time);
+                    let fx_eval = evaluate_effects_preview_with_beats(
+                        &self.effects,
+                        viewport_time,
+                        self.phonk_beat_envelope.as_deref(),
+                    );
                     let active_video_tex_id = if fx_eval.has_pixel_fx() {
                         if let Some((frame, frame_seq)) = self.player.displayed_frame() {
                             let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -19510,7 +19700,11 @@ impl ClipatronApp {
                             let item_fx_eval = if ov.item_effects.is_empty() {
                                 None
                             } else {
-                                let ev = evaluate_effects_preview(&ov.item_effects, viewport_time);
+                                let ev = evaluate_effects_preview_with_beats(
+                                    &ov.item_effects,
+                                    viewport_time,
+                                    self.phonk_beat_envelope.as_deref(),
+                                );
                                 if ev.has_pixel_fx() { Some(ev) } else { None }
                             };
                             let item_fx_hash = item_fx_eval
@@ -19627,7 +19821,11 @@ impl ClipatronApp {
                                     clip_end,
                                 );
                                 let ov_item_fx = if !ov.item_effects.is_empty() {
-                                    Some(evaluate_effects_preview(&ov.item_effects, viewport_time))
+                                    Some(evaluate_effects_preview_with_beats(
+                                        &ov.item_effects,
+                                        viewport_time,
+                                        self.phonk_beat_envelope.as_deref(),
+                                    ))
                                 } else {
                                     None
                                 };
@@ -20732,9 +20930,8 @@ impl ClipatronApp {
                 }
 
                 let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
-                let hover_over_clip_drop = ctx
-                    .input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()))
-                    .is_some_and(|p| {
+                let hover_over_clip_drop = hovering_files
+                    && crate::platform::live_os_cursor_in_window(ctx).is_some_and(|p| {
                         self.add_clip_drop_rects.iter().any(|r| r.contains(p))
                             || self.insert_clip_drop_rects.iter().any(|r| r.contains(p))
                     });
@@ -26812,9 +27009,32 @@ impl ClipatronApp {
                                         });
                                     } else if fx.kind == EffectKind::Phonk {
                                         ui.horizontal_wrapped(|ui| {
-                                            ui.checkbox(&mut fx.phonk_pulse, "Beat Pump");
+                                            let cur_mode = fx.effective_phonk_pulse_mode();
+                                            for m in PhonkPulseMode::ALL {
+                                                if ui.selectable_label(cur_mode == m, m.label()).clicked() {
+                                                    fx.phonk_pulse_mode = m;
+                                                    fx.phonk_pulse = m != PhonkPulseMode::Off;
+                                                }
+                                            }
                                             ui.checkbox(&mut fx.phonk_grain, "Grain & Vignette");
                                             ui.color_edit_button_srgb(&mut fx.color);
+                                        });
+                                    } else if fx.kind == EffectKind::Tuff {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.checkbox(&mut fx.tuff_color_shift, "Color Shifter");
+                                            if fx.tuff_color_shift {
+                                                ui.add(
+                                                    egui::Slider::new(
+                                                        &mut fx.tuff_color_shift_strength,
+                                                        0.0..=3.0,
+                                                    )
+                                                    .clamping(egui::SliderClamping::Never)
+                                                    .show_value(false),
+                                                );
+                                                fx.tuff_color_shift_strength =
+                                                    fx.tuff_color_shift_strength.clamp(0.0, 10.0);
+                                                ui.color_edit_button_srgb(&mut fx.color);
+                                            }
                                         });
                                     } else if fx.kind.uses_color() {
                                         ui.horizontal(|ui| {
@@ -26877,6 +27097,9 @@ impl ClipatronApp {
         self.item_timeline_target = None;
         self.effects.clear();
         self.selected_effect_id = None;
+        self.phonk_beat_envelope_key = 0;
+        self.phonk_beat_envelope = None;
+        self.phonk_beat_rx = None;
         self.fx_preview_texture = None;
         self.fx_preview_key = None;
         self.viewport_zone_select_effect_id = None;
@@ -27059,6 +27282,7 @@ impl eframe::App for ClipatronApp {
                     self.render_kdenlive_left_dock(ctx);
                 }
                 self.render_export_panel(ctx);
+                self.refresh_phonk_beat_envelope(ctx);
                 self.refresh_caption_preview(ctx);
                 self.render_viewport(ctx);
                 self.render_item_timeline_window(ctx);
@@ -28478,8 +28702,26 @@ fn render_item_internal_timeline(
                 ui.checkbox(&mut fx.lost_media_noise, "Random Noise");
             }
             if fx.kind == EffectKind::Phonk {
-                ui.checkbox(&mut fx.phonk_pulse, "Beat Pump");
+                let cur_mode = fx.effective_phonk_pulse_mode();
+                for m in PhonkPulseMode::ALL {
+                    if ui.selectable_label(cur_mode == m, m.label()).clicked() {
+                        fx.phonk_pulse_mode = m;
+                        fx.phonk_pulse = m != PhonkPulseMode::Off;
+                    }
+                }
                 ui.checkbox(&mut fx.phonk_grain, "Grain & Vignette");
+            }
+            if fx.kind == EffectKind::Tuff {
+                ui.checkbox(&mut fx.tuff_color_shift, "Color Shifter");
+                if fx.tuff_color_shift {
+                    ui.add(
+                        egui::Slider::new(&mut fx.tuff_color_shift_strength, 0.0..=3.0)
+                            .clamping(egui::SliderClamping::Never)
+                            .text("Shift Strength"),
+                    );
+                    fx.tuff_color_shift_strength =
+                        fx.tuff_color_shift_strength.clamp(0.0, 10.0);
+                }
             }
             if fx.kind.affects_audio() {
                 ui.checkbox(&mut fx.audio_enabled, "Apply Audio Filter");
