@@ -9752,6 +9752,8 @@ impl ClipatronApp {
                             ui.horizontal_wrapped(|ui| {
                                 ui.checkbox(&mut fx.phonk_grain, "Grain & Vignette")
                                     .on_hover_text("Toggle gritty drift-phonk grain and moody dark vignette");
+                                ui.checkbox(&mut fx.phonk_color_flash, "Color Flash")
+                                    .on_hover_text("Flash the Phonk tint color on every beat in both preview and export (off by default)");
                                 if ui.small_button("Purple").clicked() {
                                     fx.color = [196, 48, 255];
                                 }
@@ -27017,6 +27019,7 @@ impl ClipatronApp {
                                                 }
                                             }
                                             ui.checkbox(&mut fx.phonk_grain, "Grain & Vignette");
+                                            ui.checkbox(&mut fx.phonk_color_flash, "Color Flash");
                                             ui.color_edit_button_srgb(&mut fx.color);
                                         });
                                     } else if fx.kind == EffectKind::Tuff {
@@ -28710,6 +28713,7 @@ fn render_item_internal_timeline(
                     }
                 }
                 ui.checkbox(&mut fx.phonk_grain, "Grain & Vignette");
+                ui.checkbox(&mut fx.phonk_color_flash, "Color Flash");
             }
             if fx.kind == EffectKind::Tuff {
                 ui.checkbox(&mut fx.tuff_color_shift, "Color Shifter");
