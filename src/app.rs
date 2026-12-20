@@ -4580,34 +4580,50 @@ impl ClipatronApp {
                     .inner_margin(Margin::symmetric(14, 10)),
             )
             .show(ctx, |ui| {
-                let card_resp = theme::deck_frame()
-                    .inner_margin(Margin::symmetric(12, 8))
+                let header_h_id = Id::new("mlg_top_header_cached_h");
+                let cached_h: f32 = ui.ctx().data_mut(|d| d.get_temp(header_h_id)).unwrap_or(82.0);
+                let bg_rect = egui::Rect::from_min_size(
+                    ui.cursor().min,
+                    Vec2::new(ui.available_width(), cached_h),
+                );
+                theme::paint_mlg_scoreboard_header(ui.painter(), bg_rect);
+                let card_resp = Frame::new()
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(Margin::symmetric(14, 9))
                     .show(ui, |ui| {
-                        // Branded CLIPATRON9000 header strip + top mode menu
+                        // Branded CLIPATRON9000 MLG Pro Circuit broadcast scoreboard header
                         ui.horizontal(|ui| {
                             let (icon_rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                                ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
                             theme::paint_app_icon_or_fallback(ctx, ui.painter(), icon_rect);
-                            ui.add_space(2.0);
+                            ui.add_space(4.0);
                             ui.label(
                                 RichText::new("CLIPATRON")
-                                    .monospace()
-                                    .strong()
-                                    .size(14.5)
-                                    .color(theme::TEXT_PRIMARY),
+                                    .font(theme::mlg_font(20.0))
+                                    .color(Color32::WHITE),
                             );
                             Frame::new()
-                                .fill(theme::VIOLET_DIM_BG)
-                                .stroke(Stroke::new(1.0_f32, theme::VIOLET))
-                                .corner_radius(CornerRadius::same(3))
-                                .inner_margin(Margin::symmetric(5, 1))
+                                .fill(theme::MLG_RED_DARK)
+                                .stroke(Stroke::new(1.2_f32, Color32::WHITE))
+                                .corner_radius(CornerRadius::ZERO)
+                                .inner_margin(Margin::symmetric(6, 1))
                                 .show(ui, |ui| {
                                     ui.label(
                                         RichText::new("9000")
-                                            .monospace()
-                                            .strong()
-                                            .size(12.0)
-                                            .color(theme::CYAN_BRIGHT),
+                                            .font(theme::mlg_font(14.0))
+                                            .color(Color32::WHITE),
+                                    );
+                                });
+                            Frame::new()
+                                .fill(theme::AMBER)
+                                .stroke(Stroke::new(1.0_f32, Color32::BLACK))
+                                .corner_radius(CornerRadius::ZERO)
+                                .inner_margin(Margin::symmetric(4, 1))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("PRO")
+                                            .font(theme::mlg_font(10.5))
+                                            .color(Color32::BLACK),
                                     );
                                 });
 
@@ -5114,6 +5130,9 @@ impl ClipatronApp {
                         }
                     });
 
+                let header_h_id = Id::new("mlg_top_header_cached_h");
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(header_h_id, card_resp.response.rect.height()));
                 theme::paint_top_glow_line(
                     ui.painter(),
                     card_resp.response.rect,
@@ -5232,7 +5251,7 @@ impl ClipatronApp {
                             let exporting = self.is_exporting();
 
                             // ---- TRIM RANGE ----
-                            ui.label(theme::section_heading("CLIP RANGE"));
+                            theme::paint_mlg_section_banner(ui, "CLIP RANGE", theme::CYAN);
                             ui.add_space(6.0);
 
                             // Start row
@@ -5569,7 +5588,7 @@ impl ClipatronApp {
 
                             if self.side_tab == SideTab::Export {
                             // ---- EXPORT SETTINGS ----
-                            ui.label(theme::section_heading("EXPORT SETTINGS"));
+                            theme::paint_mlg_section_banner(ui, "EXPORT SETTINGS", theme::VIOLET);
                             ui.add_space(6.0);
 
                             // Output kind switcher: Video | Animated Image (GIF / WebP / AVIF / APNG)
@@ -9671,7 +9690,7 @@ impl ClipatronApp {
     ) {
         ui.add_enabled_ui(!exporting, |ui| {
             ui.horizontal(|ui| {
-                ui.label(theme::section_heading("TEXT OVERLAY"));
+                theme::paint_mlg_section_banner(ui, "TEXT OVERLAY", theme::CYAN);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let on = self.caption.is_enabled();
                     let toggle_btn = ui.add(
@@ -10915,24 +10934,29 @@ impl ClipatronApp {
                             self.player.current_frame()
                         };
 
-                        // ---- ROW 1: PLAYHEAD + ZOOM CONTROLS + HOVER TIMESTAMP ----
+                        // ---- ROW 1: LCD TIMECODE READOUT + ZOOM CONTROLS + HOVER TIMESTAMP ----
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}  f{}",
-                                    format_timestamp(displayed_pos, true),
-                                    displayed_frame
-                                ))
-                                .monospace()
-                                .strong()
-                                .color(theme::CYAN_BRIGHT),
-                            );
-                            ui.label(
-                                RichText::new(format!("/ {}", format_timestamp(duration, true)))
-                                    .monospace()
-                                    .size(11.5)
-                                    .color(theme::TEXT_SECONDARY),
-                            );
+                            theme::telemetry_badge_frame().show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}  f{}",
+                                            format_timestamp(displayed_pos, true),
+                                            displayed_frame
+                                        ))
+                                        .monospace()
+                                        .strong()
+                                        .color(theme::CYAN_BRIGHT),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("/ {}", format_timestamp(duration, true)))
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
+                                });
+                            });
 
                             ui.separator();
 
@@ -14918,9 +14942,22 @@ impl ClipatronApp {
 
                 ui.add_space(7.0);
 
-                // Metadata telemetry strip
-                theme::deck_frame()
-                    .inner_margin(Margin::symmetric(12, 6))
+                // 2010s MLG Broadcast Lower-Third Ticker Bar
+                let ticker_h_id = Id::new("mlg_ticker_cached_h");
+                let cached_th: f32 = ui.ctx().data_mut(|d| d.get_temp(ticker_h_id)).unwrap_or(28.0);
+                let ticker_bg_rect = egui::Rect::from_min_size(
+                    ui.cursor().min,
+                    Vec2::new(ui.available_width(), cached_th),
+                );
+                theme::paint_mlg_ticker_bar(ui.painter(), ticker_bg_rect);
+                let ticker_resp = Frame::new()
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(Margin {
+                        left: 26,
+                        right: 34,
+                        top: 5,
+                        bottom: 5,
+                    })
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             if let Some(info) = self.player.media_info() {
@@ -14940,22 +14977,24 @@ impl ClipatronApp {
                                 });
                             } else {
                                 ui.label(
-                                    RichText::new("Ready")
-                                        .strong()
-                                        .color(theme::CYAN),
+                                    RichText::new("READY")
+                                        .font(theme::mlg_font(12.0))
+                                        .color(theme::CYAN_BRIGHT),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(
                                         RichText::new(
-                                            "Space: Play/Pause  •  , / .: ±1f  •  I / O: Set Start/Finish  •  Ctrl+O: Open",
+                                            "Space: Play/Pause  •  , / .: ±1f  •  I / O: Set Start/Finish  •  M: Marker  •  Ctrl+O: Open",
                                         )
-                                        .size(11.5)
-                                        .color(theme::TEXT_MUTED),
+                                        .size(11.0)
+                                        .color(theme::TEXT_SECONDARY),
                                     );
                                 });
                             }
                         });
                     });
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(ticker_h_id, ticker_resp.response.rect.height()));
             });
 
         if selected_audio_inputs_dirty {
@@ -14989,19 +15028,14 @@ impl ClipatronApp {
                 let painter = ui.painter();
                 painter.rect(
                     outer_rect,
-                    CornerRadius::same(6),
+                    CornerRadius::ZERO,
                     theme::BG_MONITOR,
-                    Stroke::new(1.0_f32, theme::BORDER_DECK),
+                    Stroke::new(1.5_f32, theme::CHROME_MID),
                     egui::StrokeKind::Inside,
                 );
 
-                // Tactical HUD corner brackets around the optical viewport
-                let bracket_color = if self.player.has_media() {
-                    Color32::from_rgba_unmultiplied(0, 216, 255, 165)
-                } else {
-                    Color32::from_rgba_unmultiplied(0, 216, 255, 90)
-                };
-                theme::paint_hud_brackets(&painter, outer_rect, 16.0, bracket_color);
+                // Heavy 2010s MLG Broadcast Monitor Bezel (Blue left armor / Red right armor)
+                theme::paint_hud_brackets(&painter, outer_rect, 28.0, theme::CYAN);
 
                 let inner_rect = outer_rect.shrink(8.0);
 
