@@ -1107,13 +1107,21 @@ fn encode_rgba_frames_to_anim(
 
             match format {
                 AnimFormat::WebP => {
+                    if adv.webp_lossless {
+                        cmd.args(["-pix_fmt", "bgra"]);
+                    }
+                    let q_str = if adv.webp_lossless {
+                        "100".to_string()
+                    } else {
+                        adv.webp_quality.min(100).to_string()
+                    };
                     cmd.args([
                         "-c:v",
                         "libwebp_anim",
                         "-lossless",
                         if adv.webp_lossless { "1" } else { "0" },
                         "-quality",
-                        &adv.webp_quality.min(100).to_string(),
+                        &q_str,
                         "-compression_level",
                         &adv.webp_compression_level.min(6).to_string(),
                     ]);

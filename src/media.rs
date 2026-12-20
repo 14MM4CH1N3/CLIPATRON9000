@@ -411,6 +411,11 @@ pub struct ClipSegment {
     pub media: MediaInfo,
     pub is_still_image: bool,
     pub still_duration_secs: f64,
+    /// When `Some(src_ts)`, freezes that exact frame from `media` for `still_duration_secs` (with silence).
+    pub freeze_frame_secs: Option<f64>,
+    /// Per-segment playback speed multiplier (default `1.0`, applies only to this main-clip segment
+    /// without altering the speed of overlays, text, or external audio running at the same time).
+    pub playback_speed: f64,
     /// Per-clip trim start inside `media` (seconds, default `0.0`).
     pub trim_start_secs: f64,
     /// Optional per-clip trim end inside `media` (seconds, `None` = full clip end).
@@ -437,6 +442,8 @@ impl ClipSegment {
             media,
             is_still_image: is_still,
             still_duration_secs: still_dur,
+            freeze_frame_secs: None,
+            playback_speed: 1.0,
             trim_start_secs: 0.0,
             trim_end_secs: None,
             audio_track: default_audio,
@@ -444,9 +451,28 @@ impl ClipSegment {
         }
     }
 
+    pub fn is_freeze_frame(&self) -> bool {
+        self.freeze_frame_secs.is_some()
+    }
+
+    pub fn is_static_duration(&self) -> bool {
+        self.is_still_image || self.freeze_frame_secs.is_some()
+    }
+
+    pub fn effective_speed(&self) -> f64 {
+        if self.playback_speed.is_finite() {
+            self.playback_speed.clamp(0.05, 100.0)
+        } else {
+            1.0
+        }
+    }
+
     /// Resolved `[start, end]` bounds inside this segment's own source media file.
     pub fn resolved_trim_bounds(&self) -> (f64, f64) {
-        if self.is_still_image {
+        if let Some(ft) = self.freeze_frame_secs {
+            let clamped_ft = ft.clamp(0.0, self.media.duration_secs.max(0.0));
+            (clamped_ft, clamped_ft + self.still_duration_secs.max(0.05))
+        } else if self.is_still_image {
             (0.0, self.still_duration_secs.max(0.1))
         } else {
             let raw = self.media.duration_secs.max(0.05);
@@ -459,15 +485,22 @@ impl ClipSegment {
         }
     }
 
-    /// Map an offset inside this segment's active trimmed range `[0 .. duration_secs()]`
+    /// Map an offset inside this segment's active timeline range `[0 .. duration_secs()]`
     /// to the exact source media timestamp inside `self.media.path`.
     pub fn source_timestamp_for_offset(&self, trimmed_offset_secs: f64) -> f64 {
+        if let Some(ft) = self.freeze_frame_secs {
+            return ft.clamp(0.0, self.media.duration_secs.max(0.0));
+        }
+        if self.is_still_image {
+            return 0.0;
+        }
         let (s, e) = self.resolved_trim_bounds();
-        (s + trimmed_offset_secs.max(0.0)).min((e - 0.001).max(s))
+        let spd = self.effective_speed();
+        (s + trimmed_offset_secs.max(0.0) * spd).min((e - 0.001).max(s))
     }
 
     pub fn is_trimmed(&self) -> bool {
-        if self.is_still_image {
+        if self.is_static_duration() {
             return false;
         }
         let raw = self.media.duration_secs.max(0.05);
@@ -476,8 +509,11 @@ impl ClipSegment {
     }
 
     pub fn duration_secs(&self) -> f64 {
+        if self.is_static_duration() {
+            return self.still_duration_secs.max(0.05);
+        }
         let (s, e) = self.resolved_trim_bounds();
-        (e - s).max(0.05)
+        ((e - s).max(0.05) / self.effective_speed()).max(0.05)
     }
 
     pub fn display_name(&self) -> &str {

@@ -156,14 +156,24 @@ impl PlaybackSession {
                 };
                 let (seg_trim_start, _) = seg.resolved_trim_bounds();
                 let seg_dur = seg.duration_secs();
+                let seg_spd = seg.effective_speed();
                 let rem_dur = (seg_dur - trimmed_offset).max(0.05);
-                let src_start = seg_trim_start + trimmed_offset;
+                let raw_rem_dur = (rem_dur * seg_spd).max(0.05);
+                let src_start = seg_trim_start + trimmed_offset * seg_spd;
 
-                if seg.is_still_image {
+                if seg.is_still_image || seg.freeze_frame_secs.is_some() {
                     let fps = 30.0_f64;
-                    let Ok(still_frame) =
+                    let Ok(still_frame) = (if let Some(ft) = seg.freeze_frame_secs {
+                        extract_single_frame(
+                            &seg.media,
+                            ft.clamp(0.0, seg.media.duration_secs.max(0.0)),
+                            preview_w,
+                            preview_h,
+                            seg.subtitle_track,
+                        )
+                    } else {
                         decode_still_image_frame(&seg.media.path, preview_w, preview_h, 0.0)
-                    else {
+                    }) else {
                         continue;
                     };
                     let mut local_t = trimmed_offset;
@@ -193,11 +203,11 @@ impl PlaybackSession {
                     if src_start > 0.001 {
                         v_cmd.args(["-ss", &format!("{src_start:.6}")]);
                     }
-                    v_cmd.args(["-t", &format!("{rem_dur:.6}")]);
+                    v_cmd.args(["-t", &format!("{raw_rem_dur:.6}")]);
                 } else {
                     v_cmd
                         .args(["-ss", &format!("{src_start:.6}")])
-                        .args(["-t", &format!("{rem_dur:.6}")])
+                        .args(["-t", &format!("{raw_rem_dur:.6}")])
                         .arg("-i")
                         .arg(&seg.media.path);
                 }
@@ -236,7 +246,7 @@ impl PlaybackSession {
                     if read_exact_or_eof(&mut v_stdout, &mut buf).is_err() {
                         break;
                     }
-                    let local_pts = trimmed_offset + (frame_idx as f64) / fps;
+                    let local_pts = trimmed_offset + (frame_idx as f64) / (fps * seg_spd);
                     frame_idx += 1;
                     let frame = DecodedFrame {
                         pts_secs: seg_global_start + local_pts,
@@ -273,6 +283,7 @@ impl PlaybackSession {
             seg: &'a ClipSegment,
             local_start: f64,
             rem_dur: f64,
+            seg_spd: f64,
             valid_track: Option<usize>,
         }
         let mut audio_slices: Vec<AudioSegSlice<'_>> = Vec::new();
@@ -281,10 +292,11 @@ impl PlaybackSession {
                 continue;
             }
             let seg = &segments[*idx];
+            let seg_spd = seg.effective_speed();
             let (seg_trim_start, _) = seg.resolved_trim_bounds();
-            let local_start = seg_trim_start + (start_secs - *g_start).max(0.0);
+            let local_start = seg_trim_start + (start_secs - *g_start).max(0.0) * seg_spd;
             let rem_dur = (*g_end - start_secs.max(*g_start)).max(0.05);
-            let valid_track = if mute_video_audio || seg.is_still_image {
+            let valid_track = if mute_video_audio || seg.is_static_duration() {
                 None
             } else {
                 seg.audio_track
@@ -294,10 +306,12 @@ impl PlaybackSession {
                 seg,
                 local_start,
                 rem_dur,
+                seg_spd,
                 valid_track,
             });
         }
         let any_seg_audio = audio_slices.iter().any(|s| s.valid_track.is_some());
+        let any_seg_speed = audio_slices.iter().any(|s| (s.seg_spd - 1.0).abs() > 0.001);
 
         let remaining_dur = (total_dur - start_secs).max(0.05);
         struct LiveExtAudio<'a> {
@@ -384,6 +398,7 @@ impl PlaybackSession {
                         && audio_slices.len() == 1
                         && src_audio_filters.is_empty()
                         && !has_audio_speed
+                        && !any_seg_speed
                     {
                         if let Some(track_idx) = audio_slices[0].valid_track {
                             a_cmd
@@ -404,13 +419,19 @@ impl PlaybackSession {
                             for (si, sl) in audio_slices.iter().enumerate() {
                                 let lbl = format!("[sa{si}]");
                                 if let Some(track_idx) = sl.valid_track {
+                                    let raw_dur = (sl.rem_dur * sl.seg_spd).max(0.05);
                                     a_cmd
                                         .args(["-ss", &format!("{:.6}", sl.local_start)])
-                                        .args(["-t", &format!("{:.6}", sl.rem_dur)])
+                                        .args(["-t", &format!("{raw_dur:.6}")])
                                         .arg("-i")
                                         .arg(&sl.seg.media.path);
+                                    let spd_f = if (sl.seg_spd - 1.0).abs() > 0.001 {
+                                        format!(",{}", build_atempo_chain(sl.seg_spd))
+                                    } else {
+                                        String::new()
+                                    };
                                     fc_parts.push(format!(
-                                        "[{next_in}:a:{track_idx}]aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=stereo,atrim=duration={:.6},asetpts=PTS-STARTPTS{lbl}",
+                                        "[{next_in}:a:{track_idx}]aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=stereo{spd_f},atrim=duration={:.6},asetpts=PTS-STARTPTS{lbl}",
                                         sl.rem_dur
                                     ));
                                     next_in += 1;
@@ -481,6 +502,10 @@ impl PlaybackSession {
                             ) {
                                 chain.push(',');
                                 chain.push_str(&ps);
+                            }
+                            for fx_f in crate::export::build_audio_fx_filters(&le.ext.audio_fx) {
+                                chain.push(',');
+                                chain.push_str(&fx_f);
                             }
                             if le.delay_ms > 0 {
                                 chain.push_str(&format!(",adelay={0}|{0}", le.delay_ms));
@@ -1164,8 +1189,12 @@ impl VideoPlayer {
         self.segments = segments;
         self.current_pos_secs = 0.0;
         self.clock_base_secs = 0.0;
-
-        self.start_playback_at(0.0, ctx);
+        self.playing = false;
+        self.clock_origin = None;
+        self.session = None;
+        self.session_desynced_by_step = false;
+        // Load paused on frame 0 (never autoplay on load).
+        self.request_preview_frame(0.0, ctx);
     }
 
     /// Update the active multi-clip sequence (when adding/removing/reordering clips or changing per-clip tracks/durations)

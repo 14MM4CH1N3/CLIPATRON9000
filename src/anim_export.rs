@@ -165,7 +165,7 @@ impl AnimAdvancedSettings {
             QualityPreset::Low => (55, 50, 55, true, false),
         };
         let (webp_ll, webp_q, webp_comp) = match quality {
-            QualityPreset::Lossless => (true, 85, 5),
+            QualityPreset::Lossless => (true, 100, 5),
             QualityPreset::High => (false, 88, 4),
             QualityPreset::Medium => (false, 75, 4),
             QualityPreset::Low => (false, 55, 3),
@@ -836,10 +836,28 @@ fn build_anim_video_graph(
         cur = append_overlay_layer_filter(&mut parts, &cur, *ov_idx, k, layer);
     }
     if let Some(ban_idx) = banner_idx {
+        let stack_expr = match req.caption.banner_position {
+            crate::caption::BannerPosition::Above => "[cap][vb]vstack=inputs=2:shortest=1[vcap]",
+            crate::caption::BannerPosition::Below => "[vb][cap]vstack=inputs=2:shortest=1[vcap]",
+            crate::caption::BannerPosition::Left => "[cap][vb]hstack=inputs=2:shortest=1[vcap]",
+            crate::caption::BannerPosition::Right => "[vb][cap]hstack=inputs=2:shortest=1[vcap]",
+        };
         parts.push(format!(
-            "[{ban_idx}:v]format=rgba[cap];{cur}format=rgba[vb];[cap][vb]vstack=inputs=2:shortest=1[vcap]"
+            "[{ban_idx}:v]format=rgba[cap];{cur}format=rgba[vb];{stack_expr}"
         ));
         cur = "[vcap]".to_string();
+    }
+    let post_fx = crate::effects::compile_post_composite_effects_ffmpeg_filters(
+        &req.effects,
+        req.start_secs,
+        req.end_secs,
+        speed,
+        layers.final_w,
+        layers.final_h,
+    );
+    if !post_fx.is_empty() {
+        parts.push(format!("{cur}{}[vpostfx]", post_fx.join(",")));
+        cur = "[vpostfx]".to_string();
     }
 
     // Re-lock clean CFR after animated/video overlays so AVIF (SVT-AV1) and WebP/APNG
@@ -942,7 +960,7 @@ fn run_gifski_export(
     };
 
     let settings = gifski::Settings {
-        width: Some(layers.out_w),
+        width: Some(layers.final_w),
         height: Some(layers.final_h),
         quality: req.advanced.gif_quality.clamp(1, 100),
         fast: req.advanced.gif_fast,
@@ -1015,7 +1033,7 @@ fn run_gifski_export(
         .map_err(|err| ExportError::Message(format!("Could not create output GIF: {err}")))?;
     let buf_writer = BufWriter::new(out_file);
 
-    let frame_w = layers.out_w as usize;
+    let frame_w = layers.final_w as usize;
     let frame_h = layers.final_h as usize;
     let frame_bytes = frame_w * frame_h * 4;
     let est_frames = (total_out_duration * fps).round().max(1.0) as usize;
@@ -1163,14 +1181,24 @@ fn build_ffmpeg_anim_command(
     match req.format {
         AnimFormat::WebP => {
             cmd.args(["-filter_complex", &base_graph, "-map", "[vpre]", "-an"]);
+            if adv.webp_lossless {
+                // Force BGRA (RGB + alpha) so libwebp_anim performs true bit-exact lossless coding
+                // instead of silently converting through lossy 4:2:0 YUVA chroma subsampling.
+                cmd.args(["-pix_fmt", "bgra"]);
+            }
             cmd.args(["-c:v", "libwebp_anim"]);
             cmd.args(["-lossless", if adv.webp_lossless { "1" } else { "0" }]);
-            cmd.args(["-quality", &adv.webp_quality.min(100).to_string()]);
+            let webp_q_str = if adv.webp_lossless {
+                "100".to_string()
+            } else {
+                adv.webp_quality.min(100).to_string()
+            };
+            cmd.args(["-quality", &webp_q_str]);
             cmd.args([
                 "-compression_level",
                 &adv.webp_compression_level.min(6).to_string(),
             ]);
-            if !adv.webp_preset.trim().is_empty() {
+            if !adv.webp_lossless && !adv.webp_preset.trim().is_empty() {
                 cmd.args(["-preset", adv.webp_preset.trim()]);
             }
             let loop_val: u16 = match adv.loop_mode {
@@ -1186,7 +1214,9 @@ fn build_ffmpeg_anim_command(
         }
         AnimFormat::Avif => {
             cmd.args(["-filter_complex", &base_graph, "-map", "[vpre]", "-an"]);
-            let encoder = if avail.has("libsvtav1") {
+            let encoder = if adv.avif_lossless && avail.has("libaom-av1") {
+                "libaom-av1"
+            } else if avail.has("libsvtav1") {
                 "libsvtav1"
             } else if avail.has("libaom-av1") {
                 "libaom-av1"
@@ -1209,14 +1239,24 @@ fn build_ffmpeg_anim_command(
                 };
                 cmd.args(["-preset", preset]);
             } else {
-                let crf = if adv.avif_lossless {
-                    0
+                if adv.avif_lossless {
+                    cmd.args(["-lossless", "1", "-crf", "0", "-b:v", "0", "-cpu-used", "6"]);
                 } else {
-                    adv.avif_crf.min(63)
-                };
-                cmd.args(["-crf", &crf.to_string(), "-b:v", "0", "-cpu-used", "6"]);
+                    cmd.args([
+                        "-crf",
+                        &adv.avif_crf.min(63).to_string(),
+                        "-b:v",
+                        "0",
+                        "-cpu-used",
+                        "6",
+                    ]);
+                }
             }
-            let pix_fmt = if adv.avif_pix_fmt.trim().is_empty() {
+            let pix_fmt = if adv.avif_lossless && encoder == "libaom-av1" {
+                "gbrp"
+            } else if adv.avif_lossless {
+                "yuv444p"
+            } else if adv.avif_pix_fmt.trim().is_empty() {
                 "yuv420p"
             } else {
                 adv.avif_pix_fmt.trim()

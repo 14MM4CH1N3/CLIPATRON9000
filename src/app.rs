@@ -39,7 +39,8 @@ use crate::export::{
     compute_bitrate_budget, compute_output_duration_with_speed_regions, compute_target_video_size,
     encoder_crf_max, encoder_supports_crf, encoder_supports_lossless, format_file_size,
     parse_aspect_ratio, preset_choices_for_encoder, preset_short_label, start_export,
-    AdvancedExportSettings, AspectFitMode, AspectRatioMode, AudioMuteRegion, AvailableEncoders,
+    AdvancedExportSettings, AspectFitMode, AspectRatioMode, AudioFxSettings, AudioMuteRegion,
+    AvailableEncoders,
     CodecPreset, ExportEvent, ExportHandle, ExportRequest, ExternalAudioConfig, ExternalAudioMode,
     QualityPreset, ResolutionPreset, SourceAudioSettings, SpeedRegion,
 };
@@ -55,13 +56,14 @@ use crate::overlay::{
 use crate::platform::{load_app_settings, save_app_settings, AppSettings};
 use crate::player::VideoPlayer;
 use crate::project::{
-    autosave_file_path, clear_autosave, load_project_from_path, save_project_to_path, ProjectState,
-    SavedClipSegment, SavedCombineItem, SavedOverlay,
+    autosave_file_path, clear_autosave, last_autosave_file_path, load_project_from_path,
+    save_project_to_path, ProjectState, SavedClipSegment, SavedCombineItem, SavedOverlay,
 };
 use crate::theme;
 
 const VIDEO_EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "ts", "gif", "webp", "apng", "avif",
+    "png", "jpg", "jpeg", "bmp",
 ];
 const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "wav", "flac", "ogg", "opus", "m4a", "aac", "wma", "webm", "mkv", "mp4", "mov", "avi",
@@ -471,6 +473,11 @@ pub struct ClipatronApp {
     group_selection: HashSet<TimelineGroupMember>,
     timeline_groups: HashMap<TimelineGroupMember, u64>,
     next_group_id: u64,
+    // Timeline snap markers & clip editing
+    timeline_markers: Vec<f64>,
+    freeze_duration_input: String,
+    output_fps: Option<f64>,
+    output_fps_custom: String,
 
     // Undo / Redo history + Copy / Paste clipboard for tracks & overlays
     undo_stack: Vec<EditorSnapshot>,
@@ -538,6 +545,9 @@ pub struct ClipatronApp {
     last_autosave_hash: u64,
     last_autosave_time: Instant,
     autosave_pending_restore: bool,
+    exported_since_last_edit: bool,
+    last_exported_hash: u64,
+    batch_last_toggle_idx: Option<usize>,
 
     active_export: Option<ExportHandle>,
     export_status: Option<ExportStatus>,
@@ -743,6 +753,10 @@ impl ClipatronApp {
             group_selection: HashSet::new(),
             timeline_groups: HashMap::new(),
             next_group_id: 1,
+            timeline_markers: Vec::new(),
+            freeze_duration_input: "3.0".to_string(),
+            output_fps: None,
+            output_fps_custom: "60".to_string(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             last_committed_snapshot: None,
@@ -796,6 +810,9 @@ impl ClipatronApp {
             last_autosave_hash: 0,
             last_autosave_time: Instant::now(),
             autosave_pending_restore: autosave_file_path().is_file(),
+            exported_since_last_edit: false,
+            last_exported_hash: 0,
+            batch_last_toggle_idx: None,
             active_export: None,
             export_status: None,
             batch_root_input: String::new(),
@@ -943,13 +960,14 @@ impl ClipatronApp {
                         enabled: true,
                         mode: ExternalAudioMode::Mix,
                         volume: ov.audio_volume,
-                        offset_secs: 0.0,
-                        source_end_secs: None,
+                        offset_secs: ov.source_start_secs.max(0.0),
+                        source_end_secs: ov.source_end_secs,
                         play_at_secs: ov.start_secs,
                         end_at_secs: ov.end_secs,
                         audio_duration_secs: Some(ov.anim_duration_secs),
                         playback_speed: ov.playback_speed,
                         pitch_semitones: ov.audio_pitch_semitones,
+                        audio_fx: ov.audio_fx.clone(),
                         loop_audio: ov.loop_playback,
                     });
                 }
@@ -1075,6 +1093,7 @@ impl ClipatronApp {
                 audio_duration_secs: audio_dur,
                 playback_speed: 1.0,
                 pitch_semitones: 0.0,
+                audio_fx: AudioFxSettings::default(),
                 loop_audio: false,
             });
             last_added_id = Some(id);
@@ -1755,6 +1774,264 @@ impl ClipatronApp {
         self.sync_segments_after_edit(old_total, ctx);
     }
 
+    /// Split whichever segment spans `global_t` into two back-to-back segments.
+    /// Returns the index of the RIGHT half when a split actually occurred.
+    fn split_segment_at_global_time(&mut self, global_t: f64) -> Option<usize> {
+        let mut cursor = 0.0_f64;
+        for idx in 0..self.segments.len() {
+            let dur = self.segments[idx].duration_secs();
+            let seg_start = cursor;
+            let seg_end = cursor + dur;
+            if global_t > seg_start + 0.03 && global_t < seg_end - 0.03 {
+                let offset = global_t - seg_start;
+                let left_orig = self.segments[idx].clone();
+                let new_id = self.next_segment_id;
+                self.next_segment_id += 1;
+                if left_orig.is_static_duration() {
+                    let left_dur = offset.max(0.05);
+                    let right_dur = (dur - offset).max(0.05);
+                    let mut right = left_orig.clone();
+                    right.id = new_id;
+                    self.segments[idx].still_duration_secs = left_dur;
+                    right.still_duration_secs = right_dur;
+                    self.segments.insert(idx + 1, right);
+                } else {
+                    let (t_start, t_end) = left_orig.resolved_trim_bounds();
+                    let spd = left_orig.effective_speed();
+                    let split_src = (t_start + offset * spd).clamp(t_start + 0.01, t_end - 0.01);
+                    let mut right = left_orig.clone();
+                    right.id = new_id;
+                    self.segments[idx].trim_start_secs = t_start;
+                    self.segments[idx].trim_end_secs = Some(split_src);
+                    right.trim_start_secs = split_src;
+                    right.trim_end_secs = Some(t_end);
+                    self.segments.insert(idx + 1, right);
+                }
+                self.selected_segment_idx = idx + 1;
+                return Some(idx + 1);
+            }
+            cursor = seg_end;
+        }
+        None
+    }
+
+    fn split_segment_at_playhead(&mut self, ctx: &egui::Context) {
+        if self.segments.is_empty() {
+            return;
+        }
+        let old_total = sequence_total_duration(&self.segments);
+        let t = self.player.position_secs();
+        if self.split_segment_at_global_time(t).is_some() {
+            self.sync_segments_after_edit(old_total, ctx);
+        }
+    }
+
+    /// Insert a freeze-frame segment at `global_t` holding that exact frame for `duration_secs`.
+    fn insert_freeze_frame_at_playhead(&mut self, duration_secs: f64, ctx: &egui::Context) {
+        if self.segments.is_empty() {
+            return;
+        }
+        let old_total = sequence_total_duration(&self.segments);
+        let dur_hold = duration_secs.clamp(0.05, 3600.0);
+        let global_t = self.player.position_secs().clamp(0.0, old_total);
+
+        // Locate segment and exact source timestamp before splitting
+        let mut cursor = 0.0_f64;
+        let mut found = None;
+        for (idx, seg) in self.segments.iter().enumerate() {
+            let d = seg.duration_secs();
+            if global_t <= cursor + d + 1e-4 || idx + 1 == self.segments.len() {
+                let offset = (global_t - cursor).clamp(0.0, d);
+                let src_t = seg.source_timestamp_for_offset(offset);
+                found = Some((idx, src_t));
+                break;
+            }
+            cursor += d;
+        }
+        let Some((seg_idx, src_t)) = found else {
+            return;
+        };
+        let template = self.segments[seg_idx].clone();
+        let insert_idx = if let Some(right_idx) = self.split_segment_at_global_time(global_t) {
+            right_idx
+        } else {
+            // If right at start/end edge, insert before or after segment
+            let mut c = 0.0;
+            for i in 0..seg_idx {
+                c += self.segments[i].duration_secs();
+            }
+            if (global_t - c).abs() < 0.04 {
+                seg_idx
+            } else {
+                seg_idx + 1
+            }
+        };
+        let freeze_id = self.next_segment_id;
+        self.next_segment_id += 1;
+        let freeze_seg = ClipSegment {
+            id: freeze_id,
+            media: template.media,
+            audio_track: None,
+            subtitle_track: template.subtitle_track,
+            is_still_image: false,
+            still_duration_secs: dur_hold,
+            trim_start_secs: 0.0,
+            trim_end_secs: None,
+            freeze_frame_secs: Some(src_t),
+            playback_speed: 1.0,
+        };
+        self.segments.insert(insert_idx, freeze_seg);
+        self.selected_segment_idx = insert_idx;
+        self.sync_segments_after_edit(old_total, ctx);
+    }
+
+    /// Cut out the current `[trim_start_secs, trim_end_secs]` selection creating a jump cut.
+    fn cut_out_selection(&mut self, ctx: &egui::Context) {
+        if self.segments.is_empty() {
+            return;
+        }
+        let old_total = sequence_total_duration(&self.segments);
+        let cut_s = self.trim_start_secs.clamp(0.0, old_total);
+        let cut_e = self.trim_end_secs.clamp(0.0, old_total);
+        if cut_e <= cut_s + 0.05 {
+            return;
+        }
+        // Avoid deleting the entire timeline
+        if cut_s <= 0.03 && cut_e >= old_total - 0.03 {
+            return;
+        }
+        let _ = self.split_segment_at_global_time(cut_e);
+        let _ = self.split_segment_at_global_time(cut_s);
+
+        let mut cursor = 0.0_f64;
+        let mut kept: Vec<ClipSegment> = Vec::with_capacity(self.segments.len());
+        for seg in self.segments.drain(..) {
+            let d = seg.duration_secs();
+            let mid = cursor + d * 0.5;
+            if mid > cut_s + 0.005 && mid < cut_e - 0.005 {
+                // dropped (cut out)
+            } else {
+                kept.push(seg);
+            }
+            cursor += d;
+        }
+        if kept.is_empty() {
+            return;
+        }
+        self.segments = kept;
+        self.selected_segment_idx = self.selected_segment_idx.min(self.segments.len() - 1);
+        let new_total = sequence_total_duration(&self.segments);
+        self.trim_start_secs = 0.0;
+        self.trim_end_secs = new_total;
+        self.sync_segments_after_edit(old_total, ctx);
+    }
+
+    /// Insert a new `MediaInfo` clip at the current playhead (splitting the active segment if needed).
+    fn insert_media_segment_at_playhead(&mut self, info: MediaInfo, ctx: &egui::Context) {
+        let old_total = sequence_total_duration(&self.segments);
+        let global_t = self.player.position_secs().clamp(0.0, old_total);
+        let insert_idx = if self.segments.is_empty() {
+            0
+        } else if let Some(right_idx) = self.split_segment_at_global_time(global_t) {
+            right_idx
+        } else {
+            let mut cursor = 0.0;
+            let mut idx_out = self.segments.len();
+            for (i, seg) in self.segments.iter().enumerate() {
+                let d = seg.duration_secs();
+                if global_t <= cursor + 0.04 {
+                    idx_out = i;
+                    break;
+                }
+                if global_t < cursor + d {
+                    idx_out = i + 1;
+                    break;
+                }
+                cursor += d;
+            }
+            idx_out
+        };
+        let id = self.next_segment_id;
+        self.next_segment_id += 1;
+        let seg = ClipSegment::from_media(id, info);
+        self.segments.insert(insert_idx, seg);
+        self.selected_segment_idx = insert_idx;
+        self.sync_segments_after_edit(old_total, ctx);
+    }
+
+    /// Apply a speed region directly to the main clip segment(s) by splitting at `[start, end]`
+    /// and setting `seg.playback_speed = speed`, keeping overlays/text/external audio at 1:1 speed.
+    fn apply_speed_region_to_main_clip(&mut self, region_id: u64, ctx: &egui::Context) {
+        let Some(sr) = self.speed_regions.iter().find(|r| r.id == region_id).cloned() else {
+            return;
+        };
+        if self.segments.is_empty() || sr.end_secs <= sr.start_secs + 0.05 {
+            return;
+        }
+        let old_total = sequence_total_duration(&self.segments);
+        let s = sr.start_secs.clamp(0.0, old_total);
+        let e = sr.end_secs.clamp(0.0, old_total);
+        if e <= s + 0.05 {
+            return;
+        }
+        let _ = self.split_segment_at_global_time(e);
+        let _ = self.split_segment_at_global_time(s);
+
+        let mut cursor = 0.0_f64;
+        for seg in &mut self.segments {
+            let d = seg.duration_secs();
+            let mid = cursor + d * 0.5;
+            if mid > s + 0.005 && mid < e - 0.005 {
+                seg.playback_speed = sr.speed.clamp(0.05, 100.0);
+            }
+            cursor += d;
+        }
+        // Disable the global speed region so it isn't double-applied
+        if let Some(reg) = self.speed_regions.iter_mut().find(|r| r.id == region_id) {
+            reg.main_clip_only = true;
+            reg.enabled = false;
+        }
+        self.sync_segments_after_edit(old_total, ctx);
+    }
+
+    fn toggle_timeline_marker_at(&mut self, time_secs: f64) {
+        let t = time_secs.max(0.0);
+        if let Some(idx) = self
+            .timeline_markers
+            .iter()
+            .position(|&m| (m - t).abs() < 0.05)
+        {
+            self.timeline_markers.remove(idx);
+        } else {
+            self.timeline_markers.push(t);
+            self.timeline_markers
+                .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        }
+    }
+
+    fn snap_timeline_secs(&self, candidate: f64, px_per_sec: f64, ctrl_held: bool) -> f64 {
+        if ctrl_held || px_per_sec <= 1e-3 {
+            return candidate;
+        }
+        let tol = (8.0 / px_per_sec).clamp(0.01, 0.35);
+        let playhead = self.player.position_secs();
+        let mut best = candidate;
+        let mut best_dist = tol;
+        let d_ph = (candidate - playhead).abs();
+        if d_ph < best_dist {
+            best_dist = d_ph;
+            best = playhead;
+        }
+        for &m in &self.timeline_markers {
+            let d = (candidate - m).abs();
+            if d < best_dist {
+                best_dist = d;
+                best = m;
+            }
+        }
+        best
+    }
+
     fn append_media_segment(&mut self, info: MediaInfo, ctx: &egui::Context) {
         let old_total = sequence_total_duration(&self.segments);
         let was_at_end = self.segments.is_empty() || self.trim_end_secs >= (old_total - 0.15).max(0.0);
@@ -2098,6 +2375,7 @@ impl ClipatronApp {
                     web_optimize: self.export_web_optimize,
                     target_size_mb,
                     allow_resolution_resize: self.export_allow_resize,
+                    output_fps: self.output_fps,
                 };
                 self.active_export = Some(start_export(
                     request,
@@ -3158,7 +3436,9 @@ impl ClipatronApp {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string());
-            self.banner = BannerState::Success(format!(
+            self.exported_since_last_edit = true;
+        self.last_exported_hash = self.editor_state_fingerprint();
+        self.banner = BannerState::Success(format!(
                 "Exported {} ({})  →  {}",
                 name,
                 format_file_size(size_bytes),
@@ -3843,6 +4123,11 @@ impl ClipatronApp {
                         visual_fx: self.caption.free_primary_fx,
                         fade_in_secs: self.caption.free_primary_fade_in_secs,
                         fade_out_secs: self.caption.free_primary_fade_out_secs,
+                        item_effects: self.caption.free_primary_item_effects.clone(),
+                        block_style: self.caption.free_primary_block_style.clone(),
+                        background: self.caption.free_primary_bg,
+                        animation: self.caption.free_primary_anim,
+                        anim_duration_secs: self.caption.free_primary_anim_duration,
                     }))
                 } else {
                     None
@@ -4208,12 +4493,18 @@ impl ClipatronApp {
             }
         }
 
-        // Remove hovered timeline item or selected image overlay with Backspace or Delete (when not typing)
+        // Remove hovered timeline item or selected image/text overlay with Backspace or Delete (when not typing)
         if !ctx.wants_keyboard_input() && !self.is_exporting() {
             let can_del_hover = self.hovered_timeline_item.is_some();
             let can_del_overlay =
                 self.side_tab == SideTab::Images && self.selected_overlay_id.is_some();
-            if can_del_hover || can_del_overlay {
+            let can_del_text = self.side_tab == SideTab::Text
+                && (self.selected_free_text_id > 0
+                    || self.caption.free_enabled
+                    || !self.caption.top_text.is_empty()
+                    || !self.caption.bottom_text.is_empty()
+                    || !self.caption.caption_text.is_empty());
+            if can_del_hover || can_del_overlay || can_del_text {
                 let del_pressed = ctx.input_mut(|i| {
                     i.consume_key(Modifiers::NONE, Key::Backspace)
                         || i.consume_key(Modifiers::NONE, Key::Delete)
@@ -4223,6 +4514,24 @@ impl ClipatronApp {
                         self.delete_hovered_timeline_item(hovered, ctx);
                     } else if can_del_overlay {
                         self.remove_selected_overlay(ctx);
+                    } else if self.selected_free_text_id > 0 {
+                        let tid = self.selected_free_text_id;
+                        self.caption.extra_free_texts.retain(|t| t.id != tid);
+                        self.selected_free_text_id = self
+                            .caption
+                            .extra_free_texts
+                            .first()
+                            .map(|t| t.id)
+                            .unwrap_or(0);
+                    } else if self.caption.free_enabled && !self.caption.free_text.is_empty() {
+                        self.caption.free_text.clear();
+                        self.caption.free_enabled = false;
+                    } else if !self.caption.caption_text.is_empty() {
+                        self.caption.caption_text.clear();
+                    } else if !self.caption.top_text.is_empty() {
+                        self.caption.top_text.clear();
+                    } else if !self.caption.bottom_text.is_empty() {
+                        self.caption.bottom_text.clear();
                     }
                 }
             }
@@ -4245,8 +4554,12 @@ impl ClipatronApp {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
                 self.player.seek_relative(5.0, ctx);
             }
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::M)) {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::M)) {
                 self.player.toggle_mute();
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::M)) {
+                let pos = self.player.position_secs();
+                self.toggle_timeline_marker_at(pos);
             }
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::I)) {
                 let pos = self.player.position_secs();
@@ -4273,8 +4586,8 @@ impl ClipatronApp {
                         // Branded CLIPATRON9000 header strip + top mode menu
                         ui.horizontal(|ui| {
                             let (icon_rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-                            theme::paint_wireframe_scissors_icon(ui.painter(), icon_rect);
+                                ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                            theme::paint_app_icon_or_fallback(ctx, ui.painter(), icon_rect);
                             ui.add_space(2.0);
                             ui.label(
                                 RichText::new("CLIPATRON")
@@ -4424,9 +4737,9 @@ impl ClipatronApp {
                                             .map(|n| n.to_string_lossy().into_owned())
                                             .filter(|s| !s.is_empty())
                                             .unwrap_or_else(|| p.display().to_string());
-                                        format!("Output Dir: {}", truncate_middle(&short, 18))
+                                        format!("Output Directory: {}", truncate_middle(&short, 20))
                                     }
-                                    None => "Output Dir...".to_string(),
+                                    None => "Output Directory".to_string(),
                                 };
                                 let out_btn = ui.add(
                                     egui::Button::new(
@@ -4498,6 +4811,24 @@ impl ClipatronApp {
                                     .clicked()
                                 {
                                     self.open_project_save_dialog(ctx);
+                                }
+                                if last_autosave_file_path().is_file()
+                                    && ui
+                                        .add_enabled(
+                                            !self.is_exporting(),
+                                            egui::Button::new(
+                                                RichText::new("Load Last Autosave")
+                                                    .size(11.0)
+                                                    .color(theme::AMBER),
+                                            )
+                                            .min_size(Vec2::new(118.0, 24.0)),
+                                        )
+                                        .on_hover_text("Restore the most recent autosaved session (available after clean export exits too)")
+                                        .clicked()
+                                {
+                                    if let Ok(saved) = load_project_from_path(&last_autosave_file_path()) {
+                                        self.apply_project_state(saved, ctx, false);
+                                    }
                                 }
 
                                 ui.add_space(6.0);
@@ -5638,6 +5969,44 @@ impl ClipatronApp {
                                         }
                                     }
                                 });
+                                // Output FPS selector (Auto preserves source/overlay max FPS up to 240)
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add_sized([74.0, 22.0], egui::Label::new("Output FPS"));
+                                    if ui
+                                        .selectable_label(self.output_fps.is_none(), "Auto")
+                                        .on_hover_text("Match source clip / highest overlay FPS (up to 240 FPS)")
+                                        .clicked()
+                                    {
+                                        self.output_fps = None;
+                                    }
+                                    for fps_p in [24.0_f64, 30.0, 48.0, 60.0] {
+                                        let active = self
+                                            .output_fps
+                                            .is_some_and(|v| (v - fps_p).abs() < 0.01);
+                                        if ui
+                                            .selectable_label(active, format!("{fps_p:.0}"))
+                                            .clicked()
+                                        {
+                                            self.output_fps = Some(fps_p);
+                                            self.output_fps_custom = format!("{fps_p:.0}");
+                                        }
+                                    }
+                                    let resp = ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut self.output_fps_custom)
+                                                .desired_width(42.0)
+                                                .font(egui::TextStyle::Monospace)
+                                                .hint_text("fps"),
+                                        )
+                                        .on_hover_text("Custom output frame rate (1–240 FPS)");
+                                    if resp.changed() {
+                                        if let Ok(v) = self.output_fps_custom.trim().parse::<f64>() {
+                                            if v.is_finite() && (1.0..=240.0).contains(&v) {
+                                                self.output_fps = Some(v);
+                                            }
+                                        }
+                                    }
+                                });
                                 ui.horizontal_wrapped(|ui| {
                                     ui.add_sized([74.0, 18.0], egui::Label::new(""));
                                     let sr_count = self.speed_regions.iter().filter(|r| r.enabled).count();
@@ -5664,6 +6033,7 @@ impl ClipatronApp {
                                                 end_secs: e,
                                                 speed: 2.0,
                                                 enabled: true,
+                                                main_clip_only: false,
                                             });
                                             self.selected_speed_region_id = Some(id);
                                         }
@@ -6149,6 +6519,7 @@ impl ClipatronApp {
                 }
             });
 
+
             ui.add_space(3.0);
 
             // Source clip pitch shift (-12..+12 slider, editable -48..+48 semitones)
@@ -6180,6 +6551,9 @@ impl ClipatronApp {
                     src_dirty = true;
                 }
             });
+            if render_audio_fx_controls(ui, &mut self.source_audio.audio_fx, "src_audio_fx") {
+                src_dirty = true;
+            }
 
             ui.add_space(5.0);
             ui.horizontal(|ui| {
@@ -6544,6 +6918,7 @@ impl ClipatronApp {
                         }
                     });
 
+
                     ui.add_space(3.0);
 
                     ui.horizontal(|ui| {
@@ -6574,6 +6949,13 @@ impl ClipatronApp {
                             audio_changed = true;
                         }
                     });
+                    if render_audio_fx_controls(
+                        ui,
+                        &mut ext.audio_fx,
+                        ("ext_audio_fx", ext.id),
+                    ) {
+                        audio_changed = true;
+                    }
 
                     ui.add_space(3.0);
 
@@ -7022,6 +7404,77 @@ impl ClipatronApp {
                                 }
                             });
                         }
+                        if fx.kind == EffectKind::Zoom {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(&mut fx.instant_zoom, "Instant Zoom")
+                                    .on_hover_text("Jump immediately to zoomed scale instead of ramping in/out");
+                                if !fx.instant_zoom {
+                                    ui.label("In");
+                                    ui.add(egui::DragValue::new(&mut fx.zoom_in_secs).range(0.0..=30.0).speed(0.05).suffix("s"));
+                                    ui.label("Out");
+                                    ui.add(egui::DragValue::new(&mut fx.zoom_out_secs).range(0.0..=30.0).speed(0.05).suffix("s"));
+                                }
+                            });
+                        }
+                        if fx.kind == EffectKind::ColorShift {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Temp");
+                                ui.add(egui::Slider::new(&mut fx.color_temp, -1.0..=1.0).show_value(true));
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Hue");
+                                ui.add(egui::Slider::new(&mut fx.hue_deg, -180.0..=180.0).suffix("°"));
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Tint");
+                                ui.add(egui::Slider::new(&mut fx.tint_strength, 0.0..=1.0));
+                            });
+                        }
+                        if fx.kind.is_post_composite() {
+                            ui.label(
+                                RichText::new("Applies over ALL video, overlays, text, and audio.")
+                                    .size(10.0)
+                                    .color(theme::VIOLET),
+                            );
+                        }
+                        if fx.kind.supports_region() {
+                            let mut use_reg = fx.region.is_some();
+                            if ui
+                                .checkbox(&mut use_reg, "Targeted Area")
+                                .on_hover_text("Restrict this effect to a specific rectangle on screen")
+                                .changed()
+                            {
+                                fx.region = if use_reg {
+                                    Some([0.25, 0.25, 0.5, 0.5])
+                                } else {
+                                    None
+                                };
+                            }
+                            if let Some(ref mut r) = fx.region {
+                                ui.horizontal_wrapped(|ui| {
+                                    let mut x = r[0] * 100.0;
+                                    let mut y = r[1] * 100.0;
+                                    let mut w = r[2] * 100.0;
+                                    let mut h = r[3] * 100.0;
+                                    ui.label("X");
+                                    if ui.add(egui::DragValue::new(&mut x).range(0.0..=98.0).suffix("%").max_decimals(0)).changed() {
+                                        r[0] = (x / 100.0).clamp(0.0, 0.98);
+                                    }
+                                    ui.label("Y");
+                                    if ui.add(egui::DragValue::new(&mut y).range(0.0..=98.0).suffix("%").max_decimals(0)).changed() {
+                                        r[1] = (y / 100.0).clamp(0.0, 0.98);
+                                    }
+                                    ui.label("W");
+                                    if ui.add(egui::DragValue::new(&mut w).range(2.0..=100.0).suffix("%").max_decimals(0)).changed() {
+                                        r[2] = (w / 100.0).clamp(0.02, 1.0);
+                                    }
+                                    ui.label("H");
+                                    if ui.add(egui::DragValue::new(&mut h).range(2.0..=100.0).suffix("%").max_decimals(0)).changed() {
+                                        r[3] = (h / 100.0).clamp(0.02, 1.0);
+                                    }
+                                });
+                            }
+                        }
                         if fx.kind.uses_color() {
                             ui.horizontal(|ui| {
                                 ui.add_sized([58.0, 18.0], egui::Label::new("Color"));
@@ -7136,6 +7589,7 @@ impl ClipatronApp {
                             end_secs: e,
                             speed: 2.0,
                             enabled: true,
+                            main_clip_only: false,
                         });
                         self.selected_speed_region_id = Some(id);
                     }
@@ -7154,6 +7608,7 @@ impl ClipatronApp {
                             end_secs: e,
                             speed: 0.5,
                             enabled: true,
+                            main_clip_only: false,
                         });
                         self.selected_speed_region_id = Some(id);
                     }
@@ -7167,6 +7622,7 @@ impl ClipatronApp {
                 } else {
                     ui.add_space(3.0);
                     let mut remove_sr: Option<u64> = None;
+                    let mut apply_main_only_sr: Option<u64> = None;
                     for sr in &mut self.speed_regions {
                         let is_painting_sr = self.timeline_paint_target
                             == Some(TimelinePaintTarget::SpeedRegion(sr.id));
@@ -7253,8 +7709,22 @@ impl ClipatronApp {
                                         sr.end_secs = clip_e.max(sr.start_secs + 0.05);
                                     }
                                 });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.checkbox(&mut sr.main_clip_only, "Main clip only")
+                                        .on_hover_text("Exclude from global speed so overlays, text & external audio keep 1:1 speed");
+                                    if ui
+                                        .small_button("Apply to Main Clip")
+                                        .on_hover_text("Split the main clip at [start, end] and bake this speed onto just that segment")
+                                        .clicked()
+                                    {
+                                        apply_main_only_sr = Some(sr.id);
+                                    }
+                                });
                             });
                         ui.add_space(2.0);
+                    }
+                    if let Some(rid) = apply_main_only_sr {
+                        self.apply_speed_region_to_main_clip(rid, ctx);
                     }
                     if let Some(rid) = remove_sr {
                         self.speed_regions.retain(|r| r.id != rid);
@@ -7921,6 +8391,13 @@ impl ClipatronApp {
                                                     overlay_audio_dirty = true;
                                                 }
                                             });
+                                            if render_audio_fx_controls(
+                                                ui,
+                                                &mut ov.audio_fx,
+                                                ("ov_audio_fx", ov.id),
+                                            ) {
+                                                overlay_audio_dirty = true;
+                                            }
                                         }
                                     } else {
                                         ui.label(
@@ -7972,6 +8449,19 @@ impl ClipatronApp {
                                 let play_t = self.player.position_secs().clamp(0.0, dur_max);
                                 let clip_s = self.trim_start_secs;
                                 let clip_e = self.trim_end_secs.max(clip_s + 0.1);
+
+                                // Interactive internal mini-timeline for this overlay's transforms & FX
+                                let ov_tl_s = ov.start_secs.unwrap_or(clip_s);
+                                let ov_tl_e = ov.end_secs.unwrap_or(clip_e).max(ov_tl_s + 0.1);
+                                render_item_internal_timeline(
+                                    ui,
+                                    ("ov_mini_tl", ov.id),
+                                    ov_tl_s,
+                                    ov_tl_e,
+                                    play_t,
+                                    &mut ov.applied_transforms,
+                                    &mut ov.item_effects,
+                                );
 
                                 // Tracked list of applied transforms on this overlay (toggleable, editable, removable!)
                                 if !ov.applied_transforms.is_empty() {
@@ -9328,7 +9818,7 @@ impl ClipatronApp {
                             &mut self.caption.above_text_color,
                         );
                         for (name, rgb) in [
-                            ("Black", [16u8, 16, 16]),
+                            ("Black", [0u8, 0, 0]),
                             ("White", [255u8, 255, 255]),
                             ("Yellow", [255u8, 232, 48]),
                             ("Red", [235u8, 52, 52]),
@@ -9351,7 +9841,7 @@ impl ClipatronApp {
                         );
                         for (name, rgb) in [
                             ("White", [255u8, 255, 255]),
-                            ("Black", [12u8, 12, 12]),
+                            ("Black", [0u8, 0, 0]),
                             ("Dark Slate", [28u8, 31, 38]),
                         ] {
                             let swatch = ui.add(
@@ -9365,7 +9855,22 @@ impl ClipatronApp {
                         }
                     });
                     ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Position");
+                        for pos in crate::caption::BannerPosition::ALL {
+                            ui.selectable_value(
+                                &mut self.caption.banner_position,
+                                pos,
+                                pos.label(),
+                            );
+                        }
+                    });
                     render_text_outline_controls(ui, &mut self.caption.above_outline);
+                    render_text_block_style_controls(
+                        ui,
+                        "above_block_style",
+                        &mut self.caption.above_block_style,
+                    );
                     ui.add_space(2.0);
                     ui.checkbox(
                         &mut self.caption.banner_grow_height,
@@ -9424,7 +9929,7 @@ impl ClipatronApp {
                         );
                         for (name, rgb) in [
                             ("White", [255u8, 255, 255]),
-                            ("Black", [16u8, 16, 16]),
+                            ("Black", [0u8, 0, 0]),
                             ("Yellow", [255u8, 232, 48]),
                             ("Red", [235u8, 52, 52]),
                         ] {
@@ -9481,6 +9986,11 @@ impl ClipatronApp {
                                 self.caption.top_bottom_end_secs = Some(clip_e.max(s + 0.05));
                             }
                         });
+                        render_text_block_style_controls(
+                            ui,
+                            "tb_block_style",
+                            &mut self.caption.top_bottom_block_style,
+                        );
                         if let Some(jt) = render_timed_text_transform_controls(
                             ui,
                             "tb_text_xf",
@@ -9489,6 +9999,7 @@ impl ClipatronApp {
                             &mut self.caption.top_bottom_fade_out_secs,
                             &mut self.caption.top_bottom_keyframes,
                             &mut self.caption.top_bottom_applied_transforms,
+                            &mut self.caption.top_bottom_item_effects,
                             EvaluatedOverlayPose {
                                 pos_x: 0.5,
                                 pos_y: 0.5,
@@ -9554,6 +10065,11 @@ impl ClipatronApp {
                                     visual_fx: TextVisualFx::default(),
                                     fade_in_secs: 0.0,
                                     fade_out_secs: 0.0,
+                                    item_effects: Vec::new(),
+                                    block_style: crate::caption::TextBlockStyle::default(),
+                                    background: crate::caption::TextBackgroundSettings::default(),
+                                    animation: crate::caption::TextAnimationKind::None,
+                                    anim_duration_secs: 0.55,
                                 });
                                 self.selected_free_text_id = new_id;
                             }
@@ -9737,7 +10253,7 @@ impl ClipatronApp {
                             );
                             for (name, rgb) in [
                                 ("White", [255u8, 255, 255]),
-                                ("Black", [16u8, 16, 16]),
+                                ("Black", [0u8, 0, 0]),
                                 ("Yellow", [255u8, 232, 48]),
                                 ("Red", [235u8, 52, 52]),
                             ] {
@@ -9861,6 +10377,18 @@ impl ClipatronApp {
                             "free_primary_vfx",
                             &mut self.caption.free_primary_fx,
                         );
+                        render_text_block_style_controls(
+                            ui,
+                            "free_primary_block_style",
+                            &mut self.caption.free_primary_block_style,
+                        );
+                        render_text_bg_and_anim_controls(
+                            ui,
+                            "free_primary_bg_anim",
+                            &mut self.caption.free_primary_bg,
+                            &mut self.caption.free_primary_anim,
+                            &mut self.caption.free_primary_anim_duration,
+                        );
                         if let Some(jt) = render_timed_text_transform_controls(
                             ui,
                             "free_primary_text_xf",
@@ -9869,6 +10397,7 @@ impl ClipatronApp {
                             &mut self.caption.free_primary_fade_out_secs,
                             &mut self.caption.free_primary_keyframes,
                             &mut self.caption.free_primary_applied_transforms,
+                            &mut self.caption.free_primary_item_effects,
                             EvaluatedOverlayPose {
                                 pos_x: self.caption.pos_x,
                                 pos_y: self.caption.pos_y,
@@ -10001,7 +10530,7 @@ impl ClipatronApp {
                             ui.color_edit_button_srgb(&mut it.text_color);
                             for (name, rgb) in [
                                 ("White", [255u8, 255, 255]),
-                                ("Black", [16u8, 16, 16]),
+                                ("Black", [0u8, 0, 0]),
                                 ("Yellow", [255u8, 232, 48]),
                                 ("Red", [235u8, 52, 52]),
                             ] {
@@ -10120,6 +10649,18 @@ impl ClipatronApp {
                             &format!("extra_free_vfx_{}", it.id),
                             &mut it.visual_fx,
                         );
+                        render_text_block_style_controls(
+                            ui,
+                            &format!("extra_free_bs_{}", it.id),
+                            &mut it.block_style,
+                        );
+                        render_text_bg_and_anim_controls(
+                            ui,
+                            &format!("extra_free_bganim_{}", it.id),
+                            &mut it.background,
+                            &mut it.animation,
+                            &mut it.anim_duration_secs,
+                        );
                         let base_p = it.base_pose();
                         if let Some(jt) = render_timed_text_transform_controls(
                             ui,
@@ -10129,6 +10670,7 @@ impl ClipatronApp {
                             &mut it.fade_out_secs,
                             &mut it.keyframes,
                             &mut it.applied_transforms,
+                            &mut it.item_effects,
                             base_p,
                             if it.timed { it.start_secs } else { None },
                             if it.timed { it.end_secs } else { None },
@@ -10277,23 +10819,21 @@ impl ClipatronApp {
 
             ui.add_space(5.0);
 
-            // Emoji rendering style: Google Noto 3D Color vs Monochrome
-            ui.horizontal(|ui| {
+            // Emoji rendering style selector
+            ui.horizontal_wrapped(|ui| {
                 ui.add_sized([42.0, 20.0], egui::Label::new("Emoji"));
-                ui.selectable_value(
-                    &mut self.caption.emoji_style,
-                    EmojiStyle::Color3D,
-                    EmojiStyle::Color3D.label(),
-                )
-                .on_hover_text(
-                    "Render emojis using Google's latest Noto 3D full-color emoji set (Unicode 18.0)",
-                );
-                ui.selectable_value(
-                    &mut self.caption.emoji_style,
-                    EmojiStyle::Monochrome,
-                    EmojiStyle::Monochrome.label(),
-                )
-                .on_hover_text("Render emojis as monochrome outlines tinted with your text color");
+                for style in EmojiStyle::ALL {
+                    let tip = match style {
+                        EmojiStyle::Color3D => "Google Noto 3D full-color emoji set",
+                        EmojiStyle::Monochrome => "Monochrome vector outlines tinted with text color",
+                        EmojiStyle::OpenMojiSketch => "OpenMoji black-ink hand-drawn vector emojis (CC BY-SA 4.0)",
+                        EmojiStyle::DeepFried => "Hyper-saturated, contrast-crushed deep-fried emoji",
+                        EmojiStyle::NeonGlitch => "MLG red/blue chromatic glitch split with scanlines",
+                        EmojiStyle::ToxicGreen => "Radioactive acid-green high-contrast emoji tint",
+                    };
+                    ui.selectable_value(&mut self.caption.emoji_style, style, style.label())
+                        .on_hover_text(tip);
+                }
             });
 
             ui.add_space(6.0);
@@ -10376,7 +10916,7 @@ impl ClipatronApp {
                         };
 
                         // ---- ROW 1: PLAYHEAD + ZOOM CONTROLS + HOVER TIMESTAMP ----
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new(format!(
                                     "{}  f{}",
@@ -10498,9 +11038,71 @@ impl ClipatronApp {
                                         end_secs: e,
                                         speed: 2.0,
                                         enabled: true,
+                                        main_clip_only: false,
                                     });
                                     self.selected_speed_region_id = Some(id);
                                     self.side_tab = SideTab::Effects;
+                                }
+                            });
+
+                            ui.separator();
+
+                            // Clip editing tools: Split, Cut Out, Freeze Frame, Insert Clip, Snap Marker
+                            ui.add_enabled_ui(has_media && !self.is_exporting(), |ui| {
+                                if ui
+                                    .small_button("Split")
+                                    .on_hover_text("Split the main clip at the current playhead")
+                                    .clicked()
+                                {
+                                    self.split_segment_at_playhead(ctx);
+                                }
+                                if ui
+                                    .small_button("Cut Out")
+                                    .on_hover_text("Remove the [Start..Finish] selection as a jump cut")
+                                    .clicked()
+                                {
+                                    self.cut_out_selection(ctx);
+                                }
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.freeze_duration_input)
+                                        .desired_width(36.0)
+                                        .hint_text("3.0"),
+                                )
+                                .on_hover_text("Freeze-frame hold duration in seconds (max 3600s)");
+                                if ui
+                                    .small_button("Freeze")
+                                    .on_hover_text("Pause on the current frame and extend it for the specified duration")
+                                    .clicked()
+                                {
+                                    let dur_hold = self
+                                        .freeze_duration_input
+                                        .trim()
+                                        .parse::<f64>()
+                                        .ok()
+                                        .filter(|v| v.is_finite() && *v >= 0.05)
+                                        .unwrap_or(3.0);
+                                    self.insert_freeze_frame_at_playhead(dur_hold, ctx);
+                                }
+                                if ui
+                                    .small_button("Insert Clip")
+                                    .on_hover_text("Insert a video, GIF, or image at the current playhead (splits the active clip)")
+                                    .clicked()
+                                {
+                                    if let Some(path) = rfd::FileDialog::new()
+                                        .add_filter("Media", VIDEO_EXTENSIONS)
+                                        .pick_file()
+                                    {
+                                        if let Ok(info) = crate::media::probe_media(&path, None, None, false) {
+                                            self.insert_media_segment_at_playhead(info, ctx);
+                                        }
+                                    }
+                                }
+                                if ui
+                                    .small_button(RichText::new("+ Marker").color(theme::AMBER))
+                                    .on_hover_text("Toggle a magnetic snap marker at the current playhead (shortcut: M)")
+                                    .clicked()
+                                {
+                                    self.toggle_timeline_marker_at(displayed_pos);
                                 }
                             });
 
@@ -10908,8 +11510,80 @@ impl ClipatronApp {
                         }
 
                         // Handle interactions on the Main Video Rail
-                        let alt_held = ctx.input(|i| i.modifiers.alt);
+                        let (alt_held, shift_held, ctrl_held) =
+                            ctx.input(|i| (i.modifiers.alt, i.modifiers.shift, i.modifiers.ctrl));
+                        let _ = ctrl_held;
                         let mut alt_seek_target: Option<f64> = None;
+                        // Draw magnetic snap markers across main rail
+                        if has_media && duration > 0.0 && !self.timeline_markers.is_empty() {
+                            let mp = ui.painter().with_clip_rect(rail_rect);
+                            for &mk in &self.timeline_markers {
+                                let mx = time_to_x(rail_rect, mk);
+                                if mx >= rail_rect.left() - 4.0 && mx <= rail_rect.right() + 4.0 {
+                                    mp.line_segment(
+                                        [
+                                            egui::pos2(mx, rail_rect.top()),
+                                            egui::pos2(mx, rail_rect.bottom()),
+                                        ],
+                                        Stroke::new(1.5_f32, theme::AMBER),
+                                    );
+                                    let top_y = rail_rect.top() + 2.0;
+                                    mp.add(egui::Shape::convex_polygon(
+                                        vec![
+                                            egui::pos2(mx, top_y),
+                                            egui::pos2(mx + 4.5, top_y + 4.5),
+                                            egui::pos2(mx, top_y + 9.0),
+                                            egui::pos2(mx - 4.5, top_y + 4.5),
+                                        ],
+                                        theme::AMBER,
+                                        Stroke::new(0.8_f32, Color32::BLACK),
+                                    ));
+                                }
+                            }
+                        }
+                        if has_media && duration > 0.0 {
+                            let mut ctx_action: Option<&'static str> = None;
+                            video_resp.context_menu(|ui| {
+                                if ui.button("Split at Playhead").clicked() {
+                                    ctx_action = Some("split");
+                                    ui.close_menu();
+                                }
+                                if ui.button("Freeze Frame at Playhead").clicked() {
+                                    ctx_action = Some("freeze");
+                                    ui.close_menu();
+                                }
+                                if ui.button("Cut Out [Start..Finish]").clicked() {
+                                    ctx_action = Some("cut");
+                                    ui.close_menu();
+                                }
+                                if ui.button("Toggle Snap Marker at Playhead (M)").clicked() {
+                                    ctx_action = Some("marker");
+                                    ui.close_menu();
+                                }
+                                if !self.timeline_markers.is_empty()
+                                    && ui.button("Clear All Markers").clicked()
+                                {
+                                    self.timeline_markers.clear();
+                                    ui.close_menu();
+                                }
+                            });
+                            match ctx_action {
+                                Some("split") => self.split_segment_at_playhead(ctx),
+                                Some("freeze") => {
+                                    let dur_hold = self
+                                        .freeze_duration_input
+                                        .trim()
+                                        .parse::<f64>()
+                                        .ok()
+                                        .filter(|v| v.is_finite() && *v >= 0.05)
+                                        .unwrap_or(3.0);
+                                    self.insert_freeze_frame_at_playhead(dur_hold, ctx);
+                                }
+                                Some("cut") => self.cut_out_selection(ctx),
+                                Some("marker") => self.toggle_timeline_marker_at(displayed_pos),
+                                _ => {}
+                            }
+                        }
                         if has_media && duration > 0.0 {
                             let pointer_pos = ctx.input(|i| i.pointer.interact_pos());
                             let hover_pos = ctx.input(|i| i.pointer.hover_pos());
@@ -11173,7 +11847,7 @@ impl ClipatronApp {
                                             }
                                             self.selected_mute_region_id = Some(id);
                                             if alt_held {
-                                                alt_seek_target = Some(s);
+                                                alt_seek_target = Some(if shift_held { e } else { s });
                                             }
                                         }
                                         {
@@ -11259,7 +11933,7 @@ impl ClipatronApp {
                                         }
                                         if l_resp.clicked() && alt_held {
                                             self.selected_mute_region_id = Some(id);
-                                            alt_seek_target = Some(s);
+                                            alt_seek_target = Some(if shift_held { e } else { s });
                                         } else if l_resp.drag_started() && !alt_held {
                                             self.selected_mute_region_id = Some(id);
                                             if let Some(pos) = ctx
@@ -11408,7 +12082,7 @@ impl ClipatronApp {
                                             self.selected_audio_id = Some(id);
                                             selected_audio_inputs_dirty = true;
                                             if alt_held {
-                                                alt_seek_target = Some(s);
+                                                alt_seek_target = Some(if shift_held { e } else { s });
                                             }
                                         }
                                         {
@@ -11498,10 +12172,12 @@ impl ClipatronApp {
                                             }
                                         }
 
-                                        if l_resp.clicked() && alt_held {
+                                        if l_resp.clicked() {
                                             self.selected_audio_id = Some(id);
                                             selected_audio_inputs_dirty = true;
-                                            alt_seek_target = Some(s);
+                                            if alt_held {
+                                                alt_seek_target = Some(if shift_held { e } else { s });
+                                            }
                                         } else if l_resp.drag_started() && !alt_held {
                                             self.selected_audio_id = Some(id);
                                             selected_audio_inputs_dirty = true;
@@ -11537,6 +12213,108 @@ impl ClipatronApp {
                                                             anchor_secs: t,
                                                         });
                                                 }
+                                            }
+                                        }
+
+                                        // Right-click context menu for External Audio bar
+                                        {
+                                            let mut aud_dup = false;
+                                            let mut aud_del = false;
+                                            l_resp.context_menu(|ui| {
+                                                if let Some(ext) = self.external_audios.iter_mut().find(|a| a.id == id) {
+                                                    ui.label(RichText::new(format!("Audio: {}", ext.name)).strong().size(11.0));
+                                                    ui.separator();
+                                                    let (cur_s, cur_e) = ext.resolved_timeline_span(
+                                                        self.trim_start_secs,
+                                                        self.trim_end_secs,
+                                                        duration,
+                                                    );
+                                                    let mut st = cur_s;
+                                                    let mut en = cur_e;
+                                                    let mut len = (cur_e - cur_s).max(0.05);
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Timeline Start:");
+                                                        if ui.add(egui::DragValue::new(&mut st).range(0.0..=duration.max(0.1)).speed(0.05).suffix("s")).changed() {
+                                                            ext.play_at_secs = Some(st);
+                                                            selected_audio_inputs_dirty = true;
+                                                        }
+                                                        if ui.small_button("Now").clicked() {
+                                                            ext.play_at_secs = Some(displayed_pos);
+                                                            selected_audio_inputs_dirty = true;
+                                                        }
+                                                    });
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Timeline End:");
+                                                        if ui.add(egui::DragValue::new(&mut en).range(0.05..=duration.max(0.1)).speed(0.05).suffix("s")).changed() {
+                                                            ext.end_at_secs = Some(en.max(st + 0.05));
+                                                            selected_audio_inputs_dirty = true;
+                                                        }
+                                                        if ui.small_button("Now").clicked() {
+                                                            ext.end_at_secs = Some(displayed_pos.max(cur_s + 0.05));
+                                                            selected_audio_inputs_dirty = true;
+                                                        }
+                                                    });
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Length:");
+                                                        if ui.add(egui::DragValue::new(&mut len).range(0.05..=3600.0).speed(0.05).suffix("s")).changed() {
+                                                            ext.end_at_secs = Some((cur_s + len).min(duration.max(0.1)));
+                                                            selected_audio_inputs_dirty = true;
+                                                        }
+                                                    });
+                                                    ui.separator();
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Internal Start:");
+                                                        if ui.add(egui::DragValue::new(&mut ext.offset_secs).range(0.0..=3600.0).speed(0.05).suffix("s")).changed() {
+                                                            selected_audio_inputs_dirty = true;
+                                                        }
+                                                    });
+                                                    let mut src_end = ext.source_end_secs.unwrap_or(ext.audio_duration_secs.unwrap_or(duration));
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Internal End:");
+                                                        if ui.add(egui::DragValue::new(&mut src_end).range(0.05..=3600.0).speed(0.05).suffix("s")).changed() {
+                                                            ext.source_end_secs = Some(src_end);
+                                                            selected_audio_inputs_dirty = true;
+                                                        }
+                                                        if ui.small_button("Full").clicked() {
+                                                            ext.source_end_secs = None;
+                                                            selected_audio_inputs_dirty = true;
+                                                        }
+                                                    });
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Speed:");
+                                                        if ui.add(egui::DragValue::new(&mut ext.playback_speed).range(0.05..=100.0).speed(0.05).suffix("×")).changed() {
+                                                            selected_audio_inputs_dirty = true;
+                                                        }
+                                                    });
+                                                    ui.separator();
+                                                    if ui.button("Duplicate").clicked() {
+                                                        aud_dup = true;
+                                                        ui.close_menu();
+                                                    }
+                                                    if ui.button(RichText::new("Delete").color(Color32::from_rgb(239, 68, 68))).clicked() {
+                                                        aud_del = true;
+                                                        ui.close_menu();
+                                                    }
+                                                }
+                                            });
+                                            if aud_dup {
+                                                if let Some(orig) = self.external_audios.iter().find(|a| a.id == id).cloned() {
+                                                    let mut copy = orig;
+                                                    let nid = self.next_audio_id;
+                                                    self.next_audio_id += 1;
+                                                    copy.id = nid;
+                                                    copy.name = format!("{} (copy)", copy.name);
+                                                    self.external_audios.push(copy);
+                                                    self.selected_audio_id = Some(nid);
+                                                    selected_audio_inputs_dirty = true;
+                                                }
+                                            }
+                                            if aud_del {
+                                                self.external_audios.retain(|a| a.id != id);
+                                                if self.selected_audio_id == Some(id) {
+                                                    self.selected_audio_id = self.external_audios.first().map(|a| a.id);
+                                                }
+                                                selected_audio_inputs_dirty = true;
                                             }
                                         }
 
@@ -11679,7 +12457,7 @@ impl ClipatronApp {
                                                 self.side_tab = SideTab::Images;
                                                 selected_overlay_inputs_dirty = true;
                                                 if alt_held {
-                                                    alt_seek_target = Some(s);
+                                                    alt_seek_target = Some(if shift_held { e } else { s });
                                                 }
                                             }
                                             {
@@ -11781,11 +12559,13 @@ impl ClipatronApp {
                                                 }
                                             }
 
-                                            if l_resp.clicked() && alt_held {
+                                            if l_resp.clicked() {
                                                 self.selected_overlay_id = Some(id);
                                                 self.side_tab = SideTab::Images;
                                                 selected_overlay_inputs_dirty = true;
-                                                alt_seek_target = Some(s);
+                                                if alt_held {
+                                                    alt_seek_target = Some(if shift_held { e } else { s });
+                                                }
                                             } else if l_resp.drag_started() && !alt_held {
                                                 self.selected_overlay_id = Some(id);
                                                 selected_overlay_inputs_dirty = true;
@@ -11824,6 +12604,106 @@ impl ClipatronApp {
                                                                 anchor_secs: t,
                                                             });
                                                     }
+                                                }
+                                            }
+
+                                            // Right-click context menu for Overlay bar
+                                            {
+                                                let mut ov_dup = false;
+                                                let mut ov_del = false;
+                                                l_resp.context_menu(|ui| {
+                                                    if let Some(ov) = self.overlays.iter_mut().find(|o| o.id == id) {
+                                                        ui.label(RichText::new(format!("Overlay: {}", ov.name)).strong().size(11.0));
+                                                        ui.separator();
+                                                        let (cur_s, cur_e) = (
+                                                            ov.start_secs.unwrap_or(self.trim_start_secs),
+                                                            ov.end_secs
+                                                                .unwrap_or(self.trim_end_secs.max(duration))
+                                                                .max(ov.start_secs.unwrap_or(self.trim_start_secs) + 0.05),
+                                                        );
+                                                        let mut st = cur_s;
+                                                        let mut en = cur_e;
+                                                        let mut len = (cur_e - cur_s).max(0.05);
+                                                        ui.horizontal(|ui| {
+                                                            ui.label("Timeline Start:");
+                                                            if ui.add(egui::DragValue::new(&mut st).range(0.0..=duration.max(0.1)).speed(0.05).suffix("s")).changed() {
+                                                                ov.start_secs = Some(st);
+                                                                selected_overlay_inputs_dirty = true;
+                                                            }
+                                                            if ui.small_button("Now").clicked() {
+                                                                ov.start_secs = Some(displayed_pos);
+                                                                selected_overlay_inputs_dirty = true;
+                                                            }
+                                                        });
+                                                        ui.horizontal(|ui| {
+                                                            ui.label("Timeline End:");
+                                                            if ui.add(egui::DragValue::new(&mut en).range(0.05..=duration.max(0.1)).speed(0.05).suffix("s")).changed() {
+                                                                ov.end_secs = Some(en.max(st + 0.05));
+                                                                selected_overlay_inputs_dirty = true;
+                                                            }
+                                                            if ui.small_button("Now").clicked() {
+                                                                ov.end_secs = Some(displayed_pos.max(cur_s + 0.05));
+                                                                selected_overlay_inputs_dirty = true;
+                                                            }
+                                                        });
+                                                        ui.horizontal(|ui| {
+                                                            ui.label("Length:");
+                                                            if ui.add(egui::DragValue::new(&mut len).range(0.05..=3600.0).speed(0.05).suffix("s")).changed() {
+                                                                ov.end_secs = Some((cur_s + len).min(duration.max(0.1)));
+                                                                selected_overlay_inputs_dirty = true;
+                                                            }
+                                                        });
+                                                        if ov.is_animated() {
+                                                            ui.separator();
+                                                            ui.horizontal(|ui| {
+                                                                ui.label("Internal Start:");
+                                                                ui.add(egui::DragValue::new(&mut ov.source_start_secs).range(0.0..=3600.0).speed(0.05).suffix("s"));
+                                                            });
+                                                            let mut se = ov.source_end_secs.unwrap_or(ov.anim_duration_secs.max(0.1));
+                                                            ui.horizontal(|ui| {
+                                                                ui.label("Internal End:");
+                                                                if ui.add(egui::DragValue::new(&mut se).range(0.05..=3600.0).speed(0.05).suffix("s")).changed() {
+                                                                    ov.source_end_secs = Some(se.max(ov.source_start_secs + 0.05));
+                                                                }
+                                                                if ui.small_button("Full").clicked() {
+                                                                    ov.source_end_secs = None;
+                                                                }
+                                                            });
+                                                            ui.horizontal(|ui| {
+                                                                ui.label("Speed:");
+                                                                ui.add(egui::DragValue::new(&mut ov.playback_speed).range(0.05..=100.0).speed(0.05).suffix("×"));
+                                                            });
+                                                        }
+                                                        ui.separator();
+                                                        if ui.button("Duplicate").clicked() {
+                                                            ov_dup = true;
+                                                            ui.close_menu();
+                                                        }
+                                                        if ui.button(RichText::new("Delete").color(Color32::from_rgb(239, 68, 68))).clicked() {
+                                                            ov_del = true;
+                                                            ui.close_menu();
+                                                        }
+                                                    }
+                                                });
+                                                if ov_dup {
+                                                    if let Some(orig) = self.overlays.iter().find(|o| o.id == id).cloned() {
+                                                        let mut copy = orig;
+                                                        let nid = self.next_overlay_id;
+                                                        self.next_overlay_id += 1;
+                                                        copy.id = nid;
+                                                        copy.name = format!("{} (copy)", copy.name);
+                                                        self.overlays.push(copy);
+                                                        self.selected_overlay_id = Some(nid);
+                                                        selected_overlay_inputs_dirty = true;
+                                                    }
+                                                }
+                                                if ov_del {
+                                                    self.overlays.retain(|o| o.id != id);
+                                                    self.overlay_textures.remove(&id);
+                                                    if self.selected_overlay_id == Some(id) {
+                                                        self.selected_overlay_id = self.overlays.first().map(|o| o.id);
+                                                    }
+                                                    selected_overlay_inputs_dirty = true;
                                                 }
                                             }
 
@@ -12046,7 +12926,7 @@ impl ClipatronApp {
                                                     TimedTextTarget::TopBottom => {}
                                                 }
                                                 if alt_held {
-                                                    alt_seek_target = Some(s);
+                                                    alt_seek_target = Some(if shift_held { e } else { s });
                                                 }
                                             }
                                             {
@@ -12131,7 +13011,7 @@ impl ClipatronApp {
                                                 }
                                             }
                                             if l_resp.clicked() && alt_held {
-                                                alt_seek_target = Some(s);
+                                                alt_seek_target = Some(if shift_held { e } else { s });
                                             } else if l_resp.drag_started() && !alt_held {
                                                 if let Some(pos) = ctx
                                                     .input(|i| i.pointer.press_origin())
@@ -12263,7 +13143,7 @@ impl ClipatronApp {
                                             self.selected_effect_id = Some(id);
                                             self.side_tab = SideTab::Effects;
                                             if alt_held {
-                                                alt_seek_target = Some(s);
+                                                alt_seek_target = Some(if shift_held { e } else { s });
                                             }
                                         }
                                         {
@@ -12353,7 +13233,7 @@ impl ClipatronApp {
                                         if l_resp.clicked() && alt_held {
                                             self.selected_effect_id = Some(id);
                                             self.side_tab = SideTab::Effects;
-                                            alt_seek_target = Some(s);
+                                            alt_seek_target = Some(if shift_held { e } else { s });
                                         } else if l_resp.drag_started() && !alt_held {
                                             self.selected_effect_id = Some(id);
                                             if let Some(pos) = ctx
@@ -12510,7 +13390,7 @@ impl ClipatronApp {
                                                 self.selected_speed_region_id = Some(id);
                                                 self.side_tab = SideTab::Effects;
                                                 if alt_held {
-                                                    alt_seek_target = Some(s);
+                                                    alt_seek_target = Some(if shift_held { e } else { s });
                                                 }
                                             }
                                             {
@@ -12590,7 +13470,7 @@ impl ClipatronApp {
                                                     self.selected_speed_region_id = Some(id);
                                                     self.side_tab = SideTab::Effects;
                                                     if alt_held {
-                                                        alt_seek_target = Some(s);
+                                                        alt_seek_target = Some(if shift_held { e } else { s });
                                                     } else {
                                                         let t = x_to_time(t_rect, pos.x);
                                                         if is_paint {
@@ -12721,8 +13601,14 @@ impl ClipatronApp {
                                 i.pointer.primary_down() || i.pointer.middle_down()
                             });
                             if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
-                                let t = x_to_time(video_rail_rect, pos.x);
-                                current_hover_secs = Some(t);
+                                let raw_t = x_to_time(video_rail_rect, pos.x);
+                                let px_per_sec = video_rail_rect.width().max(1.0) as f64 / view_dur.max(1e-4);
+                                let t = if matches!(op, TimelineDragOp::Scrub | TimelineDragOp::Pan { .. }) {
+                                    raw_t
+                                } else {
+                                    self.snap_timeline_secs(raw_t, px_per_sec, ctrl_held)
+                                };
+                                current_hover_secs = Some(raw_t);
                                 match op {
                                     TimelineDragOp::Scrub => {
                                         self.scrubbing = true;
@@ -13347,9 +14233,13 @@ impl ClipatronApp {
 
                         self.hovered_seek_secs = current_hover_secs;
 
-                        // ---- MULTI-CLIP SEQUENCE STRIP (when >1 clip or still image duration editable) ----
+                        // ---- MULTI-CLIP SEQUENCE STRIP (when >1 clip or still/freeze duration editable) ----
                         let show_seq_strip = self.segments.len() > 1
-                            || self.segments.first().map(|s| s.is_still_image).unwrap_or(false);
+                            || self
+                                .segments
+                                .first()
+                                .map(|s| s.is_static_duration() || (s.effective_speed() - 1.0).abs() > 0.005)
+                                .unwrap_or(false);
                         if show_seq_strip {
                             ui.add_space(5.0);
                             let spans = sequence_spans(&self.segments);
@@ -13400,7 +14290,9 @@ impl ClipatronApp {
                                                 .show(ui, |ui| {
                                                     ui.horizontal(|ui| {
                                                         ui.spacing_mut().item_spacing.x = 4.0;
-                                                        let kind = if seg.is_still_image {
+                                                        let kind = if seg.is_freeze_frame() {
+                                                            "FRZ"
+                                                        } else if seg.is_still_image {
                                                             "IMG"
                                                         } else if crate::media::is_animated_image_codec(
                                                             &seg.media.video_codec,
@@ -13409,9 +14301,14 @@ impl ClipatronApp {
                                                         } else {
                                                             "VID"
                                                         };
+                                                        let spd_mark = if (seg.effective_speed() - 1.0).abs() > 0.005 {
+                                                            format!(" [{:.2}×]", seg.effective_speed())
+                                                        } else {
+                                                            String::new()
+                                                        };
                                                         let trim_mark = if seg.is_trimmed() { " [trim]" } else { "" };
                                                         let label = format!(
-                                                            "#{} [{}] {} ({:.1}s){trim_mark}",
+                                                            "#{} [{}] {} ({:.1}s){spd_mark}{trim_mark}",
                                                             idx + 1,
                                                             kind,
                                                             truncate_middle(&seg.display_name(), 16),
@@ -13432,20 +14329,24 @@ impl ClipatronApp {
                                                                 .frame(false),
                                                             )
                                                             .on_hover_text(
-                                                                "Click to select clip for per-clip Start/End trim & Audio/Subs tracks • Alt+Click to jump to clip start",
+                                                                "Click to select • Alt+Click = jump to start • Shift+Alt+Click = jump to end",
                                                             );
                                                         if btn.clicked() {
                                                             self.selected_segment_idx = idx;
                                                             if alt_held {
-                                                                pending_seek = Some(seg_start);
+                                                                pending_seek = Some(if shift_held {
+                                                                    seg_start + seg_dur
+                                                                } else {
+                                                                    seg_start
+                                                                });
                                                             }
                                                         }
 
-                                                        if seg.is_still_image {
+                                                        if seg.is_static_duration() {
                                                             let mut dur_val = seg.still_duration_secs;
                                                             let dv = ui.add(
                                                                 egui::DragValue::new(&mut dur_val)
-                                                                    .range(0.1..=600.0)
+                                                                    .range(0.05..=3600.0)
                                                                     .speed(0.1)
                                                                     .suffix("s")
                                                                     .max_decimals(2),
@@ -14111,31 +15012,83 @@ impl ClipatronApp {
                 if let Some((raw_tex_id, tex_size)) = player_tex_info {
                     let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
 
-                    // Compute vid_rect (and optional simultaneous AboveContent banner rect)
+                    // Compute vid_rect (and optional simultaneous caption banner rect: Above / Below / Left / Right)
                     let (vid_rect, above_banner): (egui::Rect, Option<(egui::TextureId, egui::Rect)>) =
                         if let Some(cap_tex) = self.caption_banner_texture.as_ref() {
                             let cap_size = cap_tex.size_vec2();
-                            let total_w = tex_size.x.max(1.0);
-                            let total_h = tex_size.y + cap_size.y;
-                            let scale = (inner_rect.width() / total_w)
-                                .min(inner_rect.height() / total_h);
-
-                            let disp_w = total_w * scale;
-                            let disp_cap_h = cap_size.y * scale;
-                            let disp_vid_h = tex_size.y * scale;
-                            let combined = egui::Rect::from_center_size(
-                                inner_rect.center(),
-                                Vec2::new(disp_w, disp_cap_h + disp_vid_h),
-                            );
-                            let cap_rect = egui::Rect::from_min_size(
-                                combined.min,
-                                Vec2::new(disp_w, disp_cap_h),
-                            );
-                            let v_rect = egui::Rect::from_min_size(
-                                egui::pos2(combined.min.x, combined.min.y + disp_cap_h),
-                                Vec2::new(disp_w, disp_vid_h),
-                            );
-                            (v_rect, Some((cap_tex.id(), cap_rect)))
+                            let pos = self.caption.banner_position;
+                            match pos {
+                                crate::caption::BannerPosition::Above
+                                | crate::caption::BannerPosition::Below => {
+                                    let total_w = tex_size.x.max(1.0);
+                                    let total_h = tex_size.y + cap_size.y;
+                                    let scale = (inner_rect.width() / total_w)
+                                        .min(inner_rect.height() / total_h);
+                                    let disp_w = total_w * scale;
+                                    let disp_cap_h = cap_size.y * scale;
+                                    let disp_vid_h = tex_size.y * scale;
+                                    let combined = egui::Rect::from_center_size(
+                                        inner_rect.center(),
+                                        Vec2::new(disp_w, disp_cap_h + disp_vid_h),
+                                    );
+                                    if pos == crate::caption::BannerPosition::Above {
+                                        let cap_rect = egui::Rect::from_min_size(
+                                            combined.min,
+                                            Vec2::new(disp_w, disp_cap_h),
+                                        );
+                                        let v_rect = egui::Rect::from_min_size(
+                                            egui::pos2(combined.min.x, combined.min.y + disp_cap_h),
+                                            Vec2::new(disp_w, disp_vid_h),
+                                        );
+                                        (v_rect, Some((cap_tex.id(), cap_rect)))
+                                    } else {
+                                        let v_rect = egui::Rect::from_min_size(
+                                            combined.min,
+                                            Vec2::new(disp_w, disp_vid_h),
+                                        );
+                                        let cap_rect = egui::Rect::from_min_size(
+                                            egui::pos2(combined.min.x, combined.min.y + disp_vid_h),
+                                            Vec2::new(disp_w, disp_cap_h),
+                                        );
+                                        (v_rect, Some((cap_tex.id(), cap_rect)))
+                                    }
+                                }
+                                crate::caption::BannerPosition::Left
+                                | crate::caption::BannerPosition::Right => {
+                                    let total_w = tex_size.x + cap_size.x;
+                                    let total_h = tex_size.y.max(1.0);
+                                    let scale = (inner_rect.width() / total_w)
+                                        .min(inner_rect.height() / total_h);
+                                    let disp_cap_w = cap_size.x * scale;
+                                    let disp_vid_w = tex_size.x * scale;
+                                    let disp_h = total_h * scale;
+                                    let combined = egui::Rect::from_center_size(
+                                        inner_rect.center(),
+                                        Vec2::new(disp_cap_w + disp_vid_w, disp_h),
+                                    );
+                                    if pos == crate::caption::BannerPosition::Left {
+                                        let cap_rect = egui::Rect::from_min_size(
+                                            combined.min,
+                                            Vec2::new(disp_cap_w, disp_h),
+                                        );
+                                        let v_rect = egui::Rect::from_min_size(
+                                            egui::pos2(combined.min.x + disp_cap_w, combined.min.y),
+                                            Vec2::new(disp_vid_w, disp_h),
+                                        );
+                                        (v_rect, Some((cap_tex.id(), cap_rect)))
+                                    } else {
+                                        let v_rect = egui::Rect::from_min_size(
+                                            combined.min,
+                                            Vec2::new(disp_vid_w, disp_h),
+                                        );
+                                        let cap_rect = egui::Rect::from_min_size(
+                                            egui::pos2(combined.min.x + disp_vid_w, combined.min.y),
+                                            Vec2::new(disp_cap_w, disp_h),
+                                        );
+                                        (v_rect, Some((cap_tex.id(), cap_rect)))
+                                    }
+                                }
+                            }
                         } else {
                             let scale = (inner_rect.width() / tex_size.x)
                                 .min(inner_rect.height() / tex_size.y);
@@ -17364,12 +18317,26 @@ impl ClipatronApp {
                                         .inner_margin(Margin::symmetric(8, 5))
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
-                                                ui.add_enabled(
+                                                let cb_resp = ui.add_enabled(
                                                     !running,
                                                     egui::Checkbox::without_text(
                                                         &mut self.batch_items[idx].selected,
                                                     ),
                                                 );
+                                                if cb_resp.clicked() {
+                                                    let new_val = self.batch_items[idx].selected;
+                                                    let shift = ctx.input(|i| i.modifiers.shift);
+                                                    if shift {
+                                                        if let Some(prev_idx) = self.batch_last_toggle_idx {
+                                                            let a = prev_idx.min(idx);
+                                                            let b = prev_idx.max(idx).min(self.batch_items.len().saturating_sub(1));
+                                                            for j in a..=b {
+                                                                self.batch_items[j].selected = new_val;
+                                                            }
+                                                        }
+                                                    }
+                                                    self.batch_last_toggle_idx = Some(idx);
+                                                }
 
                                                 // Kind badge: VIDEO vs GIF/WEBP/APNG/AVIF vs SEQ (N)
                                                 let (badge_text, badge_bg, badge_border, badge_fg) =
@@ -20022,12 +20989,16 @@ impl ClipatronApp {
                     still_duration_secs: s.still_duration_secs,
                     audio_track: s.audio_track,
                     subtitle_track: s.subtitle_track,
+                    freeze_frame_secs: s.freeze_frame_secs,
+                    playback_speed: s.playback_speed,
                 })
                 .collect(),
             trim_start_secs: self.trim_start_secs,
             trim_end_secs: self.trim_end_secs,
             source_audio: self.source_audio.clone(),
             speed_regions: self.speed_regions.clone(),
+            timeline_markers: self.timeline_markers.clone(),
+            output_fps: self.output_fps,
             external_audios: self.external_audios.clone(),
             overlays: self
                 .overlays
@@ -20054,6 +21025,10 @@ impl ClipatronApp {
                     audio_pitch_semitones: o.audio_pitch_semitones,
                     playback_speed: o.playback_speed,
                     loop_playback: o.loop_playback,
+                    source_start_secs: o.source_start_secs,
+                    source_end_secs: o.source_end_secs,
+                    audio_fx: o.audio_fx.clone(),
+                    item_effects: o.item_effects.clone(),
                 })
                 .collect(),
             images_enabled: self.images_enabled,
@@ -20159,6 +21134,11 @@ impl ClipatronApp {
 
         self.source_audio = state.source_audio;
         self.speed_regions = state.speed_regions;
+        self.timeline_markers = state.timeline_markers;
+        self.output_fps = state.output_fps;
+        if let Some(fps) = state.output_fps {
+            self.output_fps_custom = format!("{fps:.0}");
+        }
         self.next_speed_region_id = self
             .speed_regions
             .iter()
@@ -20203,6 +21183,10 @@ impl ClipatronApp {
                 ov.audio_pitch_semitones = ov_s.audio_pitch_semitones;
                 ov.playback_speed = ov_s.playback_speed;
                 ov.loop_playback = ov_s.loop_playback;
+                ov.source_start_secs = ov_s.source_start_secs;
+                ov.source_end_secs = ov_s.source_end_secs;
+                ov.audio_fx = ov_s.audio_fx;
+                ov.item_effects = ov_s.item_effects;
                 let cimg = ColorImage::from_rgba_unmultiplied(
                     [ov.image.width() as usize, ov.image.height() as usize],
                     ov.image.as_raw(),
@@ -20405,9 +21389,18 @@ impl ClipatronApp {
             return;
         }
         let fp = self.editor_state_fingerprint() ^ (self.combine_items.len() as u64 * 0x9E37_79B9);
+        if self.exported_since_last_edit && self.editor_state_fingerprint() != self.last_exported_hash {
+            self.exported_since_last_edit = false;
+        }
         if fp != self.last_autosave_hash && self.last_autosave_time.elapsed().as_secs_f32() >= 3.0 {
             let state = self.build_project_state();
-            if save_project_to_path(&autosave_file_path(), &state).is_ok() {
+            let _ = save_project_to_path(&last_autosave_file_path(), &state);
+            if !self.exported_since_last_edit {
+                if save_project_to_path(&autosave_file_path(), &state).is_ok() {
+                    self.last_autosave_hash = fp;
+                    self.last_autosave_time = Instant::now();
+                }
+            } else {
                 self.last_autosave_hash = fp;
                 self.last_autosave_time = Instant::now();
             }
@@ -20471,13 +21464,20 @@ impl eframe::App for ClipatronApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Persist latest workspace state on clean exit so reopening picks up seamlessly
-        if !self.segments.is_empty()
+        let has_work = !self.segments.is_empty()
             || !self.overlays.is_empty()
             || !self.combine_items.is_empty()
-            || self.caption.is_active()
-        {
-            let _ = save_project_to_path(&autosave_file_path(), &self.build_project_state());
+            || self.caption.is_active();
+        if has_work {
+            let state = self.build_project_state();
+            let _ = save_project_to_path(&last_autosave_file_path(), &state);
+            if self.exported_since_last_edit {
+                // Clean exit after export: start fresh on next launch while keeping
+                // `last_autosave.clipatron.json` available via the top-right button.
+                clear_autosave();
+            } else {
+                let _ = save_project_to_path(&autosave_file_path(), &state);
+            }
         }
         if let Some(handle) = &self.active_load {
             handle.cancel();
@@ -20877,6 +21877,100 @@ fn render_text_outline_controls(ui: &mut egui::Ui, outline: &mut TextOutlineSett
                     .suffix("x"),
             )
             .on_hover_text("Outline thickness multiplier for this text block");
+            ui.checkbox(&mut outline.outline_emojis, "Outline Emojis")
+                .on_hover_text("Turn OFF to keep emojis clean without a thick outline around them");
+        }
+    });
+}
+
+fn render_text_block_style_controls(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    bs: &mut crate::caption::TextBlockStyle,
+) {
+    egui::CollapsingHeader::new(
+        RichText::new("Font & Style")
+            .monospace()
+            .size(10.0)
+            .color(theme::TEXT_SECONDARY),
+    )
+    .id_salt(id_salt)
+    .default_open(false)
+    .show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let cur_lbl = bs
+                .font
+                .as_ref()
+                .map(|f| f.label())
+                .unwrap_or_else(|| "Default Font".to_string());
+            egui::ComboBox::from_id_salt((id_salt, "font"))
+                .selected_text(cur_lbl)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut bs.font, None, "Default (global font)");
+                    for bf in BuiltinFont::ALL {
+                        ui.selectable_value(&mut bs.font, Some(FontChoice::Builtin(bf)), bf.label());
+                    }
+                });
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut bs.style.bold, "B");
+            ui.checkbox(&mut bs.style.italic, "I");
+            ui.checkbox(&mut bs.style.underline, "U");
+            ui.checkbox(&mut bs.style.strikethrough, "S");
+            ui.checkbox(&mut bs.uppercase, "CAPS");
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Align");
+            for al in crate::caption::TextAlign::ALL {
+                ui.selectable_value(&mut bs.text_align, al, al.label());
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Emoji");
+            ui.selectable_value(&mut bs.emoji_style, None, "Default");
+            for es in EmojiStyle::ALL {
+                ui.selectable_value(&mut bs.emoji_style, Some(es), es.label());
+            }
+        });
+    });
+}
+
+fn render_text_bg_and_anim_controls(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    bg: &mut crate::caption::TextBackgroundSettings,
+    anim: &mut crate::caption::TextAnimationKind,
+    anim_dur: &mut f32,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut bg.enabled, "Background Box");
+        if bg.enabled {
+            egui::color_picker::color_edit_button_srgb(ui, &mut bg.color);
+            ui.add(egui::Slider::new(&mut bg.opacity, 0.05..=1.0).show_value(false));
+            ui.add(
+                egui::DragValue::new(&mut bg.padding_px)
+                    .range(0.0..=64.0)
+                    .speed(0.5)
+                    .suffix("px"),
+            );
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Animation");
+        egui::ComboBox::from_id_salt((id_salt, "anim"))
+            .selected_text(anim.label())
+            .show_ui(ui, |ui| {
+                for kind in crate::caption::TextAnimationKind::ALL {
+                    ui.selectable_value(anim, kind, kind.label());
+                }
+            });
+        if *anim != crate::caption::TextAnimationKind::None {
+            ui.add(
+                egui::DragValue::new(anim_dur)
+                    .range(0.05..=10.0)
+                    .speed(0.05)
+                    .suffix("s"),
+            );
         }
     });
 }
@@ -20976,6 +22070,7 @@ fn render_timed_text_transform_controls(
     fade_out_secs: &mut f64,
     keyframes: &mut Vec<OverlayKeyframe>,
     applied_transforms: &mut Vec<OverlayTransformEffect>,
+    item_effects: &mut Vec<VideoEffect>,
     base_pose: EvaluatedOverlayPose,
     start_secs: Option<f64>,
     end_secs: Option<f64>,
@@ -21016,8 +22111,19 @@ fn render_timed_text_transform_controls(
             .color(theme::VIOLET),
     )
     .id_salt(id_salt)
-    .default_open(!applied_transforms.is_empty() || !keyframes.is_empty())
+    .default_open(!applied_transforms.is_empty() || !keyframes.is_empty() || !item_effects.is_empty())
     .show(ui, |ui| {
+        let tl_s = start_secs.unwrap_or(clip_s);
+        let tl_e = end_secs.unwrap_or(clip_e).max(tl_s + 0.1);
+        render_item_internal_timeline(
+            ui,
+            ("txt_mini_tl", id_salt),
+            tl_s,
+            tl_e,
+            play_t,
+            applied_transforms,
+            item_effects,
+        );
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Fade In").size(10.5));
             ui.add(
@@ -21485,6 +22591,260 @@ fn render_timed_text_transform_controls(
         }
     });
     jump_to
+}
+
+/// Interactive visual mini-timeline rendered inside a selected Overlay or Text card so users
+/// can directly view, drag, resize, toggle, add, and remove that item's own transforms & FX.
+fn render_item_internal_timeline(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    item_start: f64,
+    item_end: f64,
+    playhead: f64,
+    transforms: &mut Vec<crate::overlay::OverlayTransformEffect>,
+    item_effects: &mut Vec<VideoEffect>,
+) {
+    let span = (item_end - item_start).max(0.1);
+    let base_id = Id::new(id_salt);
+    let total_rows = transforms.len() + item_effects.len();
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(format!("ITEM TIMELINE ({total_rows})"))
+                .monospace()
+                .strong()
+                .size(9.5)
+                .color(theme::AMBER),
+        );
+        ui.label(
+            RichText::new(format!("{item_start:.2}s – {item_end:.2}s"))
+                .monospace()
+                .size(9.0)
+                .color(theme::TEXT_MUTED),
+        );
+        if ui
+            .small_button("+ FX")
+            .on_hover_text("Add a per-item visual effect on this item's timeline")
+            .clicked()
+        {
+            let next_id = item_effects.iter().map(|e| e.id).max().unwrap_or(0) + 1;
+            let s = playhead.clamp(item_start, (item_end - 0.1).max(item_start));
+            let mut fx = VideoEffect::new(next_id, EffectKind::Blur, s, item_end.max(s + 0.1));
+            fx.end_secs = (s + (span * 0.4).max(0.25)).min(item_end);
+            item_effects.push(fx);
+        }
+    });
+
+    if total_rows == 0 {
+        return;
+    }
+
+    let row_h = 16.0_f32;
+    let avail_w = ui.available_width().max(120.0);
+    let to_x = |rect: egui::Rect, t: f64| -> f32 {
+        rect.left() + (((t - item_start) / span).clamp(0.0, 1.0) as f32) * rect.width()
+    };
+    let to_t = |rect: egui::Rect, x: f32| -> f64 {
+        let u = ((x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0) as f64;
+        item_start + u * span
+    };
+
+    // Transform rows
+    let mut del_tr: Option<usize> = None;
+    for (ti, tr) in transforms.iter_mut().enumerate() {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, row_h), Sense::click_and_drag());
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(3), theme::BG_MONITOR);
+        let x0 = to_x(rect, tr.from_secs);
+        let x1 = to_x(rect, tr.to_secs).max(x0 + 8.0);
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(x0, rect.top() + 1.0),
+            egui::pos2(x1.min(rect.right()), rect.bottom() - 1.0),
+        );
+        let fill = if tr.enabled {
+            Color32::from_rgba_unmultiplied(24, 144, 255, 165)
+        } else {
+            Color32::from_rgba_unmultiplied(90, 96, 110, 100)
+        };
+        p.rect_filled(bar, CornerRadius::same(2), fill);
+        p.rect_stroke(bar, CornerRadius::same(2), Stroke::new(1.0_f32, theme::CYAN_BRIGHT), egui::StrokeKind::Inside);
+        p.text(
+            bar.center(),
+            Align2::CENTER_CENTER,
+            tr.summary(),
+            egui::FontId::monospace(8.5),
+            Color32::WHITE,
+        );
+        if playhead >= item_start && playhead <= item_end {
+            let px = to_x(rect, playhead);
+            p.line_segment([egui::pos2(px, rect.top()), egui::pos2(px, rect.bottom())], Stroke::new(1.2_f32, theme::AMBER));
+        }
+        if resp.dragged() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let dt = to_t(rect, pos.x) - to_t(rect, pos.x - resp.drag_delta().x);
+                if (pos.x - x0).abs() <= 8.0 {
+                    tr.from_secs = (tr.from_secs + dt).clamp(item_start, (tr.to_secs - 0.05).max(item_start));
+                } else if (pos.x - x1).abs() <= 8.0 {
+                    tr.to_secs = (tr.to_secs + dt).clamp((tr.from_secs + 0.05).min(item_end), item_end);
+                } else {
+                    let w = (tr.to_secs - tr.from_secs).max(0.05);
+                    let ns = (tr.from_secs + dt).clamp(item_start, (item_end - w).max(item_start));
+                    tr.from_secs = ns;
+                    tr.to_secs = ns + w;
+                }
+            }
+        }
+        resp.context_menu(|ui| {
+            ui.checkbox(&mut tr.enabled, "Enabled");
+            if ui.button(RichText::new("Delete").color(Color32::from_rgb(239, 68, 68))).clicked() {
+                del_tr = Some(ti);
+                ui.close_menu();
+            }
+        });
+        let _ = base_id;
+    }
+    if let Some(ti) = del_tr {
+        transforms.remove(ti);
+    }
+
+    // Per-item visual FX rows
+    let mut del_fx: Option<usize> = None;
+    for (fi, fx) in item_effects.iter_mut().enumerate() {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, row_h), Sense::click_and_drag());
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(3), theme::BG_MONITOR);
+        let x0 = to_x(rect, fx.start_secs);
+        let x1 = to_x(rect, fx.end_secs).max(x0 + 8.0);
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(x0, rect.top() + 1.0),
+            egui::pos2(x1.min(rect.right()), rect.bottom() - 1.0),
+        );
+        let fill = if fx.enabled {
+            Color32::from_rgba_unmultiplied(229, 25, 55, 165)
+        } else {
+            Color32::from_rgba_unmultiplied(90, 96, 110, 100)
+        };
+        p.rect_filled(bar, CornerRadius::same(2), fill);
+        p.rect_stroke(bar, CornerRadius::same(2), Stroke::new(1.0_f32, theme::VIOLET), egui::StrokeKind::Inside);
+        p.text(
+            bar.center(),
+            Align2::CENTER_CENTER,
+            fx.kind.label(),
+            egui::FontId::monospace(8.5),
+            Color32::WHITE,
+        );
+        if playhead >= item_start && playhead <= item_end {
+            let px = to_x(rect, playhead);
+            p.line_segment([egui::pos2(px, rect.top()), egui::pos2(px, rect.bottom())], Stroke::new(1.2_f32, theme::AMBER));
+        }
+        if resp.dragged() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let dt = to_t(rect, pos.x) - to_t(rect, pos.x - resp.drag_delta().x);
+                if (pos.x - x0).abs() <= 8.0 {
+                    fx.start_secs = (fx.start_secs + dt).clamp(item_start, (fx.end_secs - 0.05).max(item_start));
+                } else if (pos.x - x1).abs() <= 8.0 {
+                    fx.end_secs = (fx.end_secs + dt).clamp((fx.start_secs + 0.05).min(item_end), item_end);
+                } else {
+                    let w = (fx.end_secs - fx.start_secs).max(0.05);
+                    let ns = (fx.start_secs + dt).clamp(item_start, (item_end - w).max(item_start));
+                    fx.start_secs = ns;
+                    fx.end_secs = ns + w;
+                }
+            }
+        }
+        resp.context_menu(|ui| {
+            ui.checkbox(&mut fx.enabled, "Enabled");
+            egui::ComboBox::from_id_salt(("item_fx_kind", fx.id, fi))
+                .selected_text(fx.kind.label())
+                .show_ui(ui, |ui| {
+                    for k in EffectKind::ALL {
+                        ui.selectable_value(&mut fx.kind, k, k.label());
+                    }
+                });
+            ui.add(egui::Slider::new(&mut fx.intensity, 0.1..=3.0).text("Strength"));
+            if ui.button(RichText::new("Delete").color(Color32::from_rgb(239, 68, 68))).clicked() {
+                del_fx = Some(fi);
+                ui.close_menu();
+            }
+        });
+    }
+    if let Some(fi) = del_fx {
+        item_effects.remove(fi);
+    }
+    ui.add_space(3.0);
+}
+
+/// Collapsible Audio Mixing FX rack (Bass/Treble EQ, Echo, Distortion, Bitcrush, Radio, Flanger, Tremolo, Reverse).
+fn render_audio_fx_controls(
+    ui: &mut egui::Ui,
+    fx: &mut AudioFxSettings,
+    id_salt: impl std::hash::Hash,
+) -> bool {
+    let mut changed = false;
+    let label = if fx.is_active() {
+        "Audio Mixing FX [ON]"
+    } else {
+        "Audio Mixing FX"
+    };
+    egui::CollapsingHeader::new(
+        RichText::new(label)
+            .monospace()
+            .size(10.0)
+            .color(if fx.is_active() {
+                theme::CYAN_BRIGHT
+            } else {
+                theme::TEXT_SECONDARY
+            }),
+    )
+    .id_salt(id_salt)
+    .default_open(fx.is_active())
+    .show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Bass");
+            changed |= ui
+                .add(egui::DragValue::new(&mut fx.bass_db).range(-24.0..=36.0).speed(0.5).suffix(" dB"))
+                .changed();
+            ui.label("Treble");
+            changed |= ui
+                .add(egui::DragValue::new(&mut fx.treble_db).range(-24.0..=36.0).speed(0.5).suffix(" dB"))
+                .changed();
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Echo");
+            changed |= ui
+                .add(egui::Slider::new(&mut fx.echo_mix, 0.0..=1.0).show_value(false))
+                .changed();
+            changed |= ui
+                .add(egui::DragValue::new(&mut fx.echo_delay_ms).range(20..=2000).speed(5.0).suffix(" ms"))
+                .changed();
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Distort");
+            changed |= ui
+                .add(egui::Slider::new(&mut fx.distortion, 0.0..=1.0).show_value(false))
+                .changed();
+            ui.label("Crush");
+            changed |= ui
+                .add(egui::Slider::new(&mut fx.bitcrush, 0.0..=1.0).show_value(false))
+                .changed();
+        });
+        ui.horizontal_wrapped(|ui| {
+            changed |= ui.checkbox(&mut fx.radio_filter, "Radio").changed();
+            changed |= ui.checkbox(&mut fx.flanger, "Flanger").changed();
+            changed |= ui.checkbox(&mut fx.reverse, "Reverse").changed();
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Tremolo");
+            changed |= ui
+                .add(egui::DragValue::new(&mut fx.tremolo_hz).range(0.0..=30.0).speed(0.2).suffix(" Hz"))
+                .changed();
+            if fx.is_active() && ui.small_button("Reset FX").clicked() {
+                *fx = AudioFxSettings::default();
+                changed = true;
+            }
+        });
+    });
+    changed
 }
 
 #[cfg(test)]

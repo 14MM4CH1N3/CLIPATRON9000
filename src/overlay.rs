@@ -406,6 +406,10 @@ pub struct ImageOverlay {
     pub audio_pitch_semitones: f32,
     pub playback_speed: f64,
     pub loop_playback: bool,
+    pub source_start_secs: f64,
+    pub source_end_secs: Option<f64>,
+    pub audio_fx: crate::export::AudioFxSettings,
+    pub item_effects: Vec<crate::effects::VideoEffect>,
 }
 
 impl ImageOverlay {
@@ -443,6 +447,10 @@ impl ImageOverlay {
             audio_pitch_semitones: 0.0,
             playback_speed: 1.0,
             loop_playback: true,
+            source_start_secs: 0.0,
+            source_end_secs: None,
+            audio_fx: crate::export::AudioFxSettings::default(),
+            item_effects: Vec::new(),
         }
     }
 
@@ -500,6 +508,10 @@ impl ImageOverlay {
                     audio_pitch_semitones: 0.0,
                     playback_speed: 1.0,
                     loop_playback: true,
+                    source_start_secs: 0.0,
+                    source_end_secs: None,
+                    audio_fx: crate::export::AudioFxSettings::default(),
+                    item_effects: Vec::new(),
                 });
             }
         }
@@ -543,6 +555,10 @@ impl ImageOverlay {
             audio_pitch_semitones: 0.0,
             playback_speed: 1.0,
             loop_playback: true,
+            source_start_secs: 0.0,
+            source_end_secs: None,
+            audio_fx: crate::export::AudioFxSettings::default(),
+            item_effects: Vec::new(),
         })
     }
 
@@ -576,12 +592,18 @@ impl ImageOverlay {
             return 0;
         }
         let origin = self.start_secs.unwrap_or(clip_start_secs);
-        let speed = self.playback_speed.clamp(0.25, 8.0);
+        let speed = self.playback_speed.clamp(0.05, 100.0);
         let elapsed = (t_secs - origin).max(0.0) * speed;
+        let crop_s = self.source_start_secs.clamp(0.0, (self.anim_duration_secs - 0.01).max(0.0));
+        let crop_e = self
+            .source_end_secs
+            .map(|e| e.clamp(crop_s + 0.01, self.anim_duration_secs))
+            .unwrap_or(self.anim_duration_secs);
+        let span = (crop_e - crop_s).max(0.01);
         let sample_t = if self.loop_playback {
-            elapsed.rem_euclid(self.anim_duration_secs)
+            crop_s + elapsed.rem_euclid(span)
         } else {
-            elapsed.min((self.anim_duration_secs - 1e-4).max(0.0))
+            (crop_s + elapsed).min((crop_e - 1e-4).max(crop_s))
         };
         self.anim_frames
             .partition_point(|f| f.start_secs <= sample_t)
@@ -1710,6 +1732,10 @@ fn load_video_overlay(id: u64, name: String, path: PathBuf) -> Result<ImageOverl
         audio_pitch_semitones: 0.0,
         playback_speed: 1.0,
         loop_playback: true,
+        source_start_secs: 0.0,
+        source_end_secs: None,
+        audio_fx: crate::export::AudioFxSettings::default(),
+        item_effects: Vec::new(),
     })
 }
 
@@ -1720,8 +1746,8 @@ fn decode_video_preview_frames(
     duration_secs: f64,
     src_fps: f64,
 ) -> Result<Vec<AnimatedOverlayFrame>, String> {
-    const MAX_DIM: u32 = 360;
-    const MAX_PREVIEW_FRAMES: usize = 120;
+    const MAX_DIM: u32 = 320;
+    const MAX_PREVIEW_FRAMES: usize = 450;
 
     let scale = (MAX_DIM as f64 / src_w.max(1) as f64)
         .min(MAX_DIM as f64 / src_h.max(1) as f64)
@@ -1729,9 +1755,10 @@ fn decode_video_preview_frames(
     let pw = ((src_w as f64 * scale).round() as u32).max(2) & !1;
     let ph = ((src_h as f64 * scale).round() as u32).max(2) & !1;
 
+    let native_fps = src_fps.clamp(1.0, 60.0);
     let preview_fps = ((MAX_PREVIEW_FRAMES as f64) / duration_secs.max(0.05))
-        .clamp(1.0, 15.0)
-        .min(src_fps.clamp(1.0, 60.0));
+        .clamp(1.0, 60.0)
+        .min(native_fps);
     let frame_dur = 1.0 / preview_fps;
 
     let mut child = crate::platform::tool_command("ffmpeg")

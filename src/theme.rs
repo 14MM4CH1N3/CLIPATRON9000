@@ -2,39 +2,44 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, Stroke, Vec2,
 };
 
-// Core Obsidian + Electric Cyan + Plasma Violet + Reactor Emerald palette
-pub const BG_VOID: Color32 = Color32::from_rgb(7, 10, 17);
-pub const BG_PANEL: Color32 = Color32::from_rgb(12, 17, 28);
-pub const BG_WELL: Color32 = Color32::from_rgb(8, 12, 21);
-pub const BG_MONITOR: Color32 = Color32::from_rgb(4, 6, 11);
-pub const BG_BTN_IDLE: Color32 = Color32::from_rgb(18, 26, 42);
+// Core 2010s MLG Pro Circuit Red / Blue dark broadcast palette
+pub const BG_VOID: Color32 = Color32::from_rgb(9, 11, 16);
+pub const BG_PANEL: Color32 = Color32::from_rgb(17, 21, 30);
+pub const BG_WELL: Color32 = Color32::from_rgb(12, 16, 24);
+pub const BG_MONITOR: Color32 = Color32::from_rgb(5, 7, 11);
+pub const BG_BTN_IDLE: Color32 = Color32::from_rgb(23, 30, 44);
 
-pub const BORDER_DECK: Color32 = Color32::from_rgb(28, 48, 78);
-pub const BORDER_WELL: Color32 = Color32::from_rgb(22, 38, 62);
+pub const BORDER_DECK: Color32 = Color32::from_rgb(42, 56, 82);
+pub const BORDER_WELL: Color32 = Color32::from_rgb(32, 44, 66);
 
-pub const CYAN: Color32 = Color32::from_rgb(0, 216, 255);
-pub const CYAN_BRIGHT: Color32 = Color32::from_rgb(142, 240, 255);
-pub const CYAN_FILL: Color32 = Color32::from_rgb(10, 112, 158);
-pub const CYAN_DIM_BG: Color32 = Color32::from_rgb(10, 30, 48);
+// Team Blue (primary MLG broadcast accent)
+pub const CYAN: Color32 = Color32::from_rgb(24, 144, 255);
+pub const CYAN_BRIGHT: Color32 = Color32::from_rgb(102, 184, 255);
+pub const CYAN_FILL: Color32 = Color32::from_rgb(0, 91, 181);
+pub const CYAN_DIM_BG: Color32 = Color32::from_rgb(11, 34, 61);
 
-pub const VIOLET: Color32 = Color32::from_rgb(166, 110, 255);
-pub const VIOLET_DIM_BG: Color32 = Color32::from_rgb(26, 18, 48);
+// Team Red (secondary MLG broadcast accent)
+pub const VIOLET: Color32 = Color32::from_rgb(229, 25, 55);
+pub const VIOLET_DIM_BG: Color32 = Color32::from_rgb(56, 13, 22);
 
-pub const EMERALD: Color32 = Color32::from_rgb(0, 228, 154);
-pub const EMERALD_BRIGHT: Color32 = Color32::from_rgb(174, 252, 222);
-pub const EMERALD_FILL: Color32 = Color32::from_rgb(10, 62, 48);
-pub const EMERALD_BTN: Color32 = Color32::from_rgb(12, 128, 86);
+// Tactical Green (active/ready accent)
+pub const EMERALD: Color32 = Color32::from_rgb(24, 212, 123);
+pub const EMERALD_BRIGHT: Color32 = Color32::from_rgb(156, 245, 200);
+pub const EMERALD_FILL: Color32 = Color32::from_rgb(12, 66, 40);
+pub const EMERALD_BTN: Color32 = Color32::from_rgb(14, 136, 78);
 
-pub const AMBER: Color32 = Color32::from_rgb(255, 190, 74);
+// Tournament Gold (markers / warnings / speed)
+pub const AMBER: Color32 = Color32::from_rgb(255, 184, 28);
 
-pub const CRIMSON: Color32 = Color32::from_rgb(255, 68, 108);
-pub const CRIMSON_FILL: Color32 = Color32::from_rgb(172, 28, 64);
-pub const CRIMSON_BG: Color32 = Color32::from_rgb(38, 14, 24);
-pub const CRIMSON_TEXT: Color32 = Color32::from_rgb(255, 182, 198);
+// Alert Red / Crimson
+pub const CRIMSON: Color32 = Color32::from_rgb(255, 46, 76);
+pub const CRIMSON_FILL: Color32 = Color32::from_rgb(184, 16, 42);
+pub const CRIMSON_BG: Color32 = Color32::from_rgb(54, 13, 21);
+pub const CRIMSON_TEXT: Color32 = Color32::from_rgb(255, 190, 200);
 
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(228, 240, 255);
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(140, 168, 200);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(86, 112, 144);
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(242, 245, 250);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(160, 176, 200);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(99, 115, 139);
 
 pub fn deck_frame() -> Frame {
     Frame::new()
@@ -184,43 +189,43 @@ pub fn apply_futuristic_theme(ctx: &egui::Context) {
     visuals.warn_fg_color = AMBER;
     visuals.error_fg_color = CRIMSON;
 
-    visuals.selection.bg_fill = Color32::from_rgb(10, 96, 138);
-    visuals.selection.stroke = Stroke::new(1.0_f32, CYAN);
+    visuals.selection.bg_fill = Color32::from_rgb(0, 91, 181);
+    visuals.selection.stroke = Stroke::new(1.0_f32, CYAN_BRIGHT);
 
     // Non-interactive surfaces (labels, separators, and base for muted hint/placeholder text)
     visuals.widgets.noninteractive.bg_fill = BG_PANEL;
     visuals.widgets.noninteractive.weak_bg_fill = BG_WELL;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_WELL);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(174, 196, 222));
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(4);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(186, 200, 222));
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(3);
 
     // Inactive buttons / inputs / sliders
     visuals.widgets.inactive.bg_fill = BG_BTN_IDLE;
     visuals.widgets.inactive.weak_bg_fill = BG_BTN_IDLE;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(30, 52, 82));
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(44, 58, 86));
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(3);
 
-    // Hovered controls get an electric cyan rim
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(22, 38, 62);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(22, 38, 62);
+    // Hovered controls get an MLG Team Blue rim
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(24, 38, 64);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(24, 38, 64);
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, CYAN);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.2_f32, Color32::WHITE);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(3);
 
-    // Active / pressed controls
-    visuals.widgets.active.bg_fill = Color32::from_rgb(12, 68, 98);
-    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(12, 68, 98);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.2_f32, CYAN_BRIGHT);
+    // Active / pressed controls get an MLG Team Red punch
+    visuals.widgets.active.bg_fill = Color32::from_rgb(112, 18, 34);
+    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(112, 18, 34);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.2_f32, VIOLET);
     visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
-    visuals.widgets.active.corner_radius = CornerRadius::same(4);
+    visuals.widgets.active.corner_radius = CornerRadius::same(3);
 
     // Open combo boxes / popups
-    visuals.widgets.open.bg_fill = Color32::from_rgb(16, 32, 54);
-    visuals.widgets.open.weak_bg_fill = Color32::from_rgb(16, 32, 54);
+    visuals.widgets.open.bg_fill = Color32::from_rgb(18, 30, 52);
+    visuals.widgets.open.weak_bg_fill = Color32::from_rgb(18, 30, 52);
     visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, CYAN);
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, CYAN_BRIGHT);
-    visuals.widgets.open.corner_radius = CornerRadius::same(4);
+    visuals.widgets.open.corner_radius = CornerRadius::same(3);
 
     visuals.slider_trailing_fill = true;
 
@@ -266,62 +271,85 @@ pub fn paint_hud_brackets(painter: &egui::Painter, rect: Rect, arm_len: f32, col
     );
 }
 
-/// Draw a sleek glowing top trim line across a deck card.
+/// Draw a crisp 2010s MLG Pro Circuit split red/blue top bar across a panel or card.
 pub fn paint_top_glow_line(painter: &egui::Painter, rect: Rect, left_color: Color32, right_color: Color32) {
-    let y = rect.top() + 0.5;
-    let mid_x = rect.left() + rect.width() * 0.65;
+    let y = rect.top() + 1.0;
+    let mid_x = rect.left() + rect.width() * 0.5;
     painter.line_segment(
-        [Pos2::new(rect.left() + 6.0, y), Pos2::new(mid_x, y)],
-        Stroke::new(1.5_f32, left_color),
+        [Pos2::new(rect.left() + 2.0, y), Pos2::new(mid_x - 1.0, y)],
+        Stroke::new(2.5_f32, left_color),
     );
     painter.line_segment(
-        [Pos2::new(mid_x, y), Pos2::new(rect.right() - 6.0, y)],
-        Stroke::new(1.5_f32, right_color),
+        [Pos2::new(mid_x + 1.0, y), Pos2::new(rect.right() - 2.0, y)],
+        Stroke::new(2.5_f32, right_color),
     );
 }
 
-/// Paint a futuristic standby HUD grid & reticle when no video is loaded.
+/// Paint a 2010s MLG red/blue pro-circuit reticle grid when no video is loaded.
 pub fn paint_standby_hud(painter: &egui::Painter, rect: Rect) {
-    let grid_color = Color32::from_rgba_unmultiplied(0, 195, 255, 11);
-    let grid_stroke = Stroke::new(1.0_f32, grid_color);
+    let blue_grid = Color32::from_rgba_unmultiplied(24, 144, 255, 13);
+    let red_grid = Color32::from_rgba_unmultiplied(229, 25, 55, 13);
     let step = 44.0;
+    let mid_x = rect.center().x;
 
     let mut x = rect.left() + step;
     while x < rect.right() {
-        painter.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], grid_stroke);
+        let stroke = Stroke::new(1.0_f32, if x < mid_x { blue_grid } else { red_grid });
+        painter.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], stroke);
         x += step;
     }
     let mut y = rect.top() + step;
     while y < rect.bottom() {
-        painter.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], grid_stroke);
+        painter.line_segment(
+            [Pos2::new(rect.left(), y), Pos2::new(mid_x, y)],
+            Stroke::new(1.0_f32, blue_grid),
+        );
+        painter.line_segment(
+            [Pos2::new(mid_x, y), Pos2::new(rect.right(), y)],
+            Stroke::new(1.0_f32, red_grid),
+        );
         y += step;
     }
 
     let c = rect.center();
 
-    // Subtle central targeting ring & cross ticks
-    let ring_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 216, 255, 34));
-    painter.circle_stroke(c - Vec2::new(0.0, 28.0), 46.0, ring_stroke);
+    // Classic MLG hitmarker-inspired diagonal ticks & split ring framing the wordmark
+    let ring_c = c + Vec2::new(0.0, 4.0);
     painter.circle_stroke(
-        c - Vec2::new(0.0, 28.0),
-        62.0,
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(166, 110, 255, 22)),
+        ring_c,
+        118.0,
+        Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(24, 144, 255, 42)),
     );
+    painter.circle_stroke(
+        ring_c,
+        134.0,
+        Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(229, 25, 55, 36)),
+    );
+    let hm_stroke = Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 44));
+    for (dx, dy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        painter.line_segment(
+            [
+                ring_c + Vec2::new(dx * 100.0, dy * 100.0),
+                ring_c + Vec2::new(dx * 114.0, dy * 114.0),
+            ],
+            hm_stroke,
+        );
+    }
 
     // Core wordmark
     painter.text(
         c - Vec2::new(0.0, 28.0),
         Align2::CENTER_CENTER,
         "CLIPATRON9000",
-        FontId::monospace(23.0),
-        CYAN_BRIGHT,
+        FontId::monospace(24.0),
+        Color32::WHITE,
     );
     painter.text(
         c - Vec2::new(0.0, 2.0),
         Align2::CENTER_CENTER,
         "No Video Loaded",
         FontId::proportional(14.0),
-        TEXT_PRIMARY,
+        CYAN_BRIGHT,
     );
     painter.text(
         c + Vec2::new(0.0, 24.0),
@@ -332,7 +360,47 @@ pub fn paint_standby_hud(painter: &egui::Painter, rect: Rect) {
     );
 }
 
+/// Embedded PNG bytes of the CLIPATRON9000 application icon.
+pub const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+
+/// Render the embedded app icon inside `rect` (or fall back cleanly if unavailable).
+pub fn paint_app_icon_or_fallback(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    rect: Rect,
+) {
+    let tex_id = egui::Id::new("clipatron_header_app_icon_tex");
+    let maybe_tex: Option<egui::TextureHandle> = ctx.data_mut(|d| d.get_temp(tex_id));
+    let tex = maybe_tex.or_else(|| {
+        let img = image::load_from_memory(APP_ICON_PNG).ok()?.to_rgba8();
+        let size = [img.width() as usize, img.height() as usize];
+        let cimg = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+        let handle = ctx.load_texture("clipatron_brand_icon", cimg, egui::TextureOptions::LINEAR);
+        ctx.data_mut(|d| d.insert_temp(tex_id, handle.clone()));
+        Some(handle)
+    });
+    if let Some(tex) = tex {
+        painter.rect(
+            rect,
+            CornerRadius::same(5),
+            Color32::from_rgb(248, 248, 252),
+            Stroke::new(1.5_f32, CYAN),
+            egui::StrokeKind::Inside,
+        );
+        let inner = rect.shrink(2.0);
+        painter.image(
+            tex.id(),
+            inner,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        paint_wireframe_scissors_icon(painter, rect);
+    }
+}
+
 /// Paint a crisp mini wireframe scissors emblem matching the app icon inside `rect`.
+#[allow(dead_code)]
 pub fn paint_wireframe_scissors_icon(painter: &egui::Painter, rect: Rect) {
     let s = rect.width().min(rect.height());
     let o = rect.center() - Vec2::splat(s * 0.5);

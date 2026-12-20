@@ -17,6 +17,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_one_f64() -> f64 {
+    1.0
+}
+
 fn default_audio_ext() -> String {
     "mp3".to_string()
 }
@@ -27,6 +31,10 @@ pub struct SavedClipSegment {
     pub trim_start_secs: f64,
     pub trim_end_secs: Option<f64>,
     pub still_duration_secs: f64,
+    #[serde(default)]
+    pub freeze_frame_secs: Option<f64>,
+    #[serde(default = "default_one_f64")]
+    pub playback_speed: f64,
     pub audio_track: Option<usize>,
     pub subtitle_track: Option<usize>,
 }
@@ -57,6 +65,14 @@ pub struct SavedOverlay {
     pub audio_pitch_semitones: f32,
     pub playback_speed: f64,
     pub loop_playback: bool,
+    #[serde(default)]
+    pub source_start_secs: f64,
+    #[serde(default)]
+    pub source_end_secs: Option<f64>,
+    #[serde(default)]
+    pub audio_fx: crate::export::AudioFxSettings,
+    #[serde(default)]
+    pub item_effects: Vec<crate::effects::VideoEffect>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +103,10 @@ pub struct ProjectState {
     pub source_audio: SourceAudioSettings,
     #[serde(default)]
     pub speed_regions: Vec<SpeedRegion>,
+    #[serde(default)]
+    pub timeline_markers: Vec<f64>,
+    #[serde(default)]
+    pub output_fps: Option<f64>,
     pub external_audios: Vec<ExternalAudioConfig>,
     pub overlays: Vec<SavedOverlay>,
     pub images_enabled: bool,
@@ -129,6 +149,12 @@ pub struct ProjectState {
 
 pub fn autosave_file_path() -> PathBuf {
     crate::platform::app_config_dir().join("autosave.clipatron.json")
+}
+
+/// Separate persistent snapshot of the most recent session (including cleanly closed sessions
+/// after export), so the top-right `Load Last Autosave` button can always restore it on demand.
+pub fn last_autosave_file_path() -> PathBuf {
+    crate::platform::app_config_dir().join("last_autosave.clipatron.json")
 }
 
 /// Write `ProjectState` atomically via `.tmp` + rename so interrupted saves never corrupt disk state.
@@ -178,6 +204,8 @@ mod tests {
                 still_duration_secs: 3.0,
                 audio_track: Some(0),
                 subtitle_track: None,
+                freeze_frame_secs: None,
+                playback_speed: 1.0,
             }],
             trim_start_secs: 0.5,
             trim_end_secs: 4.5,
@@ -188,7 +216,10 @@ mod tests {
                 end_secs: 2.5,
                 speed: 2.0,
                 enabled: true,
+                main_clip_only: false,
             }],
+            timeline_markers: Vec::new(),
+            output_fps: None,
             external_audios: Vec::new(),
             overlays: Vec::new(),
             images_enabled: true,
