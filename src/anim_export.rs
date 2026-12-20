@@ -1163,7 +1163,23 @@ fn build_ffmpeg_anim_command(
     layers: &PreparedVisualLayers,
 ) -> Result<Command, ExportError> {
     let mut cmd = crate::platform::tool_command("ffmpeg");
-    cmd.args(["-y", "-v", "error", "-nostdin", "-nostats", "-progress", "pipe:1"]);
+    // libwebp_anim buffers all frames until EOF before emitting any muxer packets, so `-progress`
+    // stays silent until 100%. Use `-v info` + `showinfo` on WebP so `run_ffmpeg_with_progress`
+    // streams smooth real-time frame progress!
+    let log_level = if req.format == AnimFormat::WebP {
+        "info"
+    } else {
+        "error"
+    };
+    cmd.args([
+        "-y",
+        "-v",
+        log_level,
+        "-nostdin",
+        "-nostats",
+        "-progress",
+        "pipe:1",
+    ]);
     let (slices, next_in) = attach_anim_source_inputs(&mut cmd, req, clip_duration, fps);
     let (banner_idx, overlay_inputs) = attach_visual_layer_inputs(&mut cmd, next_in, layers);
     let base_graph = build_anim_video_graph(
@@ -1180,11 +1196,14 @@ fn build_ffmpeg_anim_command(
 
     match req.format {
         AnimFormat::WebP => {
-            cmd.args(["-filter_complex", &base_graph, "-map", "[vpre]", "-an"]);
+            let webp_graph = format!("{base_graph};[vpre]showinfo[vwebp]");
+            cmd.args(["-filter_complex", &webp_graph, "-map", "[vwebp]", "-an"]);
             if adv.webp_lossless {
                 // Force BGRA (RGB + alpha) so libwebp_anim performs true bit-exact lossless coding
                 // instead of silently converting through lossy 4:2:0 YUVA chroma subsampling.
                 cmd.args(["-pix_fmt", "bgra"]);
+            } else {
+                cmd.args(["-pix_fmt", "yuva420p"]);
             }
             cmd.args(["-c:v", "libwebp_anim"]);
             cmd.args(["-lossless", if adv.webp_lossless { "1" } else { "0" }]);
@@ -1917,5 +1936,86 @@ mod tests {
                 assert!(pb.starts_with(b"\x89PNG\r\n\x1a\n"));
             }
         }
+    }
+
+    #[test]
+    fn webp_export_reports_live_intermediate_progress_and_valid_output() {
+        let avail = AvailableEncoders::detect();
+        if !AnimFormat::WebP.is_available(&avail) {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_path = dir.path().join("src_webp.mp4");
+        let status = crate::platform::tool_command("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=24:duration=1.5",
+                "-c:v",
+                "mpeg4",
+                "-q:v",
+                "5",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&src_path)
+            .status()
+            .expect("ffmpeg gen");
+        assert!(status.success());
+
+        let info = probe_media(&src_path, None, None, false).expect("probe");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress_vals = Arc::new(std::sync::Mutex::new(Vec::<f32>::new()));
+        let pv_cb = Arc::clone(&progress_vals);
+        let on_evt = move |ev: ExportEvent| {
+            if let ExportEvent::Progress(p) = ev {
+                if let Ok(mut g) = pv_cb.lock() {
+                    g.push(p);
+                }
+            }
+        };
+
+        let out_path = dir.path().join("live_prog.webp");
+        let req = AnimExportRequest {
+            media: info,
+            segments: Vec::new(),
+            output_path: out_path,
+            start_secs: 0.0,
+            end_secs: 1.5,
+            speed: 1.0,
+            format: AnimFormat::WebP,
+            advanced: AnimAdvancedSettings::from_preset(AnimFormat::WebP, QualityPreset::Medium, 20.0),
+            resolution: ResolutionPreset::Original,
+            aspect_ratio: AspectRatioMode::Original,
+            custom_aspect: None,
+            aspect_fit: AspectFitMode::Crop,
+            custom_width: None,
+            custom_height: None,
+            subtitle_track: None,
+            caption: CaptionConfig::default(),
+            overlays: Vec::new(),
+            effects: Vec::new(),
+            speed_regions: Vec::new(),
+            target_size_mb: None,
+            allow_resolution_resize: true,
+        };
+        let (p, sz) =
+            run_anim_export_sync(&req, &avail, &dir.path().join("w_webp"), &cancel, &on_evt)
+                .expect("webp export must succeed");
+        assert!(sz > 200);
+        let bytes = fs::read(&p).expect("read webp");
+        assert!(&bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP");
+
+        let ticks = progress_vals.lock().unwrap();
+        let intermediate = ticks.iter().filter(|&&v| v > 0.01 && v < 0.995).count();
+        assert!(
+            intermediate >= 3,
+            "WebP export must emit smooth live intermediate progress ticks (got {:?})",
+            *ticks
+        );
     }
 }

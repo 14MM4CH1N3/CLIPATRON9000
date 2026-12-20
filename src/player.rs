@@ -118,6 +118,7 @@ impl PlaybackSession {
         clip_bounds: Option<(f64, f64)>,
         playback_base_speed: f64,
         speed_regions: &[SpeedRegion],
+        audio_effects: &[crate::effects::VideoEffect],
         stream_handle: Option<&OutputStreamHandle>,
         effective_volume: f32,
         video_only: bool,
@@ -387,6 +388,10 @@ impl PlaybackSession {
         let has_audio_speed = speed_segs.len() > 1
             || (speed_segs.len() == 1 && (speed_segs[0].2 - 1.0).abs() > 0.001);
 
+        let has_audio_fx = audio_effects
+            .iter()
+            .any(|f| f.enabled && f.kind.affects_audio() && f.end_secs > start_secs + 0.005);
+
         if wants_audio {
             if let Some(handle) = stream_handle {
                 if let Ok(sink) = Sink::try_new(handle) {
@@ -399,6 +404,7 @@ impl PlaybackSession {
                         && src_audio_filters.is_empty()
                         && !has_audio_speed
                         && !any_seg_speed
+                        && !has_audio_fx
                     {
                         if let Some(track_idx) = audio_slices[0].valid_track {
                             a_cmd
@@ -517,53 +523,91 @@ impl PlaybackSession {
                             next_in += 1;
                         }
 
-                        let n_inputs = mix_labels.len();
-                        let pre_speed_label = if n_inputs == 1 {
-                            "[abase]".to_string()
-                        } else {
+                        let any_main_only = speed_regions
+                            .iter()
+                            .any(|r| r.enabled && r.main_clip_only && r.end_secs > r.start_secs + 0.005);
+
+                        let apply_speed_chain =
+                            |fc: &mut Vec<String>, in_lbl: &str, out_lbl: &str, segs: &[(f64, f64, f64)], tag: &str| {
+                                if segs.len() == 1 {
+                                    let at = build_atempo_chain(segs[0].2);
+                                    fc.push(format!("{in_lbl}{at}{out_lbl}"));
+                                } else {
+                                    let n_sp = segs.len();
+                                    let split_labels: Vec<String> =
+                                        (0..n_sp).map(|k| format!("[{tag}s{k}]")).collect();
+                                    fc.push(format!("{in_lbl}asplit={n_sp}{}", split_labels.join("")));
+                                    let mut concat_in = Vec::with_capacity(n_sp);
+                                    for (k, &(sa, sb, spd)) in segs.iter().enumerate() {
+                                        let rel_a = (sa - start_secs).max(0.0);
+                                        let rel_b = (sb - start_secs).max(rel_a + 0.005);
+                                        let mut seg_f = format!(
+                                            "[{tag}s{k}]atrim=start={rel_a:.6}:end={rel_b:.6},asetpts=PTS-STARTPTS"
+                                        );
+                                        if (spd - 1.0).abs() > 0.001 {
+                                            seg_f.push(',');
+                                            seg_f.push_str(&build_atempo_chain(spd));
+                                        }
+                                        let ol = format!("[{tag}o{k}]");
+                                        seg_f.push_str(&ol);
+                                        fc.push(seg_f);
+                                        concat_in.push(ol);
+                                    }
+                                    fc.push(format!(
+                                        "{}concat=n={n_sp}:v=0:a=1{out_lbl}",
+                                        concat_in.join("")
+                                    ));
+                                }
+                            };
+
+                        let mut final_audio_label = if has_audio_speed && any_main_only && mix_labels.len() > 1 {
+                            // Main-clip-only speed: speed up ONLY `[abase]` so external/overlay audios stay 1×!
+                            apply_speed_chain(&mut fc_parts, "[abase]", "[abasespd]", &speed_segs, "amsp");
+                            let mut new_mix = mix_labels.clone();
+                            if let Some(first) = new_mix.first_mut() {
+                                if first == "[abase]" {
+                                    *first = "[abasespd]".to_string();
+                                }
+                            }
+                            let n_inputs = new_mix.len();
                             fc_parts.push(format!(
-                                "{}amix=inputs={n_inputs}:duration=first:dropout_transition=0:normalize=0[amixed]",
-                                mix_labels.join("")
+                                "{}amix=inputs={n_inputs}:duration=first:dropout_transition=0:normalize=0[aout]",
+                                new_mix.join("")
                             ));
-                            "[amixed]".to_string()
+                            "[aout]".to_string()
+                        } else {
+                            let n_inputs = mix_labels.len();
+                            let pre_speed_label = if n_inputs == 1 {
+                                "[abase]".to_string()
+                            } else {
+                                fc_parts.push(format!(
+                                    "{}amix=inputs={n_inputs}:duration=first:dropout_transition=0:normalize=0[amixed]",
+                                    mix_labels.join("")
+                                ));
+                                "[amixed]".to_string()
+                            };
+                            if !has_audio_speed {
+                                pre_speed_label
+                            } else {
+                                apply_speed_chain(&mut fc_parts, &pre_speed_label, "[aout]", &speed_segs, "asp");
+                                "[aout]".to_string()
+                            }
                         };
 
-                        let final_audio_label = if !has_audio_speed {
-                            pre_speed_label
-                        } else if speed_segs.len() == 1 {
-                            let at = build_atempo_chain(speed_segs[0].2);
-                            fc_parts.push(format!("{pre_speed_label}{at}[aout]"));
-                            "[aout]".to_string()
-                        } else {
-                            let n_sp = speed_segs.len();
-                            let split_labels: Vec<String> =
-                                (0..n_sp).map(|k| format!("[asps{k}]")).collect();
-                            fc_parts.push(format!(
-                                "{pre_speed_label}asplit={n_sp}{}",
-                                split_labels.join("")
-                            ));
-                            let mut concat_in = Vec::with_capacity(n_sp);
-                            for (k, &(sa, sb, spd)) in speed_segs.iter().enumerate() {
-                                let rel_a = (sa - start_secs).max(0.0);
-                                let rel_b = (sb - start_secs).max(rel_a + 0.005);
-                                let mut seg_f = format!(
-                                    "[asps{k}]atrim=start={rel_a:.6}:end={rel_b:.6},asetpts=PTS-STARTPTS"
-                                );
-                                if (spd - 1.0).abs() > 0.001 {
-                                    seg_f.push(',');
-                                    seg_f.push_str(&build_atempo_chain(spd));
-                                }
-                                let out_lbl = format!("[aspo{k}]");
-                                seg_f.push_str(&out_lbl);
-                                fc_parts.push(seg_f);
-                                concat_in.push(out_lbl);
+                        if has_audio_fx {
+                            let avg_spd = playback_base_speed.clamp(0.05, 100.0);
+                            if let Some(afx) = crate::effects::compile_effects_audio_filter(
+                                audio_effects,
+                                start_secs,
+                                total_dur.max(start_secs + 0.05),
+                                avg_spd,
+                                &final_audio_label,
+                                "[afxout]",
+                            ) {
+                                fc_parts.push(afx);
+                                final_audio_label = "[afxout]".to_string();
                             }
-                            fc_parts.push(format!(
-                                "{}concat=n={n_sp}:v=0:a=1[aout]",
-                                concat_in.join("")
-                            ));
-                            "[aout]".to_string()
-                        };
+                        }
 
                         a_cmd.args([
                             "-filter_complex",
@@ -960,6 +1004,7 @@ pub struct VideoPlayer {
     clip_bounds: Option<(f64, f64)>,
     playback_base_speed: f64,
     speed_regions: Vec<SpeedRegion>,
+    audio_effects: Vec<crate::effects::VideoEffect>,
     selected_subtitle_track: Option<usize>,
 
     texture: Option<TextureHandle>,
@@ -1022,6 +1067,7 @@ impl VideoPlayer {
             clip_bounds: None,
             playback_base_speed: 1.0,
             speed_regions: Vec::new(),
+            audio_effects: Vec::new(),
             selected_subtitle_track: None,
             texture: None,
             displayed_frame: None,
@@ -1420,6 +1466,31 @@ impl VideoPlayer {
         }
     }
 
+    pub fn set_playback_audio_effects(
+        &mut self,
+        effects: &[crate::effects::VideoEffect],
+        ctx: &egui::Context,
+    ) {
+        let relevant: Vec<crate::effects::VideoEffect> = effects
+            .iter()
+            .filter(|f| f.enabled && f.kind.affects_audio())
+            .cloned()
+            .collect();
+        if self.audio_effects == relevant {
+            return;
+        }
+        self.audio_effects = relevant;
+        if !self.has_media() {
+            return;
+        }
+        if self.playing {
+            let pos = self.current_pos_secs;
+            self.start_playback_at(pos, ctx);
+        } else {
+            self.session_desynced_by_step = true;
+        }
+    }
+
     pub fn set_segment_subtitle_track(
         &mut self,
         seg_idx: usize,
@@ -1576,6 +1647,7 @@ impl VideoPlayer {
                     &[],
                     None,
                     1.0,
+                    &[],
                     &[],
                     None,
                     0.0,
@@ -1742,6 +1814,7 @@ impl VideoPlayer {
             self.clip_bounds,
             self.playback_base_speed,
             &self.speed_regions,
+            &self.audio_effects,
             self.audio_handle.as_ref(),
             self.effective_volume(),
             false,
@@ -2420,6 +2493,7 @@ mod tests {
                 &[],
                 None,
                 1.0,
+                &[],
                 &[],
                 None,
                 0.0,
