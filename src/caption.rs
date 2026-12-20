@@ -29,6 +29,16 @@ const FONT_PRESS_START_2P: &[u8] = include_bytes!("../assets/fonts/PressStart2P-
 const FONT_PERMANENT_MARKER: &[u8] = include_bytes!("../assets/fonts/PermanentMarker-Regular.ttf");
 const FONT_UNIFRAKTUR: &[u8] = include_bytes!("../assets/fonts/UnifrakturMaguntia-Book.ttf");
 const FONT_BUNGEE_SHADE: &[u8] = include_bytes!("../assets/fonts/BungeeShade-Regular.ttf");
+const FONT_HELLS_KITTCHEN: &[u8] = include_bytes!("../assets/fonts/HellsKittchenDevilGod.ttf");
+const FONT_EARWIG_FACTORY: &[u8] = include_bytes!("../assets/fonts/EarwigFactory.otf");
+const FONT_HIT_ME_PUNK: &[u8] = include_bytes!("../assets/fonts/HitMePunk.ttf");
+const FONT_FREAKSHOW: &[u8] = include_bytes!("../assets/fonts/Freakshow.ttf");
+const FONT_GLITCH_GOBLIN: &[u8] = include_bytes!("../assets/fonts/GlitchGoblin.ttf");
+const FONT_FRIGHTMARE: &[u8] = include_bytes!("../assets/fonts/Frightmare.otf");
+const FONT_CYBERWAVE_2000: &[u8] = include_bytes!("../assets/fonts/Cyberwave2000.otf");
+const FONT_KRAMERIZED: &[u8] = include_bytes!("../assets/fonts/Kramerized.otf");
+const FONT_MANGO_SCRIBBLE: &[u8] = include_bytes!("../assets/fonts/MangoScribble.otf");
+const FONT_FACON: &[u8] = include_bytes!("../assets/fonts/Facon.ttf");
 const FONT_OPENMOJI_BLACK: &[u8] = include_bytes!("../assets/fonts/OpenMoji-black-glyf.ttf");
 const NOTO_3D_EMOJI_PACK: &[u8] = include_bytes!("../assets/fonts/noto-3d-emoji.pack");
 
@@ -427,15 +437,35 @@ pub enum BuiltinFont {
     PermanentMarker,
     Unifraktur,
     BungeeShade,
+    HellsKittchen,
+    EarwigFactory,
+    HitMePunk,
+    Freakshow,
+    GlitchGoblin,
+    Frightmare,
+    Cyberwave2000,
+    Kramerized,
+    MangoScribble,
+    Facon,
 }
 
 impl BuiltinFont {
-    pub const ALL: [BuiltinFont; 14] = [
+    pub const ALL: [BuiltinFont; 24] = [
         BuiltinFont::CondensedBold,
         BuiltinFont::ImpactBlack,
         BuiltinFont::ModernBold,
         BuiltinFont::ClassicSerif,
         BuiltinFont::Bangers,
+        BuiltinFont::HellsKittchen,
+        BuiltinFont::EarwigFactory,
+        BuiltinFont::HitMePunk,
+        BuiltinFont::Freakshow,
+        BuiltinFont::GlitchGoblin,
+        BuiltinFont::Frightmare,
+        BuiltinFont::Cyberwave2000,
+        BuiltinFont::Kramerized,
+        BuiltinFont::MangoScribble,
+        BuiltinFont::Facon,
         BuiltinFont::Creepster,
         BuiltinFont::RubikGlitch,
         BuiltinFont::Nosifer,
@@ -454,6 +484,16 @@ impl BuiltinFont {
             BuiltinFont::ModernBold => "Modern Sans Bold (Built-in)",
             BuiltinFont::ClassicSerif => "Classic Serif Bold (Built-in)",
             BuiltinFont::Bangers => "Bangers Comic (Built-in)",
+            BuiltinFont::HellsKittchen => "Hells Kittchen Devil God",
+            BuiltinFont::EarwigFactory => "Earwig Factory (Ransom)",
+            BuiltinFont::HitMePunk => "Hit Me, Punk! (Ransom)",
+            BuiltinFont::Freakshow => "Freakshow (Chaos)",
+            BuiltinFont::GlitchGoblin => "Glitch Goblin (Glitch)",
+            BuiltinFont::Frightmare => "Frightmare (Melting)",
+            BuiltinFont::Cyberwave2000 => "Cyberwave 2000 (Glitch)",
+            BuiltinFont::Kramerized => "Kramerized (Cartoon)",
+            BuiltinFont::MangoScribble => "Mango Scribble (Unhinged)",
+            BuiltinFont::Facon => "Facon (MLG Sliced)",
             BuiltinFont::Creepster => "Creepster Horror (Built-in)",
             BuiltinFont::RubikGlitch => "Rubik Glitch (Built-in)",
             BuiltinFont::Nosifer => "Nosifer Dripping (Built-in)",
@@ -473,6 +513,16 @@ impl BuiltinFont {
             BuiltinFont::ModernBold => FONT_MODERN_BOLD,
             BuiltinFont::ClassicSerif => FONT_CLASSIC_SERIF,
             BuiltinFont::Bangers => FONT_BANGERS,
+            BuiltinFont::HellsKittchen => FONT_HELLS_KITTCHEN,
+            BuiltinFont::EarwigFactory => FONT_EARWIG_FACTORY,
+            BuiltinFont::HitMePunk => FONT_HIT_ME_PUNK,
+            BuiltinFont::Freakshow => FONT_FREAKSHOW,
+            BuiltinFont::GlitchGoblin => FONT_GLITCH_GOBLIN,
+            BuiltinFont::Frightmare => FONT_FRIGHTMARE,
+            BuiltinFont::Cyberwave2000 => FONT_CYBERWAVE_2000,
+            BuiltinFont::Kramerized => FONT_KRAMERIZED,
+            BuiltinFont::MangoScribble => FONT_MANGO_SCRIBBLE,
+            BuiltinFont::Facon => FONT_FACON,
             BuiltinFont::Creepster => FONT_CREEPSTER,
             BuiltinFont::RubikGlitch => FONT_RUBIK_GLITCH,
             BuiltinFont::Nosifer => FONT_NOSIFER,
@@ -4758,14 +4808,20 @@ mod tests {
 
     #[test]
     fn v2_wild_fonts_emoji_styles_banner_positions_and_outline_emojis() {
-        // Every embedded wild display font must parse cleanly with FontVec
-        assert_eq!(BuiltinFont::ALL.len(), 14);
+        // Every embedded built-in font must parse cleanly with FontVec and render Latin outlines
+        assert_eq!(BuiltinFont::ALL.len(), 24);
         for bf in BuiltinFont::ALL {
-            assert!(
-                FontVec::try_from_vec(bf.bytes().to_vec()).is_ok(),
-                "Failed to load built-in font {}",
-                bf.label()
-            );
+            let fv = FontVec::try_from_vec(bf.bytes().to_vec()).unwrap_or_else(|e| {
+                panic!("Failed to load built-in font {}: {e}", bf.label())
+            });
+            for ch in ['A', 'E', 'S'] {
+                let gid = fv.glyph_id(ch);
+                assert!(
+                    gid != GlyphId(0) && fv.outline_glyph(gid.with_scale(28.0)).is_some(),
+                    "Built-in font {} failed to resolve outline for '{ch}'",
+                    bf.label()
+                );
+            }
         }
 
         // OpenMoji black-ink vector font must load cleanly

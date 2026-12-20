@@ -2,54 +2,46 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, Stroke, Vec2,
 };
 
-// Core 2010s MLG Pro Circuit Brushed-Steel / Red / Blue broadcast palette
-pub const BG_VOID: Color32 = Color32::from_rgb(7, 9, 13);
-pub const BG_PANEL: Color32 = Color32::from_rgb(21, 26, 36);
-pub const BG_WELL: Color32 = Color32::from_rgb(11, 14, 20);
-pub const BG_MONITOR: Color32 = Color32::from_rgb(4, 6, 10);
-pub const BG_BTN_IDLE: Color32 = Color32::from_rgb(32, 40, 56);
+// The Matrix (1999) P31 CRT Green Phosphor Operator Terminal palette
+pub const BG_VOID: Color32 = Color32::from_rgb(3, 7, 4);
+pub const BG_PANEL: Color32 = Color32::from_rgb(7, 14, 9);
+pub const BG_WELL: Color32 = Color32::from_rgb(4, 10, 6);
+pub const BG_MONITOR: Color32 = Color32::from_rgb(2, 5, 3);
+pub const BG_BTN_IDLE: Color32 = Color32::from_rgb(10, 22, 13);
 
-pub const BORDER_DECK: Color32 = Color32::from_rgb(74, 90, 118);
-pub const BORDER_WELL: Color32 = Color32::from_rgb(46, 58, 82);
+pub const BORDER_DECK: Color32 = Color32::from_rgb(22, 68, 34);
+pub const BORDER_WELL: Color32 = Color32::from_rgb(14, 46, 22);
 
-// Machined Chrome / Bevel accents (2010s Aero/esports steel)
-pub const CHROME_HI: Color32 = Color32::from_rgb(176, 196, 224);
-pub const CHROME_MID: Color32 = Color32::from_rgb(104, 120, 148);
-pub const CHROME_LO: Color32 = Color32::from_rgb(5, 7, 11);
+// Primary Matrix phosphor green (#00E844) & leading white-green highlight
+pub const CYAN: Color32 = Color32::from_rgb(0, 232, 68);
+pub const CYAN_BRIGHT: Color32 = Color32::from_rgb(176, 255, 196);
+pub const CYAN_FILL: Color32 = Color32::from_rgb(8, 72, 24);
+pub const CYAN_DIM_BG: Color32 = Color32::from_rgb(6, 30, 12);
 
-// Team Blue (primary MLG broadcast accent)
-pub const CYAN: Color32 = Color32::from_rgb(24, 144, 255);
-pub const CYAN_BRIGHT: Color32 = Color32::from_rgb(122, 198, 255);
-pub const CYAN_FILL: Color32 = Color32::from_rgb(0, 88, 184);
-pub const CYAN_DIM_BG: Color32 = Color32::from_rgb(11, 36, 68);
-pub const MLG_BLUE_DARK: Color32 = Color32::from_rgb(0, 62, 138);
+// Secondary cohesive deep jade-phosphor accent
+pub const VIOLET: Color32 = Color32::from_rgb(0, 196, 118);
+pub const VIOLET_DIM_BG: Color32 = Color32::from_rgb(6, 34, 20);
 
-// Team Red (secondary MLG broadcast accent)
-pub const VIOLET: Color32 = Color32::from_rgb(229, 25, 55);
-pub const VIOLET_DIM_BG: Color32 = Color32::from_rgb(64, 12, 22);
-pub const MLG_RED_DARK: Color32 = Color32::from_rgb(164, 12, 34);
+// Active phosphor green
+pub const EMERALD: Color32 = Color32::from_rgb(0, 255, 85);
+pub const EMERALD_BRIGHT: Color32 = Color32::from_rgb(196, 255, 212);
+pub const EMERALD_FILL: Color32 = Color32::from_rgb(8, 66, 24);
+pub const EMERALD_BTN: Color32 = Color32::from_rgb(12, 124, 46);
 
-// Tactical Green (active/ready accent)
-pub const EMERALD: Color32 = Color32::from_rgb(24, 212, 123);
-pub const EMERALD_BRIGHT: Color32 = Color32::from_rgb(156, 245, 200);
-pub const EMERALD_FILL: Color32 = Color32::from_rgb(12, 66, 40);
-pub const EMERALD_BTN: Color32 = Color32::from_rgb(14, 136, 78);
+// Acid lime-gold phosphor for markers / speed / warnings
+pub const AMBER: Color32 = Color32::from_rgb(184, 255, 64);
 
-// Tournament Gold (markers / warnings / speed / PRO badge)
-pub const AMBER: Color32 = Color32::from_rgb(255, 192, 28);
-
-// Alert Red / Crimson
-pub const CRIMSON: Color32 = Color32::from_rgb(255, 46, 76);
-pub const CRIMSON_FILL: Color32 = Color32::from_rgb(184, 16, 42);
-pub const CRIMSON_BG: Color32 = Color32::from_rgb(54, 13, 21);
+// Alert Red / Crimson (destructive / error states only)
+pub const CRIMSON: Color32 = Color32::from_rgb(255, 68, 88);
+pub const CRIMSON_FILL: Color32 = Color32::from_rgb(148, 22, 42);
+pub const CRIMSON_BG: Color32 = Color32::from_rgb(44, 10, 16);
 pub const CRIMSON_TEXT: Color32 = Color32::from_rgb(255, 190, 200);
 
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(244, 247, 252);
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(174, 188, 212);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(108, 124, 150);
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(218, 255, 226);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(112, 186, 132);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(58, 112, 72);
 
-/// Bold condensed 2010s esports broadcast display typeface.
-pub const FONT_MLG_DISPLAY: &[u8] = include_bytes!("../assets/fonts/NotoSans-CondensedBlack.ttf");
+pub const FONT_DISPLAY: &[u8] = include_bytes!("../assets/fonts/NotoSans-CondensedBlack.ttf");
 
 pub fn mlg_font(size: f32) -> FontId {
     FontId::new(size, egui::FontFamily::Name("mlg_display".into()))
@@ -58,30 +50,32 @@ pub fn mlg_font(size: f32) -> FontId {
 pub fn deck_frame() -> Frame {
     Frame::new()
         .fill(BG_PANEL)
-        .stroke(Stroke::new(1.2_f32, BORDER_DECK))
-        .corner_radius(CornerRadius::ZERO)
+        .stroke(Stroke::new(1.0_f32, BORDER_DECK))
+        .corner_radius(CornerRadius::same(2))
 }
 
 pub fn well_frame() -> Frame {
     Frame::new()
         .fill(BG_WELL)
         .stroke(Stroke::new(1.0_f32, BORDER_WELL))
-        .corner_radius(CornerRadius::ZERO)
+        .corner_radius(CornerRadius::same(2))
         .inner_margin(Margin::same(8))
 }
 
 pub fn telemetry_badge_frame() -> Frame {
     Frame::new()
         .fill(BG_MONITOR)
-        .stroke(Stroke::new(1.2_f32, CHROME_MID))
-        .corner_radius(CornerRadius::ZERO)
+        .stroke(Stroke::new(1.0_f32, BORDER_DECK))
+        .corner_radius(CornerRadius::same(2))
         .inner_margin(Margin::symmetric(8, 4))
 }
 
 pub fn section_heading(title: &str) -> egui::RichText {
     egui::RichText::new(title)
-        .font(mlg_font(12.5))
-        .color(Color32::WHITE)
+        .monospace()
+        .strong()
+        .size(11.5)
+        .color(CYAN)
 }
 
 pub const FONT_NOTO_SANS_BOLD: &[u8] = include_bytes!("../assets/fonts/NotoSans-Bold.ttf");
@@ -144,15 +138,11 @@ pub const MULTILINGUAL_FALLBACK_FONTS: &[(&str, &[u8])] = &[
     ("noto_emoji", FONT_NOTO_EMOJI),
 ];
 
-/// Build egui `FontDefinitions` with full embedded multilingual (Latin-Ext, Cyrillic, Greek,
-/// Vietnamese, CJK, Korean, Arabic, Hebrew, Indic, SE Asian, Georgian, Armenian, Ethiopic),
-/// Unicode Symbol (1 + 2), Math, and Emoji fallback fonts placed right after the primary UI fonts
-/// so neither UI glyphs nor international filenames/text ever render as missing-glyph squares.
 pub fn build_ui_font_definitions() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
         "mlg_display".to_owned(),
-        std::sync::Arc::new(egui::FontData::from_static(FONT_MLG_DISPLAY)),
+        std::sync::Arc::new(egui::FontData::from_static(FONT_DISPLAY)),
     );
     for &(name, bytes) in MULTILINGUAL_FALLBACK_FONTS {
         fonts.font_data.insert(
@@ -175,23 +165,21 @@ pub fn build_ui_font_definitions() -> egui::FontDefinitions {
     if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
         insert_fallbacks(fam);
     }
-    let mut mlg_fam = vec!["mlg_display".to_owned()];
+    let mut disp_fam = vec!["mlg_display".to_owned()];
     for &(name, _) in MULTILINGUAL_FALLBACK_FONTS {
-        mlg_fam.push(name.to_owned());
+        disp_fam.push(name.to_owned());
     }
     fonts
         .families
-        .insert(egui::FontFamily::Name("mlg_display".into()), mlg_fam);
+        .insert(egui::FontFamily::Name("mlg_display".into()), disp_fam);
     fonts
 }
 
-/// Install embedded Unicode Symbol & Emoji fallback fonts into egui so UI glyphs and emojis
-/// never render as empty square boxes on any OS.
 pub fn install_ui_fallback_fonts(ctx: &egui::Context) {
     ctx.set_fonts(build_ui_font_definitions());
 }
 
-/// Apply the CLIPATRON9000 cyber-deck visuals to the egui context.
+/// Apply The Matrix (1999) CRT Operator Terminal visuals to the egui context.
 pub fn apply_futuristic_theme(ctx: &egui::Context) {
     install_ui_fallback_fonts(ctx);
     let mut visuals = egui::Visuals::dark();
@@ -199,55 +187,50 @@ pub fn apply_futuristic_theme(ctx: &egui::Context) {
     visuals.window_fill = BG_PANEL;
     visuals.panel_fill = BG_VOID;
     visuals.faint_bg_color = BG_WELL;
-    visuals.extreme_bg_color = BG_WELL;
-    visuals.code_bg_color = BG_WELL;
+    visuals.extreme_bg_color = BG_MONITOR;
+    visuals.code_bg_color = BG_MONITOR;
 
-    visuals.window_stroke = Stroke::new(1.5_f32, CHROME_MID);
-    visuals.window_corner_radius = CornerRadius::ZERO;
-    visuals.menu_corner_radius = CornerRadius::ZERO;
+    visuals.window_stroke = Stroke::new(1.0_f32, CYAN);
+    visuals.window_corner_radius = CornerRadius::same(2);
+    visuals.menu_corner_radius = CornerRadius::same(2);
 
     visuals.override_text_color = None;
     visuals.hyperlink_color = CYAN_BRIGHT;
     visuals.warn_fg_color = AMBER;
     visuals.error_fg_color = CRIMSON;
 
-    visuals.selection.bg_fill = MLG_BLUE_DARK;
-    visuals.selection.stroke = Stroke::new(1.2_f32, Color32::WHITE);
+    visuals.selection.bg_fill = Color32::from_rgb(10, 86, 30);
+    visuals.selection.stroke = Stroke::new(1.0_f32, CYAN_BRIGHT);
 
-    // Non-interactive surfaces (labels, separators, and base for muted hint/placeholder text)
     visuals.widgets.noninteractive.bg_fill = BG_PANEL;
     visuals.widgets.noninteractive.weak_bg_fill = BG_WELL;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_WELL);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(196, 210, 232));
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::ZERO;
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(148, 224, 168));
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(2);
 
-    // Sharp machined-steel inactive buttons / inputs / sliders
     visuals.widgets.inactive.bg_fill = BG_BTN_IDLE;
     visuals.widgets.inactive.weak_bg_fill = BG_BTN_IDLE;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.2_f32, CHROME_MID);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.1_f32, TEXT_PRIMARY);
-    visuals.widgets.inactive.corner_radius = CornerRadius::ZERO;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_DECK);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(2);
 
-    // Hovered controls get an electric MLG Team Blue rim + brighter steel fill
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(28, 48, 82);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(28, 48, 82);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.4_f32, CYAN_BRIGHT);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.3_f32, Color32::WHITE);
-    visuals.widgets.hovered.corner_radius = CornerRadius::ZERO;
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(14, 42, 20);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(14, 42, 20);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.1_f32, CYAN);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.2_f32, Color32::WHITE);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(2);
 
-    // Active / pressed controls get an MLG Team Red punch with white border
-    visuals.widgets.active.bg_fill = MLG_RED_DARK;
-    visuals.widgets.active.weak_bg_fill = MLG_RED_DARK;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.4_f32, Color32::WHITE);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
-    visuals.widgets.active.corner_radius = CornerRadius::ZERO;
+    visuals.widgets.active.bg_fill = Color32::from_rgb(10, 68, 26);
+    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(10, 68, 26);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.2_f32, CYAN_BRIGHT);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.4_f32, Color32::WHITE);
+    visuals.widgets.active.corner_radius = CornerRadius::same(2);
 
-    // Open combo boxes / popups
-    visuals.widgets.open.bg_fill = Color32::from_rgb(18, 34, 62);
-    visuals.widgets.open.weak_bg_fill = Color32::from_rgb(18, 34, 62);
-    visuals.widgets.open.bg_stroke = Stroke::new(1.3_f32, CYAN);
-    visuals.widgets.open.fg_stroke = Stroke::new(1.2_f32, Color32::WHITE);
-    visuals.widgets.open.corner_radius = CornerRadius::ZERO;
+    visuals.widgets.open.bg_fill = Color32::from_rgb(10, 34, 16);
+    visuals.widgets.open.weak_bg_fill = Color32::from_rgb(10, 34, 16);
+    visuals.widgets.open.bg_stroke = Stroke::new(1.1_f32, CYAN);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.1_f32, CYAN_BRIGHT);
+    visuals.widgets.open.corner_radius = CornerRadius::same(2);
 
     visuals.slider_trailing_fill = true;
 
@@ -259,622 +242,281 @@ pub fn apply_futuristic_theme(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
-/// Paint subtle 45-degree diagonal brushed-carbon / hazard stripes clipped to `rect`.
-pub fn paint_diagonal_carbon_stripes(
+/// Ultra-subtle horizontal CRT scanlines across `rect`.
+pub fn paint_crt_scanlines(painter: &egui::Painter, rect: Rect, alpha: u8) {
+    let cp = painter.with_clip_rect(rect);
+    let col = Color32::from_rgba_unmultiplied(0, 0, 0, alpha);
+    let stroke = Stroke::new(1.0_f32, col);
+    let mut y = rect.top();
+    while y < rect.bottom() {
+        cp.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], stroke);
+        y += 3.0;
+    }
+}
+
+/// Clean glowing Matrix phosphor line across the top edge of a panel with soft downward bloom.
+pub fn paint_top_glow_line(
     painter: &egui::Painter,
     rect: Rect,
-    step: f32,
-    stroke_w: f32,
-    color: Color32,
+    left_color: Color32,
+    _right_color: Color32,
 ) {
-    let cp = painter.with_clip_rect(rect);
-    let h = rect.height().max(1.0);
-    let stroke = Stroke::new(stroke_w, color);
-    let mut x = rect.left() - h;
-    while x < rect.right() + h {
-        cp.line_segment(
-            [Pos2::new(x, rect.bottom()), Pos2::new(x + h, rect.top())],
-            stroke,
-        );
-        x += step.max(4.0);
-    }
-}
-
-/// Paint classic 2010s Aero/esports glossy upper-half specular sheen + bright top chrome bevel
-/// and dark bottom shadow bevel across `rect`.
-pub fn paint_gloss_sheen(painter: &egui::Painter, rect: Rect, alpha: u8) {
-    let sheen_h = (rect.height() * 0.44).max(2.0);
-    let sheen_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), sheen_h));
+    let y = rect.top() + 1.0;
+    // Soft phosphor bloom band
     painter.rect_filled(
-        sheen_rect,
+        Rect::from_min_size(rect.min, Vec2::new(rect.width(), 5.0)),
         CornerRadius::ZERO,
-        Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
+        Color32::from_rgba_unmultiplied(left_color.r(), left_color.g(), left_color.b(), 26),
     );
-    // Top specular chrome bevel
+    // Razor-sharp glowing hairline
     painter.line_segment(
-        [
-            Pos2::new(rect.left() + 1.0, rect.top() + 0.5),
-            Pos2::new(rect.right() - 1.0, rect.top() + 0.5),
-        ],
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(CHROME_HI.r(), CHROME_HI.g(), CHROME_HI.b(), 150)),
-    );
-    // Bottom recessed shadow bevel
-    painter.line_segment(
-        [
-            Pos2::new(rect.left() + 1.0, rect.bottom() - 0.5),
-            Pos2::new(rect.right() - 1.0, rect.bottom() - 0.5),
-        ],
-        Stroke::new(1.2_f32, CHROME_LO),
+        [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+        Stroke::new(1.5_f32, left_color),
     );
 }
 
-/// Draw slanted 2010s MLG broadcast chevrons (`///`).
-pub fn paint_mlg_slashes(
-    painter: &egui::Painter,
-    origin_left: f32,
-    top: f32,
-    height: f32,
-    count: usize,
-    slant: f32,
-    width: f32,
-    gap: f32,
-    color: Color32,
-) {
-    let mut x = origin_left;
-    for _ in 0..count {
-        let pts = vec![
-            Pos2::new(x + slant, top),
-            Pos2::new(x + slant + width, top),
-            Pos2::new(x + width, top + height),
-            Pos2::new(x, top + height),
-        ];
-        painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
-        x += width + gap;
-    }
-}
-
-/// Paint the unmistakable 2010s MLG Pro Circuit Top Scoreboard Banner behind the header bar:
-/// diagonal carbon hatch, angled Team Blue left wing, metallic steel center bay, angled Team Red
-/// right wing, crisp slanted white broadcast slashes, glossy sheen, and machined chrome bevel.
-pub fn paint_mlg_scoreboard_header(painter: &egui::Painter, rect: Rect) {
+/// Sleek Matrix CRT operator header bar.
+pub fn paint_matrix_header_bar(painter: &egui::Painter, rect: Rect) {
     let cp = painter.with_clip_rect(rect);
-    let w = rect.width().max(1.0);
-    let h = rect.height().max(1.0);
-    let slant = (h * 0.34).clamp(14.0, 28.0);
+    cp.rect_filled(rect, CornerRadius::same(2), BG_PANEL);
+    paint_crt_scanlines(&cp, rect, 18);
 
-    // Base dark steel plate + carbon fiber hatch
-    cp.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(16, 20, 29));
-    paint_diagonal_carbon_stripes(
-        &cp,
-        rect,
-        12.0,
-        2.0,
-        Color32::from_rgba_unmultiplied(255, 255, 255, 7),
+    // Subtle terminal coordinate watermark on the right background
+    cp.text(
+        Pos2::new(rect.right() - 16.0, rect.top() + 10.0),
+        Align2::RIGHT_TOP,
+        "SYS::OP-01",
+        FontId::monospace(9.0),
+        Color32::from_rgba_unmultiplied(0, 232, 68, 42),
     );
 
-    // Left angled Team Blue wing
-    let blue_end_top = rect.left() + (w * 0.25).max(195.0);
-    let blue_pts = vec![
-        rect.left_top(),
-        Pos2::new(blue_end_top + slant, rect.top()),
-        Pos2::new(blue_end_top, rect.bottom()),
-        rect.left_bottom(),
-    ];
-    cp.add(egui::Shape::convex_polygon(
-        blue_pts,
-        Color32::from_rgba_unmultiplied(0, 74, 158, 175),
-        Stroke::NONE,
-    ));
-
-    // Right angled Team Red wing
-    let red_start_top = rect.right() - (w * 0.23).max(205.0);
-    let red_pts = vec![
-        Pos2::new(red_start_top, rect.top()),
-        rect.right_top(),
-        rect.right_bottom(),
-        Pos2::new(red_start_top - slant, rect.bottom()),
-    ];
-    cp.add(egui::Shape::convex_polygon(
-        red_pts,
-        Color32::from_rgba_unmultiplied(166, 14, 38, 170),
-        Stroke::NONE,
-    ));
-
-    // Slanted white/chrome `///` broadcast divider slashes flanking the center bay
-    paint_mlg_slashes(
-        &cp,
-        blue_end_top + 4.0,
-        rect.top(),
-        h,
-        3,
-        slant,
-        5.0,
-        5.0,
-        Color32::from_rgba_unmultiplied(230, 240, 255, 115),
-    );
-    paint_mlg_slashes(
-        &cp,
-        red_start_top - slant - 28.0,
-        rect.top(),
-        h,
-        3,
-        slant,
-        5.0,
-        5.0,
-        Color32::from_rgba_unmultiplied(230, 240, 255, 115),
-    );
-
-    // Classic 2010s glossy top-half reflection + chrome bevel
-    paint_gloss_sheen(&cp, rect, 18);
-
-    // Outer metallic frame
     cp.rect_stroke(
         rect,
-        CornerRadius::ZERO,
-        Stroke::new(1.5_f32, CHROME_MID),
-        egui::StrokeKind::Inside,
-    );
-    paint_top_glow_line(&cp, rect, CYAN, VIOLET);
-}
-
-/// Chunky recessed metallic 2010s MLG broadcast section ribbon with an angled Team Blue/Red tab.
-pub fn paint_mlg_section_banner(ui: &mut egui::Ui, title: &str, accent: Color32) {
-    let w = ui.available_width().max(100.0);
-    let h = 21.0_f32;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::hover());
-    let p = ui.painter().with_clip_rect(rect);
-
-    p.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(13, 17, 25));
-    paint_diagonal_carbon_stripes(
-        &p,
-        rect,
-        10.0,
-        1.5,
-        Color32::from_rgba_unmultiplied(255, 255, 255, 8),
-    );
-    // Slanted colored accent tab on the left
-    let slant = 7.0_f32;
-    p.add(egui::Shape::convex_polygon(
-        vec![
-            rect.left_top(),
-            Pos2::new(rect.left() + 14.0 + slant, rect.top()),
-            Pos2::new(rect.left() + 14.0, rect.bottom()),
-            rect.left_bottom(),
-        ],
-        accent,
-        Stroke::NONE,
-    ));
-    paint_mlg_slashes(
-        &p,
-        rect.left() + 19.0,
-        rect.top(),
-        h,
-        2,
-        slant,
-        2.5,
-        2.5,
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 170),
-    );
-    paint_gloss_sheen(&p, rect, 16);
-    p.rect_stroke(
-        rect,
-        CornerRadius::ZERO,
+        CornerRadius::same(2),
         Stroke::new(1.0_f32, BORDER_DECK),
         egui::StrokeKind::Inside,
     );
-    p.line_segment(
-        [
-            Pos2::new(rect.left(), rect.bottom() - 1.0),
-            Pos2::new(rect.right(), rect.bottom() - 1.0),
-        ],
-        Stroke::new(1.6_f32, accent),
-    );
-    p.text(
-        Pos2::new(rect.left() + 38.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        title,
-        mlg_font(12.0),
-        Color32::WHITE,
-    );
+    paint_top_glow_line(&cp, rect, CYAN, CYAN);
 }
 
-/// Paint the bottom broadcast lower-third ticker channel with angled Blue/Red wings.
-pub fn paint_mlg_ticker_bar(painter: &egui::Painter, rect: Rect) {
-    let cp = painter.with_clip_rect(rect);
-    let h = rect.height().max(1.0);
-    let slant = (h * 0.42).clamp(8.0, 14.0);
+/// Minimal Matrix terminal section header: vertical phosphor cursor bar + uppercase mono title + rule.
+pub fn paint_matrix_section_header(ui: &mut egui::Ui, title: &str, accent: Color32) {
+    let w = ui.available_width().max(80.0);
+    let h = 20.0_f32;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::hover());
+    let p = ui.painter().with_clip_rect(rect);
 
-    cp.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(13, 17, 25));
-    paint_diagonal_carbon_stripes(
-        &cp,
-        rect,
-        12.0,
-        1.5,
-        Color32::from_rgba_unmultiplied(255, 255, 255, 6),
+    // Glowing vertical phosphor cursor bar
+    p.rect_filled(
+        Rect::from_min_size(Pos2::new(rect.left(), rect.top() + 3.0), Vec2::new(3.0, h - 6.0)),
+        CornerRadius::ZERO,
+        accent,
     );
-    // Left Team Blue angled live-tag wing
-    cp.add(egui::Shape::convex_polygon(
-        vec![
-            rect.left_top(),
-            Pos2::new(rect.left() + 10.0 + slant, rect.top()),
-            Pos2::new(rect.left() + 10.0, rect.bottom()),
-            rect.left_bottom(),
-        ],
-        CYAN,
-        Stroke::NONE,
-    ));
-    // Right Team Red angled slashes
-    paint_mlg_slashes(
-        &cp,
-        rect.right() - 28.0,
-        rect.top(),
-        h,
-        3,
-        slant,
-        4.0,
-        3.5,
-        Color32::from_rgba_unmultiplied(VIOLET.r(), VIOLET.g(), VIOLET.b(), 190),
+    let galley = p.layout_no_wrap(title.to_string(), FontId::monospace(11.5), CYAN_BRIGHT);
+    let text_w = galley.size().x;
+    p.galley(
+        Pos2::new(rect.left() + 9.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        CYAN_BRIGHT,
     );
-    paint_gloss_sheen(&cp, rect, 14);
+    let line_x0 = rect.left() + 16.0 + text_w;
+    if line_x0 < rect.right() - 4.0 {
+        p.line_segment(
+            [
+                Pos2::new(line_x0, rect.center().y),
+                Pos2::new(rect.right(), rect.center().y),
+            ],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 88)),
+        );
+    }
+}
+
+/// Sleek Matrix CRT lower status bar.
+pub fn paint_matrix_status_bar(painter: &egui::Painter, rect: Rect) {
+    let cp = painter.with_clip_rect(rect);
+    cp.rect_filled(rect, CornerRadius::same(2), BG_PANEL);
+    paint_crt_scanlines(&cp, rect, 16);
     cp.rect_stroke(
         rect,
-        CornerRadius::ZERO,
-        Stroke::new(1.2_f32, CHROME_MID),
+        CornerRadius::same(2),
+        Stroke::new(1.0_f32, BORDER_DECK),
         egui::StrokeKind::Inside,
     );
 }
 
-/// Draw a heavy 2010s MLG Broadcast Monitor Bezel with Team Blue left armor, Team Red right armor,
-/// chrome inner rim, and slanted `///` accent ticks along top/bottom edges.
-pub fn paint_hud_brackets(painter: &egui::Painter, rect: Rect, arm_len: f32, _color: Color32) {
-    let inset = 2.0;
+/// Razor-sharp glowing Matrix phosphor L-brackets framing the CRT viewport.
+pub fn paint_hud_brackets(painter: &egui::Painter, rect: Rect, arm_len: f32, color: Color32) {
+    let inset = 4.0;
     let r = rect.shrink(inset);
     if r.width() < arm_len * 2.5 || r.height() < arm_len * 2.5 {
         return;
     }
-
-    // Gunmetal outer bezel + chrome inner rim
-    painter.rect_stroke(
-        rect,
-        CornerRadius::ZERO,
-        Stroke::new(2.0_f32, CHROME_MID),
-        egui::StrokeKind::Inside,
-    );
-    painter.rect_stroke(
-        r.shrink(2.0),
-        CornerRadius::ZERO,
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(CHROME_HI.r(), CHROME_HI.g(), CHROME_HI.b(), 100)),
-        egui::StrokeKind::Inside,
-    );
-
-    let blue_stroke = Stroke::new(3.2_f32, CYAN);
-    let red_stroke = Stroke::new(3.2_f32, VIOLET);
-    let white_tick = Stroke::new(1.4_f32, Color32::from_rgba_unmultiplied(245, 248, 255, 210));
-    let arm = arm_len.max(22.0);
-
-    // Team Blue heavy left corners
-    painter.line_segment([r.left_top(), Pos2::new(r.left() + arm, r.top())], blue_stroke);
-    painter.line_segment([r.left_top(), Pos2::new(r.left(), r.top() + arm)], blue_stroke);
-    painter.line_segment([r.left_bottom(), Pos2::new(r.left() + arm, r.bottom())], blue_stroke);
-    painter.line_segment([r.left_bottom(), Pos2::new(r.left(), r.bottom() - arm)], blue_stroke);
-
-    // Team Red heavy right corners
-    painter.line_segment([r.right_top(), Pos2::new(r.right() - arm, r.top())], red_stroke);
-    painter.line_segment([r.right_top(), Pos2::new(r.right(), r.top() + arm)], red_stroke);
-    painter.line_segment([r.right_bottom(), Pos2::new(r.right() - arm, r.bottom())], red_stroke);
-    painter.line_segment([r.right_bottom(), Pos2::new(r.right(), r.bottom() - arm)], red_stroke);
-
-    // Diagonal `///` bezel rivets next to top-left & top-right corners
-    paint_mlg_slashes(
-        painter,
-        r.left() + arm + 8.0,
-        r.top() + 1.0,
-        5.0,
-        3,
-        4.0,
-        4.0,
-        3.0,
-        Color32::from_rgba_unmultiplied(CYAN_BRIGHT.r(), CYAN_BRIGHT.g(), CYAN_BRIGHT.b(), 190),
-    );
-    paint_mlg_slashes(
-        painter,
-        r.right() - arm - 34.0,
-        r.top() + 1.0,
-        5.0,
-        3,
-        4.0,
-        4.0,
-        3.0,
-        Color32::from_rgba_unmultiplied(VIOLET.r(), VIOLET.g(), VIOLET.b(), 190),
-    );
-    // Crisp white inner crosshair ticks at horizontal midpoints
-    let mid_x = r.center().x;
-    painter.line_segment(
-        [Pos2::new(mid_x - 14.0, r.top() + 1.0), Pos2::new(mid_x + 14.0, r.top() + 1.0)],
-        white_tick,
-    );
-    painter.line_segment(
-        [Pos2::new(mid_x - 14.0, r.bottom() - 1.0), Pos2::new(mid_x + 14.0, r.bottom() - 1.0)],
-        white_tick,
-    );
+    let stroke = Stroke::new(1.8_f32, color);
+    painter.line_segment([r.left_top(), Pos2::new(r.left() + arm_len, r.top())], stroke);
+    painter.line_segment([r.left_top(), Pos2::new(r.left(), r.top() + arm_len)], stroke);
+    painter.line_segment([r.right_top(), Pos2::new(r.right() - arm_len, r.top())], stroke);
+    painter.line_segment([r.right_top(), Pos2::new(r.right(), r.top() + arm_len)], stroke);
+    painter.line_segment([r.left_bottom(), Pos2::new(r.left() + arm_len, r.bottom())], stroke);
+    painter.line_segment([r.left_bottom(), Pos2::new(r.left(), r.bottom() - arm_len)], stroke);
+    painter.line_segment([r.right_bottom(), Pos2::new(r.right() - arm_len, r.bottom())], stroke);
+    painter.line_segment([r.right_bottom(), Pos2::new(r.right(), r.bottom() - arm_len)], stroke);
 }
 
-/// Full 2010s MLG Pro Circuit panel chrome: metallic bevel top/bottom edge, split Team Blue /
-/// slanted white center slash / Team Red lightbar, and corner rivet ticks.
-pub fn paint_top_glow_line(painter: &egui::Painter, rect: Rect, left_color: Color32, right_color: Color32) {
-    let y = rect.top() + 2.0;
-    let mid_x = rect.left() + rect.width() * 0.5;
-    let slant = 6.0_f32;
+const MATRIX_GLYPHS: &[char] = &[
+    'ア', 'イ', 'ウ', 'エ', 'オ', 'カ', 'キ', 'ク', 'ケ', 'コ', 'サ', 'シ', 'ス', 'セ', 'ソ', 'タ',
+    'チ', 'ツ', 'テ', 'ト', 'ナ', 'ニ', 'ヌ', 'ネ', 'ノ', 'ハ', 'ヒ', 'フ', 'ヘ', 'ホ', 'マ', 'ミ',
+    'ム', 'メ', 'モ', 'ヤ', 'ユ', 'ヨ', 'ラ', 'リ', 'ル', 'レ', 'ロ', 'ワ', 'ン', '0', '1', '2',
+    '3', '4', '5', '6', '7', '8', '9', ':', '<', '>', '+', '*', '=',
+];
 
-    // Split Team Blue / Team Red 4px broadcast top bar with slanted white divider
-    painter.add(egui::Shape::convex_polygon(
-        vec![
-            Pos2::new(rect.left(), rect.top()),
-            Pos2::new(mid_x - 3.0 + slant * 0.5, rect.top()),
-            Pos2::new(mid_x - 3.0 - slant * 0.5, rect.top() + 4.0),
-            Pos2::new(rect.left(), rect.top() + 4.0),
-        ],
-        left_color,
-        Stroke::NONE,
-    ));
-    painter.add(egui::Shape::convex_polygon(
-        vec![
-            Pos2::new(mid_x - 2.0 + slant * 0.5, rect.top()),
-            Pos2::new(mid_x + 4.0 + slant * 0.5, rect.top()),
-            Pos2::new(mid_x + 4.0 - slant * 0.5, rect.top() + 4.0),
-            Pos2::new(mid_x - 2.0 - slant * 0.5, rect.top() + 4.0),
-        ],
-        Color32::from_rgba_unmultiplied(244, 248, 255, 220),
-        Stroke::NONE,
-    ));
-    painter.add(egui::Shape::convex_polygon(
-        vec![
-            Pos2::new(mid_x + 5.0 + slant * 0.5, rect.top()),
-            Pos2::new(rect.right(), rect.top()),
-            Pos2::new(rect.right(), rect.top() + 4.0),
-            Pos2::new(mid_x + 5.0 - slant * 0.5, rect.top() + 4.0),
-        ],
-        right_color,
-        Stroke::NONE,
-    ));
-
-    // Machined metallic bottom shadow bevel
-    let _ = y;
-    painter.line_segment(
-        [
-            Pos2::new(rect.left(), rect.bottom() - 0.5),
-            Pos2::new(rect.right(), rect.bottom() - 0.5),
-        ],
-        Stroke::new(1.5_f32, CHROME_LO),
-    );
+fn hash_u32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^ (x >> 16)
 }
 
-/// Paint an unmistakable 2010s MLG Pro Circuit standby screen inside the monitor viewport:
-/// diagonal carbon hatch, split Team Blue / Team Red grid, bold geometric Split Shield emblem
-/// with white CoD hitmarker ticks, and a glossy beveled metallic broadcast placard.
-pub fn paint_standby_hud(painter: &egui::Painter, rect: Rect) {
+/// Live animated *The Matrix* (1999) falling Katakana & digit digital rain inside the viewport,
+/// overlaid with subtle CRT scanlines and a crisp dark Operator Terminal card.
+pub fn paint_standby_hud(painter: &egui::Painter, rect: Rect, time_secs: f64) {
     let cp = painter.with_clip_rect(rect);
-    let mid_x = rect.center().x;
+    cp.rect_filled(rect, CornerRadius::ZERO, BG_MONITOR);
 
-    // 1) Carbon-fiber diagonal hatch across dark monitor surface
-    paint_diagonal_carbon_stripes(
-        &cp,
-        rect,
-        16.0,
-        2.0,
-        Color32::from_rgba_unmultiplied(255, 255, 255, 6),
-    );
+    let col_step = 20.0_f32;
+    let row_step = 18.0_f32;
+    let n_cols = ((rect.width() / col_step).ceil() as usize).max(1);
+    let n_rows = ((rect.height() / row_step).ceil() as usize).max(1);
+    let total_span = (n_rows as f32) + 22.0;
 
-    // 2) Subtle split Team Blue (left) / Team Red (right) arena floor wash
-    let left_rect = Rect::from_min_max(rect.min, Pos2::new(mid_x, rect.bottom()));
-    let right_rect = Rect::from_min_max(Pos2::new(mid_x, rect.top()), rect.max);
-    cp.rect_filled(
-        left_rect,
-        CornerRadius::ZERO,
-        Color32::from_rgba_unmultiplied(0, 72, 160, 16),
-    );
-    cp.rect_filled(
-        right_rect,
-        CornerRadius::ZERO,
-        Color32::from_rgba_unmultiplied(180, 14, 38, 16),
-    );
+    let glyph_font = FontId::monospace(14.5);
+    let glyph_count = MATRIX_GLYPHS.len() as u32;
 
-    // 3) Tactical broadcast grid lines
-    let blue_grid = Color32::from_rgba_unmultiplied(24, 144, 255, 22);
-    let red_grid = Color32::from_rgba_unmultiplied(229, 25, 55, 22);
-    let step = 48.0;
-    let mut x = rect.left() + step;
-    while x < rect.right() {
-        let stroke = Stroke::new(1.0_f32, if x < mid_x { blue_grid } else { red_grid });
-        cp.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], stroke);
-        x += step;
+    for col in 0..n_cols {
+        let seed = hash_u32((col as u32).wrapping_mul(9176).wrapping_add(1337));
+        let speed_rows_per_sec = 4.5 + ((seed & 0xFF) as f32 / 255.0) * 6.5;
+        let phase = (((seed >> 8) & 0xFFFF) as f32 / 65535.0) * total_span;
+        let trail_len = 10 + ((seed >> 24) % 10) as i32;
+
+        // Offset time so even t = 0 shows a lush full waterfall across the whole screen
+        let head_f = ((time_secs as f32 * speed_rows_per_sec) + phase).rem_euclid(total_span);
+        let head_row = head_f.floor() as i32;
+        let x = rect.left() + col as f32 * col_step + col_step * 0.5;
+
+        for k in 0..trail_len {
+            let row = head_row - k;
+            if row < 0 || row >= n_rows as i32 {
+                continue;
+            }
+            let y = rect.top() + row as f32 * row_step + row_step * 0.5;
+            // Flicker characters occasionally while keeping streams legible
+            let tick = ((time_secs * 6.0) as u32).wrapping_add(row as u32);
+            let ch_hash = hash_u32(
+                (col as u32)
+                    .wrapping_mul(73856093)
+                    .wrapping_add((row as u32).wrapping_mul(19349663))
+                    .wrapping_add((tick / 4).wrapping_mul(83492791)),
+            );
+            let ch = MATRIX_GLYPHS[(ch_hash % glyph_count) as usize];
+            let mut s = [0u8; 4];
+            let ch_str = ch.encode_utf8(&mut s);
+
+            if k == 0 {
+                // Bright glowing leading head glyph
+                cp.circle_filled(
+                    Pos2::new(x, y),
+                    8.5,
+                    Color32::from_rgba_unmultiplied(120, 255, 150, 34),
+                );
+                cp.text(
+                    Pos2::new(x, y),
+                    Align2::CENTER_CENTER,
+                    ch_str,
+                    glyph_font.clone(),
+                    Color32::from_rgb(220, 255, 228),
+                );
+            } else {
+                let frac = 1.0 - (k as f32 / trail_len as f32);
+                let g = (42.0 + frac * 213.0).clamp(0.0, 255.0) as u8;
+                let a = (28.0 + frac * 195.0).clamp(0.0, 255.0) as u8;
+                let r_c = (frac * frac * 38.0).clamp(0.0, 255.0) as u8;
+                let b_c = (frac * frac * 48.0).clamp(0.0, 255.0) as u8;
+                cp.text(
+                    Pos2::new(x, y),
+                    Align2::CENTER_CENTER,
+                    ch_str,
+                    glyph_font.clone(),
+                    Color32::from_rgba_unmultiplied(r_c, g, b_c, a),
+                );
+            }
+        }
     }
-    let mut y = rect.top() + step;
-    while y < rect.bottom() {
-        cp.line_segment(
-            [Pos2::new(rect.left(), y), Pos2::new(mid_x, y)],
-            Stroke::new(1.0_f32, blue_grid),
-        );
-        cp.line_segment(
-            [Pos2::new(mid_x, y), Pos2::new(rect.right(), y)],
-            Stroke::new(1.0_f32, red_grid),
-        );
-        y += step;
-    }
 
-    // 4) Iconic diagonal arena speed stripes behind the emblem
+    // Authentic subtle CRT scanlines over the rain
+    paint_crt_scanlines(&cp, rect, 28);
+
+    // Centered Operator Terminal Box
     let c = rect.center();
-    paint_mlg_slashes(
-        &cp,
-        c.x - 280.0,
-        c.y - 170.0,
-        340.0,
-        4,
-        120.0,
-        16.0,
-        14.0,
-        Color32::from_rgba_unmultiplied(24, 144, 255, 16),
-    );
-    paint_mlg_slashes(
-        &cp,
-        c.x + 120.0,
-        c.y - 170.0,
-        340.0,
-        4,
-        120.0,
-        16.0,
-        14.0,
-        Color32::from_rgba_unmultiplied(229, 25, 55, 16),
-    );
+    let card_w = (rect.width() - 64.0).clamp(320.0, 500.0);
+    let card_h = 112.0_f32;
+    let card = Rect::from_center_size(c, Vec2::new(card_w, card_h));
 
-    // 5) Geometric 2010s MLG Pro Circuit Split Shield Emblem
-    let sc = c - Vec2::new(0.0, 62.0);
-    let sw = 54.0_f32;
-    let sh_top = -46.0_f32;
-    let sh_mid = 16.0_f32;
-    let sh_bot = 52.0_f32;
-
-    // Classic white Call of Duty hitmarker X-ticks around the shield
-    let hm_stroke = Stroke::new(3.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 210));
-    for (dx, dy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-        cp.line_segment(
-            [
-                sc + Vec2::new(dx * 58.0, dy * 44.0),
-                sc + Vec2::new(dx * 76.0, dy * 62.0),
-            ],
-            hm_stroke,
-        );
-    }
-
-    // Left Team Blue half-shield
-    cp.add(egui::Shape::convex_polygon(
-        vec![
-            Pos2::new(sc.x - sw, sc.y + sh_top),
-            Pos2::new(sc.x, sc.y + sh_top),
-            Pos2::new(sc.x, sc.y + sh_bot),
-            Pos2::new(sc.x - sw * 0.72, sc.y + sh_mid),
-        ],
-        MLG_BLUE_DARK,
-        Stroke::NONE,
-    ));
-    // Right Team Red half-shield
-    cp.add(egui::Shape::convex_polygon(
-        vec![
-            Pos2::new(sc.x, sc.y + sh_top),
-            Pos2::new(sc.x + sw, sc.y + sh_top),
-            Pos2::new(sc.x + sw * 0.72, sc.y + sh_mid),
-            Pos2::new(sc.x, sc.y + sh_bot),
-        ],
-        MLG_RED_DARK,
-        Stroke::NONE,
-    ));
-    // Glossy upper specular band on shield
-    cp.add(egui::Shape::convex_polygon(
-        vec![
-            Pos2::new(sc.x - sw + 3.0, sc.y + sh_top + 3.0),
-            Pos2::new(sc.x + sw - 3.0, sc.y + sh_top + 3.0),
-            Pos2::new(sc.x + sw * 0.88, sc.y - 6.0),
-            Pos2::new(sc.x - sw * 0.88, sc.y - 6.0),
-        ],
-        Color32::from_rgba_unmultiplied(255, 255, 255, 42),
-        Stroke::NONE,
-    ));
-    // Crisp white/chrome shield outline & center divider
-    let shield_outline = vec![
-        Pos2::new(sc.x - sw, sc.y + sh_top),
-        Pos2::new(sc.x + sw, sc.y + sh_top),
-        Pos2::new(sc.x + sw * 0.72, sc.y + sh_mid),
-        Pos2::new(sc.x, sc.y + sh_bot),
-        Pos2::new(sc.x - sw * 0.72, sc.y + sh_mid),
-    ];
-    cp.add(egui::Shape::closed_line(
-        shield_outline,
-        Stroke::new(2.8_f32, Color32::WHITE),
-    ));
-    cp.line_segment(
-        [Pos2::new(sc.x, sc.y + sh_top), Pos2::new(sc.x, sc.y + sh_bot)],
-        Stroke::new(2.2_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 210)),
+    // Subtle green CRT outer glow
+    cp.rect_stroke(
+        card.expand(2.5),
+        CornerRadius::same(2),
+        Stroke::new(3.0_f32, Color32::from_rgba_unmultiplied(0, 232, 68, 34)),
+        egui::StrokeKind::Outside,
     );
-    // Bold condensed emblem letters inside shield with drop shadow
-    cp.text(
-        sc + Vec2::new(2.0, -2.0),
-        Align2::CENTER_CENTER,
-        "9000",
-        mlg_font(28.0),
-        Color32::from_rgba_unmultiplied(0, 0, 0, 180),
-    );
-    cp.text(
-        sc + Vec2::new(0.0, -4.0),
-        Align2::CENTER_CENTER,
-        "9000",
-        mlg_font(28.0),
-        Color32::WHITE,
-    );
-
-    // 6) Heavy beveled metallic broadcast placard below the shield
-    let card_w = (rect.width() - 64.0).clamp(320.0, 540.0);
-    let card_h = 98.0_f32;
-    let card = Rect::from_center_size(c + Vec2::new(0.0, 56.0), Vec2::new(card_w, card_h));
-
-    // Drop shadow
     cp.rect_filled(
-        card.translate(Vec2::new(4.0, 5.0)),
-        CornerRadius::ZERO,
-        Color32::from_rgba_unmultiplied(0, 0, 0, 160),
-    );
-    cp.rect_filled(card, CornerRadius::ZERO, Color32::from_rgb(17, 22, 31));
-    paint_diagonal_carbon_stripes(
-        &cp,
         card,
-        10.0,
-        1.5,
-        Color32::from_rgba_unmultiplied(255, 255, 255, 7),
+        CornerRadius::same(2),
+        Color32::from_rgba_unmultiplied(3, 9, 5, 232),
     );
-    // Left Team Blue angled slashes + Right Team Red angled slashes on placard edges
-    paint_mlg_slashes(&cp, card.left() + 6.0, card.top() + 4.0, card_h - 8.0, 2, 16.0, 6.0, 5.0, CYAN);
-    paint_mlg_slashes(&cp, card.right() - 40.0, card.top() + 4.0, card_h - 8.0, 2, 16.0, 6.0, 5.0, VIOLET);
-    paint_gloss_sheen(&cp, card, 14);
+    paint_crt_scanlines(&cp, card, 20);
     cp.rect_stroke(
         card,
-        CornerRadius::ZERO,
-        Stroke::new(2.0_f32, CHROME_MID),
+        CornerRadius::same(2),
+        Stroke::new(1.2_f32, CYAN),
         egui::StrokeKind::Inside,
     );
-    paint_top_glow_line(&cp, card, CYAN, VIOLET);
+    paint_top_glow_line(&cp, card, CYAN, CYAN);
 
-    // Placard title with hard drop shadow
+    // Title with subtle phosphor glow shadow
     cp.text(
-        Pos2::new(card.center().x + 2.0, card.top() + 30.0),
+        Pos2::new(card.center().x, card.top() + 34.0),
         Align2::CENTER_CENTER,
-        "CLIPATRON 9000",
-        mlg_font(28.0),
-        Color32::BLACK,
+        "CLIPATRON9000",
+        FontId::monospace(25.0),
+        Color32::from_rgba_unmultiplied(0, 255, 85, 65),
     );
     cp.text(
-        Pos2::new(card.center().x, card.top() + 28.0),
+        Pos2::new(card.center().x, card.top() + 33.0),
         Align2::CENTER_CENTER,
-        "CLIPATRON 9000",
-        mlg_font(28.0),
-        Color32::WHITE,
+        "CLIPATRON9000",
+        FontId::monospace(24.0),
+        Color32::from_rgb(220, 255, 228),
     );
 
-    // Status ribbon inside placard
-    let badge = Rect::from_center_size(Pos2::new(card.center().x, card.top() + 56.0), Vec2::new(152.0, 18.0));
-    cp.rect_filled(badge, CornerRadius::ZERO, MLG_BLUE_DARK);
-    cp.rect_stroke(badge, CornerRadius::ZERO, Stroke::new(1.0_f32, CYAN_BRIGHT), egui::StrokeKind::Inside);
+    // Blinking terminal prompt
+    let cursor = if ((time_secs * 2.0) as u64) % 2 == 0 {
+        "_"
+    } else {
+        " "
+    };
     cp.text(
-        badge.center(),
+        Pos2::new(card.center().x, card.top() + 62.0),
         Align2::CENTER_CENTER,
-        "NO VIDEO LOADED",
-        mlg_font(11.0),
-        Color32::WHITE,
+        format!("> NO VIDEO LOADED{cursor}"),
+        FontId::monospace(13.5),
+        CYAN,
     );
 
     cp.text(
-        Pos2::new(card.center().x, card.bottom() - 15.0),
+        Pos2::new(card.center().x, card.bottom() - 20.0),
         Align2::CENTER_CENTER,
         "Paste a video or GIF URL/path above, click Browse, or drop a file here.",
-        FontId::proportional(12.0),
+        FontId::proportional(11.5),
         TEXT_SECONDARY,
     );
 }
@@ -901,9 +543,9 @@ pub fn paint_app_icon_or_fallback(
     if let Some(tex) = tex {
         painter.rect(
             rect,
-            CornerRadius::same(5),
-            Color32::from_rgb(248, 248, 252),
-            Stroke::new(1.5_f32, CYAN),
+            CornerRadius::same(2),
+            Color32::from_rgb(235, 255, 240),
+            Stroke::new(1.2_f32, CYAN),
             egui::StrokeKind::Inside,
         );
         let inner = rect.shrink(2.0);
@@ -927,7 +569,7 @@ pub fn paint_wireframe_scissors_icon(painter: &egui::Painter, rect: Rect) {
 
     painter.rect(
         rect,
-        CornerRadius::same((s * 0.22).round().max(3.0) as u8),
+        CornerRadius::same(2),
         BG_VOID,
         Stroke::new(1.0_f32, BORDER_DECK),
         egui::StrokeKind::Inside,
@@ -937,16 +579,11 @@ pub fn paint_wireframe_scissors_icon(painter: &egui::Painter, rect: Rect) {
     let wire_hi = Stroke::new((s * 0.068).max(1.25), CYAN_BRIGHT);
     let wire_lo = Stroke::new((s * 0.068).max(1.25), VIOLET);
 
-    // Two open wireframe rings
     let r = s * 0.11;
     painter.circle_stroke(p(0.29, 0.33), r, wire_hi);
     painter.circle_stroke(p(0.29, 0.67), r, wire);
-
-    // Crossing wireframe blades
     painter.line_segment([p(0.37, 0.61), p(0.81, 0.29)], wire);
     painter.line_segment([p(0.37, 0.39), p(0.81, 0.71)], wire_lo);
-
-    // Crisp center pivot ring
     let piv = p(0.52, 0.50);
     painter.circle(
         piv,
@@ -968,6 +605,8 @@ mod tests {
             // UI symbols, arrows, math & emoji
             '←', '→', '↔', '−', '▣', '▲', '▶', '▼', '◀', '♪', '✓', '✗', '✦', '°', '±', '²', '×',
             '–', '—', '•', '…', '∑', '∞', '√', '≠', '🔥', '😂',
+            // Matrix digital rain sample glyphs
+            'ア', 'イ', 'ウ', 'エ', 'オ', 'カ', 'キ', 'ク', 'ケ', 'コ', 'ワ', 'ン',
             // European: Latin-Ext, Vietnamese, Greek, Cyrillic
             'é', 'ñ', 'ü', 'ß', 'Ł', 'ệ', 'Ω', 'π', 'Ж', 'Я',
             // East Asian: Japanese (Hiragana, Katakana, Kanji), Simplified & Traditional Chinese, Korean Hangul

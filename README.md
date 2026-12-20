@@ -7,7 +7,7 @@
 ## Highlights
 
 - **Single zero-dependency binary**: Shipped binaries bundle FFmpeg, FFprobe, yt-dlp (`bundled-ffmpeg` feature), multilingual fallback fonts, wild display fonts, and multiple emoji sets — no runtime installs required.
-- **2010s MLG Pro Circuit Red / Blue Theme**: High-contrast dark broadcast aesthetic with split red/blue accents and custom deal-with-it fedora app icon.
+- **The Matrix (1999) CRT Operator Terminal Theme**: Deep obsidian phosphor-green terminal aesthetic with subtle CRT scanlines, razor-sharp glowing brackets, and live animated falling Katakana digital rain in the idle viewport.
 - **Direct downloads**: Releases ship as direct executables / DMGs / AppImage (`CLIPATRON9000-windows-x86_64.exe`, `.dmg`, Linux ELF / AppImage) — never wrapped in `.zip` files.
 
 ---
@@ -81,10 +81,11 @@ Available in collapsible **Audio Mixing FX** racks on **Source Audio**, **Extern
 - **Freeform Background Box & Glyph Outline Toggle**: Add a tinted padded background box behind freeform text, and toggle **Outline Emojis** OFF to keep emojis clean without heavy outlines around them.
 - **Text Animations**: `Slam Top`, `Slam Bottom`, `Slide Left`, `Slide Right`, `Pop In`, `Typewriter`, and `Bounce` with adjustable duration.
 - **Full-FPS Animated Text Export**: Animated/shaking/transforming text renders via a raw RGBA pipe directly into a lossless FFV1 `.mkv` at your exact target/output FPS (no 24fps or 360-frame cap, no APNG millisecond rounding drift).
-- **14 Built-in Fonts + System Font Scanner**:
+- **24 Built-in Fonts + System Font Scanner**:
   - Core: Condensed Bold, Impact Black, Modern Sans Bold, Classic Serif Bold
-  - Wild Display (SIL OFL / Apache 2.0): **Bangers**, **Creepster**, **Rubik Glitch**, **Nosifer**, **Butcherman**, **Metal Mania**, **Press Start 2P**, **Permanent Marker**, **Unifraktur Maguntia**, **Bungee Shade**
-  - Plus complete multilingual, symbol, and math fallback fonts embedded directly in the binary. *(Note: commercial-licensed fonts like Hells Kittchen Devil God can be loaded locally via the System Fonts picker.)*
+  - Wild Display (OFL / Apache 2.0): **Bangers**, **Creepster**, **Rubik Glitch**, **Nosifer**, **Butcherman**, **Metal Mania**, **Press Start 2P**, **Permanent Marker**, **Unifraktur Maguntia**, **Bungee Shade**
+  - Crazy / Personal-Use Display (from `1001fonts.com`): **Hells Kittchen Devil God**, **Earwig Factory**, **Hit Me, Punk!**, **Freakshow**, **Glitch Goblin**, **Frightmare**, **Cyberwave 2000**, **Kramerized**, **Mango Scribble**, **Facon** *(personal-use fonts credited to their respective authors)*
+  - Plus complete multilingual, symbol, and math fallback fonts embedded directly in the binary.
 - **6 Emoji Styles**: `3D Color` (Google Noto 3D), `Monochrome`, `OpenMoji Sketch` (OpenMoji CC BY-SA 4.0 vector font), `Deep Fried`, `Neon Glitch`, and `Toxic Green`.
 
 ---

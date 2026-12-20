@@ -4586,44 +4586,36 @@ impl ClipatronApp {
                     ui.cursor().min,
                     Vec2::new(ui.available_width(), cached_h),
                 );
-                theme::paint_mlg_scoreboard_header(ui.painter(), bg_rect);
+                theme::paint_matrix_header_bar(ui.painter(), bg_rect);
                 let card_resp = Frame::new()
                     .fill(Color32::TRANSPARENT)
                     .inner_margin(Margin::symmetric(14, 9))
                     .show(ui, |ui| {
-                        // Branded CLIPATRON9000 MLG Pro Circuit broadcast scoreboard header
+                        // Branded CLIPATRON9000 Matrix CRT operator header
                         ui.horizontal(|ui| {
                             let (icon_rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                                ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
                             theme::paint_app_icon_or_fallback(ctx, ui.painter(), icon_rect);
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new("CLIPATRON")
-                                    .font(theme::mlg_font(20.0))
-                                    .color(Color32::WHITE),
+                                    .monospace()
+                                    .strong()
+                                    .size(16.0)
+                                    .color(theme::TEXT_PRIMARY),
                             );
                             Frame::new()
-                                .fill(theme::MLG_RED_DARK)
-                                .stroke(Stroke::new(1.2_f32, Color32::WHITE))
-                                .corner_radius(CornerRadius::ZERO)
-                                .inner_margin(Margin::symmetric(6, 1))
+                                .fill(theme::CYAN_DIM_BG)
+                                .stroke(Stroke::new(1.0_f32, theme::CYAN))
+                                .corner_radius(CornerRadius::same(2))
+                                .inner_margin(Margin::symmetric(5, 1))
                                 .show(ui, |ui| {
                                     ui.label(
                                         RichText::new("9000")
-                                            .font(theme::mlg_font(14.0))
-                                            .color(Color32::WHITE),
-                                    );
-                                });
-                            Frame::new()
-                                .fill(theme::AMBER)
-                                .stroke(Stroke::new(1.0_f32, Color32::BLACK))
-                                .corner_radius(CornerRadius::ZERO)
-                                .inner_margin(Margin::symmetric(4, 1))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new("PRO")
-                                            .font(theme::mlg_font(10.5))
-                                            .color(Color32::BLACK),
+                                            .monospace()
+                                            .strong()
+                                            .size(12.0)
+                                            .color(theme::CYAN_BRIGHT),
                                     );
                                 });
 
@@ -5251,7 +5243,7 @@ impl ClipatronApp {
                             let exporting = self.is_exporting();
 
                             // ---- TRIM RANGE ----
-                            theme::paint_mlg_section_banner(ui, "CLIP RANGE", theme::CYAN);
+                            theme::paint_matrix_section_header(ui, "CLIP RANGE", theme::CYAN);
                             ui.add_space(6.0);
 
                             // Start row
@@ -5588,7 +5580,7 @@ impl ClipatronApp {
 
                             if self.side_tab == SideTab::Export {
                             // ---- EXPORT SETTINGS ----
-                            theme::paint_mlg_section_banner(ui, "EXPORT SETTINGS", theme::VIOLET);
+                            theme::paint_matrix_section_header(ui, "EXPORT SETTINGS", theme::VIOLET);
                             ui.add_space(6.0);
 
                             // Output kind switcher: Video | Animated Image (GIF / WebP / AVIF / APNG)
@@ -9690,7 +9682,7 @@ impl ClipatronApp {
     ) {
         ui.add_enabled_ui(!exporting, |ui| {
             ui.horizontal(|ui| {
-                theme::paint_mlg_section_banner(ui, "TEXT OVERLAY", theme::CYAN);
+                theme::paint_matrix_section_header(ui, "TEXT OVERLAY", theme::CYAN);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let on = self.caption.is_enabled();
                     let toggle_btn = ui.add(
@@ -11458,7 +11450,7 @@ impl ClipatronApp {
                                         clipped.rect_filled(
                                             clip_r,
                                             CornerRadius::same(2),
-                                            Color32::from_rgba_unmultiplied(0, 216, 255, 68),
+                                            Color32::from_rgba_unmultiplied(0, 232, 68, 68),
                                         );
                                         clipped.rect_stroke(
                                             clip_r,
@@ -14245,7 +14237,7 @@ impl ClipatronApp {
                             p.rect_filled(
                                 thumb_r,
                                 CornerRadius::same(3),
-                                Color32::from_rgba_unmultiplied(0, 216, 255, 130),
+                                Color32::from_rgba_unmultiplied(0, 232, 68, 130),
                             );
                         }
 
@@ -14949,7 +14941,7 @@ impl ClipatronApp {
                     ui.cursor().min,
                     Vec2::new(ui.available_width(), cached_th),
                 );
-                theme::paint_mlg_ticker_bar(ui.painter(), ticker_bg_rect);
+                theme::paint_matrix_status_bar(ui.painter(), ticker_bg_rect);
                 let ticker_resp = Frame::new()
                     .fill(Color32::TRANSPARENT)
                     .inner_margin(Margin {
@@ -15030,7 +15022,7 @@ impl ClipatronApp {
                     outer_rect,
                     CornerRadius::ZERO,
                     theme::BG_MONITOR,
-                    Stroke::new(1.5_f32, theme::CHROME_MID),
+                    Stroke::new(1.0_f32, theme::BORDER_DECK),
                     egui::StrokeKind::Inside,
                 );
 
@@ -16257,7 +16249,9 @@ impl ClipatronApp {
                         theme::CYAN,
                     );
                 } else {
-                    theme::paint_standby_hud(&painter, inner_rect);
+                    let rain_t = ctx.input(|i| i.time);
+                    theme::paint_standby_hud(&painter, inner_rect, rain_t);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(55));
                 }
 
                 let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
@@ -16265,7 +16259,7 @@ impl ClipatronApp {
                     painter.rect(
                         outer_rect,
                         CornerRadius::same(6),
-                        Color32::from_rgba_unmultiplied(0, 216, 255, 36),
+                        Color32::from_rgba_unmultiplied(0, 232, 68, 36),
                         Stroke::new(2.0_f32, theme::CYAN),
                         egui::StrokeKind::Inside,
                     );
@@ -18258,7 +18252,7 @@ impl ClipatronApp {
                                 &painter,
                                 avail,
                                 14.0,
-                                Color32::from_rgba_unmultiplied(0, 216, 255, 80),
+                                Color32::from_rgba_unmultiplied(0, 232, 68, 80),
                             );
                             painter.text(
                                 avail.center() - Vec2::new(0.0, 20.0),
@@ -18396,7 +18390,7 @@ impl ClipatronApp {
                                                         (
                                                             fmt_lbl,
                                                             Color32::from_rgba_unmultiplied(
-                                                                0, 216, 255, 28,
+                                                                0, 232, 68, 28,
                                                             ),
                                                             theme::CYAN,
                                                             theme::CYAN_BRIGHT,
@@ -20517,7 +20511,7 @@ impl ClipatronApp {
                                 painter,
                                 avail,
                                 14.0,
-                                Color32::from_rgba_unmultiplied(0, 216, 255, 80),
+                                Color32::from_rgba_unmultiplied(0, 232, 68, 80),
                             );
                             painter.text(
                                 avail.center() - Vec2::new(0.0, 22.0),
