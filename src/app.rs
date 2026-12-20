@@ -738,9 +738,11 @@ pub struct ClipatronApp {
     global_output_dir_dialog_rx: Option<mpsc::Receiver<Option<PathBuf>>>,
     show_output_dir_window: bool,
 
-    // Drop-zone rects for appending clips directly to sequence ("+ Add Clip" & Kdenlive Project Bin)
+    // Drop-zone rects for appending clips ("+ Add Clip" & Project Bin) and inserting at playhead ("Insert Clip")
     add_clip_drop_rects: Vec<egui::Rect>,
     pending_add_clip_drop_rects: Vec<egui::Rect>,
+    insert_clip_drop_rects: Vec<egui::Rect>,
+    pending_insert_clip_drop_rects: Vec<egui::Rect>,
 
     // Kdenlive UI layout state
     kdenlive_left_tab: KdenliveLeftTab,
@@ -1062,6 +1064,8 @@ impl ClipatronApp {
             show_output_dir_window: false,
             add_clip_drop_rects: Vec::new(),
             pending_add_clip_drop_rects: Vec::new(),
+            insert_clip_drop_rects: Vec::new(),
+            pending_insert_clip_drop_rects: Vec::new(),
             kdenlive_left_tab: KdenliveLeftTab::ProjectBin,
             kdenlive_tool: KdenliveTimelineTool::Select,
             combine_items: Vec::new(),
@@ -2344,13 +2348,36 @@ impl ClipatronApp {
         self.persist_global_settings();
     }
 
-    /// Insert a new `MediaInfo` clip at the current playhead (splitting the active segment if needed).
-    fn insert_media_segment_at_playhead(&mut self, info: MediaInfo, ctx: &egui::Context) {
+    /// Insert one or more local videos, GIFs, or images at the current playhead (splitting the
+    /// active segment once and inserting all clips in order).
+    fn insert_local_clip_paths_at_playhead(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
+        let mut probed = Vec::new();
+        let mut errors = Vec::new();
+        for path in paths {
+            if let Some(parent) = path.parent() {
+                self.last_browse_dir = Some(parent.to_path_buf());
+            }
+            match probe_media(&path, None, None, false) {
+                Ok(info) => probed.push(info),
+                Err(err) => errors.push(err),
+            }
+        }
+        if probed.is_empty() {
+            if !errors.is_empty() {
+                self.banner = BannerState::Error(errors.join(" | "));
+            }
+            return;
+        }
+        if self.segments.is_empty() {
+            let paths_only: Vec<PathBuf> = probed.into_iter().map(|i| i.path).collect();
+            self.append_local_clip_paths(paths_only, ctx);
+            return;
+        }
+
+        self.push_undo_now();
         let old_total = sequence_total_duration(&self.segments);
         let global_t = self.player.position_secs().clamp(0.0, old_total);
-        let insert_idx = if self.segments.is_empty() {
-            0
-        } else if let Some(right_idx) = self.split_segment_at_global_time(global_t) {
+        let base_insert_idx = if let Some(right_idx) = self.split_segment_at_global_time(global_t) {
             right_idx
         } else {
             let mut cursor = 0.0;
@@ -2369,12 +2396,25 @@ impl ClipatronApp {
             }
             idx_out
         };
-        let id = self.next_segment_id;
-        self.next_segment_id += 1;
-        let seg = ClipSegment::from_media(id, info);
-        self.segments.insert(insert_idx, seg);
-        self.selected_segment_idx = insert_idx;
+
+        let inserted_count = probed.len();
+        for (offset, info) in probed.into_iter().enumerate() {
+            let id = self.next_segment_id;
+            self.next_segment_id += 1;
+            let seg = ClipSegment::from_media(id, info);
+            self.segments.insert(base_insert_idx + offset, seg);
+        }
+        self.selected_segment_idx = base_insert_idx;
         self.sync_segments_after_edit(old_total, ctx);
+
+        if !errors.is_empty() {
+            self.banner = BannerState::Error(errors.join(" | "));
+        } else {
+            self.banner = BannerState::Success(format!(
+                "Inserted {inserted_count} clip(s) at playhead ({}).",
+                format_timestamp(global_t, true)
+            ));
+        }
     }
 
     /// Bake a speed region directly into the main clip by splitting at `[start, end]`, applying its
@@ -5296,10 +5336,27 @@ impl ClipatronApp {
                     || self.active_load.is_some();
                 let file_paths: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
                 let drop_pos = ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()));
+                let dropped_on_insert_clip = drop_pos.is_some_and(|pos| {
+                    self.insert_clip_drop_rects.iter().any(|r| r.contains(pos))
+                });
                 let dropped_on_add_clip = drop_pos.is_some_and(|pos| {
                     self.add_clip_drop_rects.iter().any(|r| r.contains(pos))
                 });
-                if has_loaded_source && dropped_on_add_clip {
+                if has_loaded_source && dropped_on_insert_clip {
+                    let (clip_files, audio_files) = classify_add_clip_drop(&file_paths);
+                    let any_added = !clip_files.is_empty() || !audio_files.is_empty();
+                    if !clip_files.is_empty() {
+                        self.insert_local_clip_paths_at_playhead(clip_files, ctx);
+                    }
+                    if !audio_files.is_empty() {
+                        self.add_external_audio_paths(audio_files, ctx);
+                    }
+                    if !any_added && !file_paths.is_empty() {
+                        self.banner = BannerState::Error(
+                            "Unsupported file type dropped on 'Insert Clip'.".to_string(),
+                        );
+                    }
+                } else if has_loaded_source && dropped_on_add_clip {
                     let (clip_files, audio_files) = classify_add_clip_drop(&file_paths);
                     let any_added = !clip_files.is_empty() || !audio_files.is_empty();
                     if !clip_files.is_empty() {
@@ -13765,17 +13822,60 @@ impl ClipatronApp {
                                         .unwrap_or(3.0);
                                     self.insert_freeze_frame_at_playhead(dur_hold, ctx);
                                 }
-                                if ui
-                                    .small_button("Insert Clip")
-                                    .on_hover_text("Insert a video, GIF, or image at the current playhead (splits the active clip)")
-                                    .clicked()
-                                {
-                                    if let Some(path) = rfd::FileDialog::new()
-                                        .add_filter("Media", VIDEO_EXTENSIONS)
-                                        .pick_file()
+                                let hovering_files_ins =
+                                    ctx.input(|i| !i.raw.hovered_files.is_empty());
+                                let over_insert_zone = hovering_files_ins
+                                    && ctx
+                                        .input(|i| {
+                                            i.pointer
+                                                .hover_pos()
+                                                .or_else(|| i.pointer.latest_pos())
+                                        })
+                                        .is_some_and(|p| {
+                                            self.insert_clip_drop_rects
+                                                .iter()
+                                                .any(|r| r.contains(p))
+                                        });
+                                let insert_btn = if hovering_files_ins {
+                                    egui::Button::new(
+                                        RichText::new(if over_insert_zone {
+                                            "Drop: Insert @ Playhead!"
+                                        } else {
+                                            "Drop: Insert Clip"
+                                        })
+                                        .strong()
+                                        .size(11.0)
+                                        .color(Color32::WHITE),
+                                    )
+                                    .small()
+                                    .fill(if over_insert_zone {
+                                        theme::emerald_btn()
+                                    } else {
+                                        theme::cyan_fill()
+                                    })
+                                    .stroke(Stroke::new(
+                                        1.5_f32,
+                                        if over_insert_zone {
+                                            theme::emerald()
+                                        } else {
+                                            theme::cyan_bright()
+                                        },
+                                    ))
+                                } else {
+                                    egui::Button::new("Insert Clip").small()
+                                };
+                                let insert_resp = ui.add(insert_btn).on_hover_text(
+                                    "Click or drag & drop a video, GIF, or image here to insert it at the current playhead (splits the active clip)",
+                                );
+                                self.pending_insert_clip_drop_rects
+                                    .push(insert_resp.rect.expand(12.0));
+                                if insert_resp.clicked() {
+                                    if let Some(paths) = rfd::FileDialog::new()
+                                        .add_filter("Media", OVERLAY_MEDIA_EXTENSIONS)
+                                        .pick_files()
                                     {
-                                        if let Ok(info) = crate::media::probe_media(&path, None, None, false) {
-                                            self.insert_media_segment_at_playhead(info, ctx);
+                                        if !paths.is_empty() {
+                                            self.insert_local_clip_paths_at_playhead(paths, ctx);
                                         }
                                     }
                                 }
@@ -20255,10 +20355,13 @@ impl ClipatronApp {
                 }
 
                 let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
-                let hover_over_add_clip = ctx
+                let hover_over_clip_drop = ctx
                     .input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()))
-                    .is_some_and(|p| self.add_clip_drop_rects.iter().any(|r| r.contains(p)));
-                if hovering_files && !hover_over_add_clip {
+                    .is_some_and(|p| {
+                        self.add_clip_drop_rects.iter().any(|r| r.contains(p))
+                            || self.insert_clip_drop_rects.iter().any(|r| r.contains(p))
+                    });
+                if hovering_files && !hover_over_clip_drop {
                     painter.rect(
                         outer_rect,
                         CornerRadius::same(6),
@@ -20267,7 +20370,7 @@ impl ClipatronApp {
                         egui::StrokeKind::Inside,
                     );
                     let drop_msg = if self.player.has_media() {
-                        "Drop here to add as overlay (or drop on '+ Add Clip' below to append to sequence)"
+                        "Drop here to add as overlay (or drop on 'Insert Clip' / '+ Add Clip' below)"
                     } else {
                         "Drop video file to load"
                     };
@@ -26597,6 +26700,7 @@ impl eframe::App for ClipatronApp {
         self.maybe_autosave();
         self.render_global_output_dir_window(ctx);
         self.add_clip_drop_rects = std::mem::take(&mut self.pending_add_clip_drop_rects);
+        self.insert_clip_drop_rects = std::mem::take(&mut self.pending_insert_clip_drop_rects);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
