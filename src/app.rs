@@ -850,6 +850,8 @@ pub struct ClipatronApp {
     phonk_beat_rx: Option<(u64, mpsc::Receiver<BeatEnvelope>)>,
     phonk_beat_editor_effect_id: Option<u64>,
     phonk_beat_editor_dragging_idx: Option<usize>,
+    phonk_beat_editor_zoom: f32,
+    phonk_beat_editor_view_start: f64,
 
     // Combine GIFs / Images mode state
     combine_items: Vec<CombineItem>,
@@ -1176,6 +1178,8 @@ impl ClipatronApp {
             phonk_beat_rx: None,
             phonk_beat_editor_effect_id: None,
             phonk_beat_editor_dragging_idx: None,
+            phonk_beat_editor_zoom: 1.0,
+            phonk_beat_editor_view_start: 0.0,
             combine_items: Vec::new(),
             combine_next_id: 1,
             combine_selected_id: None,
@@ -9821,6 +9825,8 @@ impl ClipatronApp {
                                         } else {
                                             self.phonk_beat_editor_effect_id = Some(fx.id);
                                             self.phonk_beat_editor_dragging_idx = None;
+                                            self.phonk_beat_editor_zoom = 1.0;
+                                            self.phonk_beat_editor_view_start = 0.0;
                                         }
                                     }
                                 });
@@ -27195,6 +27201,22 @@ impl ClipatronApp {
         let fx_color = self.effects[fx_idx].color;
         let fx_mode = self.effects[fx_idx].effective_phonk_pulse_mode();
 
+        // Zoom & visible window state
+        self.phonk_beat_editor_zoom = self.phonk_beat_editor_zoom.clamp(1.0, 50.0);
+        let mut zoom = self.phonk_beat_editor_zoom;
+        let vis_span_init = (span / zoom as f64).clamp(0.05, span);
+        let mut view_offset = self
+            .phonk_beat_editor_view_start
+            .clamp(0.0, (span - vis_span_init).max(0.0));
+        // Auto-follow playhead while playing when zoomed in
+        if is_playing && zoom > 1.01 && playhead >= fx_start && playhead <= fx_end {
+            let rel_ph = playhead - fx_start;
+            if rel_ph < view_offset || rel_ph > view_offset + vis_span_init {
+                view_offset = (rel_ph - vis_span_init * 0.2)
+                    .clamp(0.0, (span - vis_span_init).max(0.0));
+            }
+        }
+
         // Build current visible beat list (custom if present, else auto/130bpm preview)
         let is_custom = self.effects[fx_idx].phonk_custom_beats.is_some();
         let mut working_beats: Vec<f64> = if let Some(custom) = &self.effects[fx_idx].phonk_custom_beats {
@@ -27222,10 +27244,24 @@ impl ClipatronApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_width(700.0)
+            .default_width(720.0)
             .min_width(480.0)
             .show(ctx, |ui| {
-                // Top transport + strength + quick actions bar
+                // Helper to adjust zoom while keeping an anchor time fixed on screen
+                let apply_zoom = |cur_zoom: &mut f32,
+                                  cur_off: &mut f64,
+                                  new_zoom: f32,
+                                  anchor_frac: f64| {
+                    let old_vis = (span / (*cur_zoom as f64)).clamp(0.05, span);
+                    let anchor_rel = (*cur_off + anchor_frac.clamp(0.0, 1.0) * old_vis)
+                        .clamp(0.0, span);
+                    *cur_zoom = new_zoom.clamp(1.0, 50.0);
+                    let new_vis = (span / (*cur_zoom as f64)).clamp(0.05, span);
+                    *cur_off = (anchor_rel - anchor_frac.clamp(0.0, 1.0) * new_vis)
+                        .clamp(0.0, (span - new_vis).max(0.0));
+                };
+
+                // Top transport + strength + zoom controls bar
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .add(
@@ -27257,7 +27293,7 @@ impl ClipatronApp {
                             .color(theme::text_secondary()),
                     );
                     let mut bump_pct = bump_strength * 100.0;
-                    ui.spacing_mut().slider_width = 100.0;
+                    ui.spacing_mut().slider_width = 88.0;
                     if ui
                         .add(
                             egui::Slider::new(&mut bump_pct, 0.0..=300.0)
@@ -27268,6 +27304,61 @@ impl ClipatronApp {
                         .changed()
                     {
                         bump_strength = (bump_pct / 100.0).clamp(0.0, 10.0);
+                    }
+                    ui.separator();
+                    ui.label(
+                        RichText::new("Zoom:")
+                            .size(11.0)
+                            .color(theme::text_secondary()),
+                    );
+                    let ph_anchor = {
+                        let vis = (span / zoom as f64).clamp(0.05, span);
+                        let rel = playhead - fx_start;
+                        if rel >= view_offset && rel <= view_offset + vis {
+                            ((rel - view_offset) / vis).clamp(0.0, 1.0)
+                        } else {
+                            0.5
+                        }
+                    };
+                    if ui
+                        .small_button("-")
+                        .on_hover_text("Zoom out timeline")
+                        .clicked()
+                    {
+                        let next_zoom = zoom / 1.45;
+                        apply_zoom(&mut zoom, &mut view_offset, next_zoom, ph_anchor);
+                    }
+                    let mut slider_zoom = zoom;
+                    ui.spacing_mut().slider_width = 76.0;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut slider_zoom, 1.0..=30.0)
+                                .logarithmic(true)
+                                .clamping(egui::SliderClamping::Never)
+                                .suffix("x")
+                                .max_decimals(1),
+                        )
+                        .on_hover_text("Zoom the beat timeline (or scroll mouse wheel over the waveform)")
+                        .changed()
+                    {
+                        apply_zoom(&mut zoom, &mut view_offset, slider_zoom, ph_anchor);
+                    }
+                    if ui
+                        .small_button("+")
+                        .on_hover_text("Zoom in timeline")
+                        .clicked()
+                    {
+                        let next_zoom = zoom * 1.45;
+                        apply_zoom(&mut zoom, &mut view_offset, next_zoom, ph_anchor);
+                    }
+                    if zoom > 1.01
+                        && ui
+                            .small_button("Fit")
+                            .on_hover_text("Reset zoom to full effect range")
+                            .clicked()
+                    {
+                        zoom = 1.0;
+                        view_offset = 0.0;
                     }
                 });
 
@@ -27357,6 +27448,56 @@ impl ClipatronApp {
                     Vec2::new(canvas_w, canvas_h),
                     Sense::click_and_drag(),
                 );
+
+                // Mouse-wheel zoom (centered on cursor!) & horizontal pan when hovering canvas
+                if resp.hovered() {
+                    let scroll = ctx.input(|i| i.smooth_scroll_delta);
+                    let raw_scroll = ctx.input(|i| i.raw_scroll_delta);
+                    let dy = if scroll.y.abs() > 0.01 {
+                        scroll.y
+                    } else {
+                        raw_scroll.y
+                    };
+                    let dx = if scroll.x.abs() > 0.01 {
+                        scroll.x
+                    } else {
+                        raw_scroll.x
+                    };
+                    if dy.abs() > 0.1 {
+                        let inner_w = (rect.width() - 16.0).max(1.0);
+                        let anchor_frac = resp
+                            .hover_pos()
+                            .map(|hp| ((hp.x - (rect.min.x + 8.0)) / inner_w).clamp(0.0, 1.0) as f64)
+                            .unwrap_or(0.5);
+                        let factor = (1.0 + dy * 0.0045).clamp(0.65, 1.55);
+                        let next_zoom = zoom * factor;
+                        apply_zoom(&mut zoom, &mut view_offset, next_zoom, anchor_frac);
+                    }
+                    if dx.abs() > 0.1 && zoom > 1.01 {
+                        let vis = (span / zoom as f64).clamp(0.05, span);
+                        let dt = -(dx as f64 / rect.width().max(1.0) as f64) * vis * 1.5;
+                        view_offset = (view_offset + dt).clamp(0.0, (span - vis).max(0.0));
+                    }
+                }
+                // Middle-mouse drag or Shift+Left-drag pans zoomed timeline smoothly
+                let shift_held = ctx.input(|i| i.modifiers.shift);
+                if (resp.dragged_by(PointerButton::Middle)
+                    || (shift_held && resp.dragged_by(PointerButton::Primary)))
+                    && zoom > 1.01
+                {
+                    let delta_x = resp.drag_delta().x;
+                    if delta_x.abs() > 0.01 {
+                        let vis = (span / zoom as f64).clamp(0.05, span);
+                        let dt = -(delta_x as f64 / (rect.width() - 16.0).max(1.0) as f64) * vis;
+                        view_offset = (view_offset + dt).clamp(0.0, (span - vis).max(0.0));
+                    }
+                }
+
+                let vis_span = (span / zoom as f64).clamp(0.05, span);
+                view_offset = view_offset.clamp(0.0, (span - vis_span).max(0.0));
+                let view_start = fx_start + view_offset;
+                let view_end = (view_start + vis_span).min(fx_end);
+
                 let painter = ui.painter_at(rect);
 
                 let ruler_h = 24.0_f32;
@@ -27384,46 +27525,57 @@ impl ClipatronApp {
                 );
 
                 let time_to_x = |t: f64| -> f32 {
-                    let u = ((t - fx_start) / span).clamp(0.0, 1.0) as f32;
+                    let u = ((t - view_start) / vis_span) as f32;
                     rect.min.x + 8.0 + u * (rect.width() - 16.0).max(1.0)
                 };
                 let x_to_time = |x: f32| -> f64 {
                     let u = ((x - (rect.min.x + 8.0)) / (rect.width() - 16.0).max(1.0))
                         .clamp(0.0, 1.0) as f64;
-                    fx_start + u * span
+                    (view_start + u * vis_span).clamp(fx_start, fx_end)
                 };
 
-                // Time grid ticks
-                let tick_step = if span <= 2.0 {
+                // Adaptive time grid ticks based on zoomed visible span
+                let tick_step = if vis_span <= 0.45 {
+                    0.05
+                } else if vis_span <= 1.2 {
+                    0.1
+                } else if vis_span <= 2.5 {
                     0.25
-                } else if span <= 6.0 {
+                } else if vis_span <= 6.0 {
                     0.5
-                } else if span <= 20.0 {
+                } else if vis_span <= 20.0 {
                     1.0
-                } else if span <= 60.0 {
+                } else if vis_span <= 60.0 {
                     5.0
                 } else {
                     10.0
                 };
-                let first_tick = (fx_start / tick_step).ceil() * tick_step;
+                let first_tick = (view_start / tick_step).ceil() * tick_step;
                 let mut tk = first_tick;
-                while tk <= fx_end + 1e-4 {
+                while tk <= view_end + 1e-4 {
                     let tx = time_to_x(tk);
-                    painter.line_segment(
-                        [pos2(tx, wave_rect.min.y), pos2(tx, wave_rect.max.y)],
-                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 14)),
-                    );
-                    painter.text(
-                        pos2(tx + 2.0, ruler_rect.center().y),
-                        Align2::LEFT_CENTER,
-                        format!("{tk:.1}s"),
-                        FontId::monospace(9.5),
-                        theme::text_muted(),
-                    );
+                    if tx >= rect.min.x && tx <= rect.max.x {
+                        painter.line_segment(
+                            [pos2(tx, wave_rect.min.y), pos2(tx, wave_rect.max.y)],
+                            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 14)),
+                        );
+                        let lbl = if tick_step < 0.25 {
+                            format!("{tk:.2}s")
+                        } else {
+                            format!("{tk:.1}s")
+                        };
+                        painter.text(
+                            pos2(tx + 2.0, ruler_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            lbl,
+                            FontId::monospace(9.5),
+                            theme::text_muted(),
+                        );
+                    }
                     tk += tick_step;
                 }
 
-                // Draw bass/kick audio waveform bars from BeatEnvelope.rms
+                // Draw bass/kick audio waveform bars from BeatEnvelope.rms across [view_start..view_end]
                 let mid_y = wave_rect.center().y;
                 painter.line_segment(
                     [pos2(wave_rect.min.x, mid_y), pos2(wave_rect.max.x, mid_y)],
@@ -27448,8 +27600,8 @@ impl ClipatronApp {
                         for col in 0..bar_cols {
                             let u0 = col as f64 / bar_cols as f64;
                             let u1 = (col + 1) as f64 / bar_cols as f64;
-                            let t0 = fx_start + u0 * span;
-                            let t1 = fx_start + u1 * span;
+                            let t0 = view_start + u0 * vis_span;
+                            let t1 = view_start + u1 * vis_span;
                             let i0 = ((t0 * env.sample_rate_hz as f64).floor() as usize)
                                 .min(env.rms.len().saturating_sub(1));
                             let i1 = ((t1 * env.sample_rate_hz as f64).ceil() as usize)
@@ -27459,7 +27611,9 @@ impl ClipatronApp {
                                 amp = amp.max(v);
                             }
                             let h = (amp * half_h).max(1.5);
-                            let bx = wave_rect.min.x + 8.0 + (col as f32 + 0.5) * ((wave_rect.width() - 16.0) / bar_cols as f32);
+                            let bx = wave_rect.min.x
+                                + 8.0
+                                + (col as f32 + 0.5) * ((wave_rect.width() - 16.0) / bar_cols as f32);
                             painter.line_segment(
                                 [pos2(bx, mid_y - h), pos2(bx, mid_y + h)],
                                 Stroke::new(2.0_f32, if amp > 0.65 { pk_col } else { wf_col }),
@@ -27488,13 +27642,16 @@ impl ClipatronApp {
                     );
                 }
 
-                // Hover detection for beat markers
+                // Hover detection for visible beat markers
                 let hover_pos = resp.hover_pos();
                 let mut hovered_beat_idx: Option<usize> = None;
                 if let Some(hp) = hover_pos {
                     if wave_rect.contains(hp) || ruler_rect.contains(hp) {
                         let mut best_dist = 9.0_f32;
                         for (bi, &bt) in working_beats.iter().enumerate() {
+                            if bt < view_start - 0.05 || bt > view_end + 0.05 {
+                                continue;
+                            }
                             let bx = time_to_x(bt);
                             let d = (hp.x - bx).abs();
                             if d < best_dist {
@@ -27506,7 +27663,7 @@ impl ClipatronApp {
                 }
 
                 // Interaction: scrub ruler, drag beat handle, right-click delete beat, left-click add beat
-                if resp.drag_started_by(PointerButton::Primary) {
+                if !shift_held && resp.drag_started_by(PointerButton::Primary) {
                     if let Some(p) = resp.interact_pointer_pos() {
                         if ruler_rect.contains(p) {
                             self.phonk_beat_editor_dragging_idx = None;
@@ -27517,7 +27674,7 @@ impl ClipatronApp {
                         }
                     }
                 }
-                if resp.dragged_by(PointerButton::Primary) {
+                if !shift_held && resp.dragged_by(PointerButton::Primary) {
                     if let Some(p) = resp.interact_pointer_pos() {
                         if let Some(bi) = self.phonk_beat_editor_dragging_idx {
                             if let Some(slot) = working_beats.get_mut(bi) {
@@ -27532,7 +27689,7 @@ impl ClipatronApp {
                 if resp.drag_stopped() {
                     self.phonk_beat_editor_dragging_idx = None;
                 }
-                if resp.clicked_by(PointerButton::Primary) {
+                if !shift_held && resp.clicked_by(PointerButton::Primary) {
                     if let Some(p) = resp.interact_pointer_pos() {
                         if ruler_rect.contains(p) {
                             seek_to_time = Some(x_to_time(p.x));
@@ -27557,7 +27714,7 @@ impl ClipatronApp {
                 // Draw beat bump stems + diamond handles + decay preview shadow
                 let beat_col = Color32::from_rgb(fx_color[0], fx_color[1], fx_color[2]);
                 for (bi, &bt) in working_beats.iter().enumerate() {
-                    if bt < fx_start - 0.05 || bt > fx_end + 0.05 {
+                    if bt + 0.16 < view_start || bt > view_end + 0.05 {
                         continue;
                     }
                     let bx = time_to_x(bt);
@@ -27566,8 +27723,8 @@ impl ClipatronApp {
                     let decay_x = time_to_x((bt + 0.14).min(fx_end));
                     painter.rect_filled(
                         Rect::from_min_max(
-                            pos2(bx, wave_rect.min.y + 1.0),
-                            pos2(decay_x.max(bx + 2.0), wave_rect.max.y - 1.0),
+                            pos2(bx.max(wave_rect.min.x), wave_rect.min.y + 1.0),
+                            pos2(decay_x.max(bx + 2.0).min(wave_rect.max.x), wave_rect.max.y - 1.0),
                         ),
                         CornerRadius::ZERO,
                         Color32::from_rgba_unmultiplied(
@@ -27577,39 +27734,41 @@ impl ClipatronApp {
                             if active { 72 } else { 36 },
                         ),
                     );
-                    painter.line_segment(
-                        [pos2(bx, wave_rect.min.y), pos2(bx, wave_rect.max.y)],
-                        Stroke::new(
-                            if active { 2.6_f32 } else { 1.8_f32 },
-                            if active { Color32::WHITE } else { beat_col },
-                        ),
-                    );
-                    // Diamond handle at top of waveform lane
-                    let hy = wave_rect.min.y + 8.0;
-                    let r = if active { 6.5_f32 } else { 5.0_f32 };
-                    painter.add(egui::Shape::convex_polygon(
-                        vec![
-                            pos2(bx, hy - r),
-                            pos2(bx + r, hy),
-                            pos2(bx, hy + r),
-                            pos2(bx - r, hy),
-                        ],
-                        if active { theme::amber() } else { beat_col },
-                        Stroke::new(1.2_f32, Color32::WHITE),
-                    ));
-                    if active {
-                        painter.text(
-                            pos2(bx + 8.0, wave_rect.min.y + 18.0),
-                            Align2::LEFT_CENTER,
-                            format!("{bt:.2}s"),
-                            FontId::monospace(10.0),
-                            Color32::WHITE,
+                    if bx >= wave_rect.min.x && bx <= wave_rect.max.x {
+                        painter.line_segment(
+                            [pos2(bx, wave_rect.min.y), pos2(bx, wave_rect.max.y)],
+                            Stroke::new(
+                                if active { 2.6_f32 } else { 1.8_f32 },
+                                if active { Color32::WHITE } else { beat_col },
+                            ),
                         );
+                        // Diamond handle at top of waveform lane
+                        let hy = wave_rect.min.y + 8.0;
+                        let r = if active { 6.5_f32 } else { 5.0_f32 };
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![
+                                pos2(bx, hy - r),
+                                pos2(bx + r, hy),
+                                pos2(bx, hy + r),
+                                pos2(bx - r, hy),
+                            ],
+                            if active { theme::amber() } else { beat_col },
+                            Stroke::new(1.2_f32, Color32::WHITE),
+                        ));
+                        if active {
+                            painter.text(
+                                pos2(bx + 8.0, wave_rect.min.y + 18.0),
+                                Align2::LEFT_CENTER,
+                                format!("{bt:.2}s"),
+                                FontId::monospace(10.0),
+                                Color32::WHITE,
+                            );
+                        }
                     }
                 }
 
                 // Draw live playhead needle
-                if playhead >= fx_start - 0.02 && playhead <= fx_end + 0.02 {
+                if playhead >= view_start - 0.01 && playhead <= view_end + 0.01 {
                     let px = time_to_x(playhead);
                     let live_hit = BeatEnvelope::sample_from_beat_times(&working_beats, playhead);
                     let ph_col = if live_hit > 0.25 {
@@ -27632,11 +27791,72 @@ impl ClipatronApp {
                     ));
                 }
 
+                // Minimap pan scrollbar when zoomed in
+                if zoom > 1.01 {
+                    ui.add_space(4.0);
+                    let (sb_rect, sb_resp) = ui.allocate_exact_size(
+                        Vec2::new(canvas_w, 16.0),
+                        Sense::click_and_drag(),
+                    );
+                    let sb_p = ui.painter_at(sb_rect);
+                    sb_p.rect(
+                        sb_rect,
+                        CornerRadius::same(4),
+                        theme::bg_well(),
+                        Stroke::new(1.0_f32, theme::border_well()),
+                        egui::StrokeKind::Inside,
+                    );
+                    // Draw tiny beat overview ticks on the minimap
+                    for &bt in &working_beats {
+                        let u = ((bt - fx_start) / span).clamp(0.0, 1.0) as f32;
+                        let mx = sb_rect.min.x + 2.0 + u * (sb_rect.width() - 4.0);
+                        sb_p.line_segment(
+                            [pos2(mx, sb_rect.min.y + 3.0), pos2(mx, sb_rect.max.y - 3.0)],
+                            Stroke::new(
+                                1.2_f32,
+                                Color32::from_rgba_unmultiplied(
+                                    beat_col.r(),
+                                    beat_col.g(),
+                                    beat_col.b(),
+                                    160,
+                                ),
+                            ),
+                        );
+                    }
+                    let u0 = (view_offset / span).clamp(0.0, 1.0) as f32;
+                    let u1 = ((view_offset + vis_span) / span).clamp(0.0, 1.0) as f32;
+                    let thumb_min = sb_rect.min.x + u0 * sb_rect.width();
+                    let thumb_max = (sb_rect.min.x + u1 * sb_rect.width()).max(thumb_min + 18.0).min(sb_rect.max.x);
+                    let thumb_rect = Rect::from_min_max(
+                        pos2(thumb_min, sb_rect.min.y + 1.5),
+                        pos2(thumb_max, sb_rect.max.y - 1.5),
+                    );
+                    sb_p.rect(
+                        thumb_rect,
+                        CornerRadius::same(3),
+                        Color32::from_rgba_unmultiplied(
+                            theme::cyan().r(),
+                            theme::cyan().g(),
+                            theme::cyan().b(),
+                            95,
+                        ),
+                        Stroke::new(1.2_f32, theme::cyan_bright()),
+                        egui::StrokeKind::Inside,
+                    );
+                    if (sb_resp.clicked() || sb_resp.dragged()) && sb_rect.width() > 4.0 {
+                        if let Some(p) = sb_resp.interact_pointer_pos() {
+                            let click_u = ((p.x - sb_rect.min.x) / sb_rect.width()).clamp(0.0, 1.0) as f64;
+                            view_offset = (click_u * span - vis_span * 0.5)
+                                .clamp(0.0, (span - vis_span).max(0.0));
+                        }
+                    }
+                }
+
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(
-                            "Left-click waveform: Add bump  •  Drag diamond: Move  •  Right-click diamond: Delete  •  Drag top ruler: Scrub",
+                            "Click waveform: Add  •  Drag diamond: Move  •  Right-click: Delete  •  Scroll: Zoom  •  Shift+Drag / Middle-Drag: Pan",
                         )
                         .size(10.5)
                         .color(theme::text_muted()),
@@ -27648,6 +27868,9 @@ impl ClipatronApp {
                     });
                 });
             });
+
+        self.phonk_beat_editor_zoom = zoom;
+        self.phonk_beat_editor_view_start = view_offset;
 
         if close_clicked {
             open = false;
@@ -27989,6 +28212,8 @@ impl ClipatronApp {
         self.phonk_beat_rx = None;
         self.phonk_beat_editor_effect_id = None;
         self.phonk_beat_editor_dragging_idx = None;
+        self.phonk_beat_editor_zoom = 1.0;
+        self.phonk_beat_editor_view_start = 0.0;
         self.fx_preview_texture = None;
         self.fx_preview_key = None;
         self.viewport_zone_select_effect_id = None;
