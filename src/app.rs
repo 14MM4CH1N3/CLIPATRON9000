@@ -35,7 +35,7 @@ use crate::combine::{
 use crate::effects::{
     analyze_timeline_beat_envelope, apply_pixel_effects_preview, bpm_grid_beats,
     collect_timeline_beat_sources, evaluate_effects_preview_with_beats, BeatEnvelope, EffectKind,
-    PhonkPulseMode, VideoEffect,
+    PhonkFlashMode, PhonkPulseMode, VideoEffect,
 };
 use crate::image_export::{
     start_still_image_export, StillImageAdvancedSettings, StillImageExportRequest, StillImageFormat,
@@ -9697,17 +9697,25 @@ impl ClipatronApp {
                                     if ui.selectable_label(cur_mode == m, m.label()).clicked() {
                                         fx.phonk_pulse_mode = m;
                                         fx.phonk_pulse = m != PhonkPulseMode::Off;
+                                        if m == PhonkPulseMode::Fixed130Bpm {
+                                            fx.phonk_custom_beats = None;
+                                        }
                                     }
                                 }
                                 if cur_mode == PhonkPulseMode::Fixed130Bpm {
-                                    ui.add(
-                                        egui::DragValue::new(&mut fx.phonk_bpm)
-                                            .range(10.0..=1000.0)
-                                            .speed(0.5)
-                                            .max_decimals(1)
-                                            .suffix(" BPM"),
-                                    )
-                                    .on_hover_text("Click to type or drag the Phonk beat tempo in BPM (10–1000)");
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut fx.phonk_bpm)
+                                                .range(10.0..=1000.0)
+                                                .speed(0.5)
+                                                .max_decimals(1)
+                                                .suffix(" BPM"),
+                                        )
+                                        .on_hover_text("Click to type or drag the Phonk beat tempo in BPM (10–1000)")
+                                        .changed()
+                                    {
+                                        fx.phonk_custom_beats = None;
+                                    }
                                 }
                                 if let Some(custom) = &fx.phonk_custom_beats {
                                     ui.label(
@@ -9802,7 +9810,7 @@ impl ClipatronApp {
                                 ui.checkbox(&mut fx.phonk_grain, "Grain & Vignette")
                                     .on_hover_text("Toggle gritty drift-phonk grain and moody dark vignette");
                                 ui.checkbox(&mut fx.phonk_color_flash, "Color Flash")
-                                    .on_hover_text("Flash the Phonk tint color on every beat in both preview and export (off by default)");
+                                    .on_hover_text("Flash the Phonk tint color on every beat or at a custom BPM in both preview and export (off by default)");
                                 if fx.phonk_color_flash {
                                     ui.label(
                                         RichText::new("Flash:")
@@ -9810,7 +9818,7 @@ impl ClipatronApp {
                                             .color(theme::text_secondary()),
                                     );
                                     let mut flash_pct = fx.phonk_flash_strength * 100.0;
-                                    ui.spacing_mut().slider_width = 96.0;
+                                    ui.spacing_mut().slider_width = 88.0;
                                     if ui
                                         .add(
                                             egui::Slider::new(&mut flash_pct, 0.0..=300.0)
@@ -9825,6 +9833,37 @@ impl ClipatronApp {
                                     {
                                         fx.phonk_flash_strength =
                                             (flash_pct / 100.0).clamp(0.0, 10.0);
+                                    }
+                                    for fm in PhonkFlashMode::ALL {
+                                        if ui
+                                            .selectable_label(fx.phonk_flash_mode == fm, fm.label())
+                                            .on_hover_text(match fm {
+                                                PhonkFlashMode::FollowBeat => {
+                                                    "Flash in sync with Beat Pump (BPM, Audio Beat Sync, or Custom Beats)"
+                                                }
+                                                PhonkFlashMode::Bpm => {
+                                                    "Flash to its own BPM independently of Beat Pump"
+                                                }
+                                            })
+                                            .clicked()
+                                        {
+                                            fx.phonk_flash_mode = fm;
+                                            if fm == PhonkFlashMode::Bpm
+                                                && (fx.phonk_flash_bpm - 130.0).abs() < 0.01
+                                            {
+                                                fx.phonk_flash_bpm = fx.phonk_bpm;
+                                            }
+                                        }
+                                    }
+                                    if fx.phonk_flash_mode == PhonkFlashMode::Bpm {
+                                        ui.add(
+                                            egui::DragValue::new(&mut fx.phonk_flash_bpm)
+                                                .range(10.0..=1000.0)
+                                                .speed(0.5)
+                                                .max_decimals(1)
+                                                .suffix(" BPM"),
+                                        )
+                                        .on_hover_text("Click to type or drag the Color Flash BPM (10–1000)");
                                     }
                                 }
                                 if ui.small_button("Purple").clicked() {
@@ -27056,6 +27095,26 @@ impl ClipatronApp {
                                                 );
                                                 fx.phonk_flash_strength =
                                                     fx.phonk_flash_strength.clamp(0.0, 10.0);
+                                                for fm in PhonkFlashMode::ALL {
+                                                    if ui
+                                                        .selectable_label(
+                                                            fx.phonk_flash_mode == fm,
+                                                            fm.label(),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        fx.phonk_flash_mode = fm;
+                                                    }
+                                                }
+                                                if fx.phonk_flash_mode == PhonkFlashMode::Bpm {
+                                                    ui.add(
+                                                        egui::DragValue::new(&mut fx.phonk_flash_bpm)
+                                                            .range(10.0..=1000.0)
+                                                            .speed(0.5)
+                                                            .max_decimals(1)
+                                                            .suffix(" BPM"),
+                                                    );
+                                                }
                                             }
                                             ui.color_edit_button_srgb(&mut fx.color);
                                         });
@@ -27171,6 +27230,8 @@ impl ClipatronApp {
         let mut bump_strength = self.effects[fx_idx].phonk_bump_strength;
         let mut color_flash_enabled = self.effects[fx_idx].phonk_color_flash;
         let mut flash_strength = self.effects[fx_idx].phonk_flash_strength;
+        let mut flash_mode = self.effects[fx_idx].phonk_flash_mode;
+        let mut flash_bpm = self.effects[fx_idx].phonk_flash_bpm.clamp(10.0, 1000.0);
 
         egui::Window::new("Phonk Beat Bump Editor")
             .id(egui::Id::new("phonk_beat_bump_editor_win"))
@@ -27253,6 +27314,20 @@ impl ClipatronApp {
                             .changed()
                         {
                             flash_strength = (fl_pct / 100.0).clamp(0.0, 10.0);
+                        }
+                        for fm in PhonkFlashMode::ALL {
+                            if ui.selectable_label(flash_mode == fm, fm.label()).clicked() {
+                                flash_mode = fm;
+                            }
+                        }
+                        if flash_mode == PhonkFlashMode::Bpm {
+                            ui.add(
+                                egui::DragValue::new(&mut flash_bpm)
+                                    .range(10.0..=1000.0)
+                                    .speed(0.5)
+                                    .max_decimals(1)
+                                    .suffix(" BPM"),
+                            );
                         }
                     }
                     ui.separator();
@@ -27842,6 +27917,8 @@ impl ClipatronApp {
             fx.phonk_bump_strength = bump_strength;
             fx.phonk_color_flash = color_flash_enabled;
             fx.phonk_flash_strength = flash_strength;
+            fx.phonk_flash_mode = flash_mode;
+            fx.phonk_flash_bpm = flash_bpm.clamp(10.0, 1000.0);
             if reset_to_auto {
                 fx.phonk_custom_beats = None;
             } else if beats_mutated {
@@ -29952,6 +30029,23 @@ fn render_item_internal_timeline(
                             .text("Flash"),
                     );
                     fx.phonk_flash_strength = fx.phonk_flash_strength.clamp(0.0, 10.0);
+                    for fm in PhonkFlashMode::ALL {
+                        if ui
+                            .selectable_label(fx.phonk_flash_mode == fm, fm.label())
+                            .clicked()
+                        {
+                            fx.phonk_flash_mode = fm;
+                        }
+                    }
+                    if fx.phonk_flash_mode == PhonkFlashMode::Bpm {
+                        ui.add(
+                            egui::DragValue::new(&mut fx.phonk_flash_bpm)
+                                .range(10.0..=1000.0)
+                                .speed(0.5)
+                                .max_decimals(1)
+                                .suffix(" BPM"),
+                        );
+                    }
                 }
             }
             if fx.kind == EffectKind::Tuff {
