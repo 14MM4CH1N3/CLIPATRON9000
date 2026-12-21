@@ -2742,7 +2742,7 @@ fn compile_single_post_composite_filter(
                         let b1 = (rt + 0.16).min(re);
                         if b1 > b0 + 0.005 {
                             hit_terms.push(format!(
-                                "between(t\\,{b0:.3}\\,{b1:.3})*exp(-(t-{b0:.3})*14.0)"
+                                "between(t\\,{b0:.3}\\,{b1:.3})*exp(-max(0\\,t-{b0:.3})*14.0)"
                             ));
                         }
                     }
@@ -2751,7 +2751,7 @@ fn compile_single_post_composite_filter(
                     String::new()
                 } else {
                     let mut stages = String::new();
-                    for chunk in hit_terms.chunks(64) {
+                    for chunk in hit_terms.chunks(48) {
                         let sum = balanced_sum_expr(chunk);
                         let z = format!("(1+{zoom_amp:.4}*min(1\\,{sum}))");
                         stages.push_str(&format!(
@@ -3557,10 +3557,11 @@ mod tests {
             vf_custom[0]
         );
 
-        // Regression test: 220 beats (like a 60s+ clip with Audio Beat Sync + Color Flash) must NOT
-        // overflow FFmpeg's `av_expr_parse` recursion stack / node limit (`Cannot allocate memory`)!
+        // Regression test: 220 beats spanning 0.25s..61.85s (past the 50.7s exp(+710)=inf threshold!)
+        // must NOT overflow FFmpeg's `av_expr_parse` stack/node limit OR evaluate `0 * inf = NaN`!
         let many_beats: Vec<f64> = (0..220).map(|i| 0.25 + i as f64 * 0.28).collect();
         let mut ph_long = VideoEffect::new(33, EffectKind::Phonk, 0.0, 65.0);
+        ph_long.end_secs = 65.0;
         ph_long.phonk_pulse_mode = PhonkPulseMode::AudioBeatSync;
         ph_long.phonk_color_flash = true;
         let vf_long = compile_post_composite_effects_ffmpeg_filters_with_beats(
@@ -3568,15 +3569,20 @@ mod tests {
             0.0,
             65.0,
             1.0,
-            160,
-            120,
+            320,
+            240,
             &many_beats,
+        );
+        assert!(
+            vf_long[0].contains("58.770") || vf_long[0].contains("61.570"),
+            "Long Phonk filter must include beats past 50.7s: {}",
+            &vf_long[0][vf_long[0].len().saturating_sub(200)..]
         );
         let long_fc = format!("[0:v]{}[vout]", vf_long.join(","));
         let long_out = crate::platform::tool_command("ffmpeg")
             .args([
                 "-v", "error", "-y",
-                "-f", "lavfi", "-i", "testsrc=size=160x120:rate=24:duration=1",
+                "-f", "lavfi", "-i", "testsrc=size=320x240:rate=24:duration=1",
                 "-filter_complex", &long_fc,
                 "-map", "[vout]",
                 "-f", "null", "-",
@@ -3585,7 +3591,7 @@ mod tests {
             .expect("validate 220-beat phonk ffmpeg graph");
         assert!(
             long_out.status.success(),
-            "220-beat Phonk FFmpeg filtergraph must not hit eval ENOMEM: {}",
+            "220-beat Phonk FFmpeg filtergraph (0..62s) must not hit eval ENOMEM or NaN: {}",
             String::from_utf8_lossy(&long_out.stderr)
         );
 
