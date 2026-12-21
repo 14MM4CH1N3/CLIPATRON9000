@@ -33,8 +33,8 @@ use crate::combine::{
     MirrorMode,
 };
 use crate::effects::{
-    analyze_timeline_beat_envelope, apply_pixel_effects_preview, collect_timeline_beat_sources,
-    default_130_bpm_beats, evaluate_effects_preview_with_beats, BeatEnvelope, EffectKind,
+    analyze_timeline_beat_envelope, apply_pixel_effects_preview, bpm_grid_beats,
+    collect_timeline_beat_sources, evaluate_effects_preview_with_beats, BeatEnvelope, EffectKind,
     PhonkPulseMode, VideoEffect,
 };
 use crate::image_export::{
@@ -9744,6 +9744,16 @@ impl ClipatronApp {
                                         fx.phonk_pulse = m != PhonkPulseMode::Off;
                                     }
                                 }
+                                if cur_mode == PhonkPulseMode::Fixed130Bpm {
+                                    ui.add(
+                                        egui::DragValue::new(&mut fx.phonk_bpm)
+                                            .range(10.0..=1000.0)
+                                            .speed(0.5)
+                                            .max_decimals(1)
+                                            .suffix(" BPM"),
+                                    )
+                                    .on_hover_text("Click to type or drag the Phonk beat tempo in BPM (10–1000)");
+                                }
                                 if let Some(custom) = &fx.phonk_custom_beats {
                                     ui.label(
                                         RichText::new(format!("{} custom beats", custom.len()))
@@ -9832,10 +9842,36 @@ impl ClipatronApp {
                                 });
                             }
                             ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(&mut fx.phonk_rgb_split, "RGB Split")
+                                    .on_hover_text("Toggle chromatic aberration RGB channel split");
                                 ui.checkbox(&mut fx.phonk_grain, "Grain & Vignette")
                                     .on_hover_text("Toggle gritty drift-phonk grain and moody dark vignette");
                                 ui.checkbox(&mut fx.phonk_color_flash, "Color Flash")
                                     .on_hover_text("Flash the Phonk tint color on every beat in both preview and export (off by default)");
+                                if fx.phonk_color_flash {
+                                    ui.label(
+                                        RichText::new("Flash:")
+                                            .size(11.0)
+                                            .color(theme::text_secondary()),
+                                    );
+                                    let mut flash_pct = fx.phonk_flash_strength * 100.0;
+                                    ui.spacing_mut().slider_width = 96.0;
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut flash_pct, 0.0..=300.0)
+                                                .clamping(egui::SliderClamping::Never)
+                                                .suffix("%")
+                                                .max_decimals(0),
+                                        )
+                                        .on_hover_text(
+                                            "Color Flash strength (independent of Beat Bump and overall Phonk strength; double-click to type up to 1000%)",
+                                        )
+                                        .changed()
+                                    {
+                                        fx.phonk_flash_strength =
+                                            (flash_pct / 100.0).clamp(0.0, 10.0);
+                                    }
+                                }
                                 if ui.small_button("Purple").clicked() {
                                     fx.color = [196, 48, 255];
                                 }
@@ -27112,6 +27148,15 @@ impl ClipatronApp {
                                                     fx.phonk_pulse = m != PhonkPulseMode::Off;
                                                 }
                                             }
+                                            if cur_mode == PhonkPulseMode::Fixed130Bpm {
+                                                ui.add(
+                                                    egui::DragValue::new(&mut fx.phonk_bpm)
+                                                        .range(10.0..=1000.0)
+                                                        .speed(0.5)
+                                                        .max_decimals(1)
+                                                        .suffix(" BPM"),
+                                                );
+                                            }
                                             if cur_mode != PhonkPulseMode::Off {
                                                 ui.label("Bump");
                                                 ui.add(
@@ -27125,8 +27170,22 @@ impl ClipatronApp {
                                                 fx.phonk_bump_strength =
                                                     fx.phonk_bump_strength.clamp(0.0, 10.0);
                                             }
+                                            ui.checkbox(&mut fx.phonk_rgb_split, "RGB Split");
                                             ui.checkbox(&mut fx.phonk_grain, "Grain & Vignette");
                                             ui.checkbox(&mut fx.phonk_color_flash, "Color Flash");
+                                            if fx.phonk_color_flash {
+                                                ui.label("Flash");
+                                                ui.add(
+                                                    egui::Slider::new(
+                                                        &mut fx.phonk_flash_strength,
+                                                        0.0..=3.0,
+                                                    )
+                                                    .clamping(egui::SliderClamping::Never)
+                                                    .show_value(false),
+                                                );
+                                                fx.phonk_flash_strength =
+                                                    fx.phonk_flash_strength.clamp(0.0, 10.0);
+                                            }
                                             ui.color_edit_button_srgb(&mut fx.color);
                                         });
                                     } else if fx.kind == EffectKind::Tuff {
@@ -27217,7 +27276,8 @@ impl ClipatronApp {
             }
         }
 
-        // Build current visible beat list (custom if present, else auto/130bpm preview)
+        let mut fx_bpm = self.effects[fx_idx].phonk_bpm.clamp(10.0, 1000.0);
+        // Build current visible beat list (custom if present, else auto/BPM preview)
         let is_custom = self.effects[fx_idx].phonk_custom_beats.is_some();
         let mut working_beats: Vec<f64> = if let Some(custom) = &self.effects[fx_idx].phonk_custom_beats {
             custom.clone()
@@ -27233,11 +27293,13 @@ impl ClipatronApp {
                 })
                 .unwrap_or_default()
         } else {
-            default_130_bpm_beats(fx_start, fx_end)
+            bpm_grid_beats(fx_start, fx_end, fx_bpm as f64)
         };
         let mut beats_mutated = false;
         let mut reset_to_auto = false;
         let mut bump_strength = self.effects[fx_idx].phonk_bump_strength;
+        let mut color_flash_enabled = self.effects[fx_idx].phonk_color_flash;
+        let mut flash_strength = self.effects[fx_idx].phonk_flash_strength;
 
         egui::Window::new("Phonk Beat Bump Editor")
             .id(egui::Id::new("phonk_beat_bump_editor_win"))
@@ -27304,6 +27366,23 @@ impl ClipatronApp {
                         .changed()
                     {
                         bump_strength = (bump_pct / 100.0).clamp(0.0, 10.0);
+                    }
+                    ui.checkbox(&mut color_flash_enabled, "Flash");
+                    if color_flash_enabled {
+                        let mut fl_pct = flash_strength * 100.0;
+                        ui.spacing_mut().slider_width = 72.0;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut fl_pct, 0.0..=300.0)
+                                    .clamping(egui::SliderClamping::Never)
+                                    .suffix("%")
+                                    .max_decimals(0),
+                            )
+                            .on_hover_text("Color Flash strength")
+                            .changed()
+                        {
+                            flash_strength = (fl_pct / 100.0).clamp(0.0, 10.0);
+                        }
                     }
                     ui.separator();
                     ui.label(
@@ -27395,12 +27474,20 @@ impl ClipatronApp {
                             need_undo = true;
                         }
                     }
+                    ui.add(
+                        egui::DragValue::new(&mut fx_bpm)
+                            .range(10.0..=1000.0)
+                            .speed(0.5)
+                            .max_decimals(1)
+                            .suffix(" BPM"),
+                    )
+                    .on_hover_text("Click to type BPM for the grid fill or fixed-BPM mode");
                     if ui
-                        .small_button("Fill 130 BPM")
-                        .on_hover_text("Fill an even 130 BPM beat bump grid across this effect")
+                        .small_button("Fill BPM Grid")
+                        .on_hover_text("Fill an even beat bump grid at the entered BPM across this effect")
                         .clicked()
                     {
-                        working_beats = default_130_bpm_beats(fx_start, fx_end);
+                        working_beats = bpm_grid_beats(fx_start, fx_end, fx_bpm as f64);
                         beats_mutated = true;
                         need_undo = true;
                     }
@@ -27880,7 +27967,10 @@ impl ClipatronApp {
             self.push_undo_now();
         }
         if let Some(fx) = self.effects.get_mut(fx_idx) {
+            fx.phonk_bpm = fx_bpm.clamp(10.0, 1000.0);
             fx.phonk_bump_strength = bump_strength;
+            fx.phonk_color_flash = color_flash_enabled;
+            fx.phonk_flash_strength = flash_strength;
             if reset_to_auto {
                 fx.phonk_custom_beats = None;
             } else if beats_mutated {
@@ -29825,6 +29915,15 @@ fn render_item_internal_timeline(
                         fx.phonk_pulse = m != PhonkPulseMode::Off;
                     }
                 }
+                if cur_mode == PhonkPulseMode::Fixed130Bpm {
+                    ui.add(
+                        egui::DragValue::new(&mut fx.phonk_bpm)
+                            .range(10.0..=1000.0)
+                            .speed(0.5)
+                            .max_decimals(1)
+                            .suffix(" BPM"),
+                    );
+                }
                 if cur_mode != PhonkPulseMode::Off {
                     ui.add(
                         egui::Slider::new(&mut fx.phonk_bump_strength, 0.0..=3.0)
@@ -29833,8 +29932,17 @@ fn render_item_internal_timeline(
                     );
                     fx.phonk_bump_strength = fx.phonk_bump_strength.clamp(0.0, 10.0);
                 }
+                ui.checkbox(&mut fx.phonk_rgb_split, "RGB Split");
                 ui.checkbox(&mut fx.phonk_grain, "Grain & Vignette");
                 ui.checkbox(&mut fx.phonk_color_flash, "Color Flash");
+                if fx.phonk_color_flash {
+                    ui.add(
+                        egui::Slider::new(&mut fx.phonk_flash_strength, 0.0..=3.0)
+                            .clamping(egui::SliderClamping::Never)
+                            .text("Flash"),
+                    );
+                    fx.phonk_flash_strength = fx.phonk_flash_strength.clamp(0.0, 10.0);
+                }
             }
             if fx.kind == EffectKind::Tuff {
                 ui.checkbox(&mut fx.tuff_color_shift, "Color Shifter");

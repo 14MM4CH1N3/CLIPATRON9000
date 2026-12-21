@@ -20,7 +20,7 @@ impl PhonkPulseMode {
     pub fn label(self) -> &'static str {
         match self {
             PhonkPulseMode::Off => "Off",
-            PhonkPulseMode::Fixed130Bpm => "130 BPM",
+            PhonkPulseMode::Fixed130Bpm => "BPM",
             PhonkPulseMode::AudioBeatSync => "Audio Beat Sync",
         }
     }
@@ -84,14 +84,14 @@ impl BeatEnvelope {
     }
 }
 
-/// Generate a default 130 BPM beat-bump grid covering `[start_secs, end_secs]`.
-pub fn default_130_bpm_beats(start_secs: f64, end_secs: f64) -> Vec<f64> {
-    let step = 60.0 / 130.0;
+/// Generate an even beat-bump grid at `bpm` covering `[start_secs, end_secs]`.
+pub fn bpm_grid_beats(start_secs: f64, end_secs: f64, bpm: f64) -> Vec<f64> {
+    let step = 60.0 / bpm.clamp(10.0, 1000.0);
     let mut out = Vec::new();
     let s = start_secs.max(0.0);
     let e = end_secs.max(s);
     let mut t = s;
-    while t <= e + 1e-4 && out.len() < 400 {
+    while t <= e + 1e-4 && out.len() < 1000 {
         out.push((t * 1000.0).round() / 1000.0);
         t += step;
     }
@@ -440,6 +440,10 @@ fn default_one_f32() -> f32 {
     1.0
 }
 
+fn default_phonk_bpm() -> f32 {
+    130.0
+}
+
 fn default_tuff_color_shift_strength() -> f32 {
     0.75
 }
@@ -508,17 +512,26 @@ pub struct VideoEffect {
     /// Phonk: rhythmic beat-pump toggle (legacy bool kept in sync with `phonk_pulse_mode`).
     #[serde(default = "default_true")]
     pub phonk_pulse: bool,
-    /// Phonk: Beat Pump mode (`Off`, `130 BPM`, or `Audio Beat Sync`).
+    /// Phonk: Beat Pump mode (`Off`, `BPM`, or `Audio Beat Sync`).
     #[serde(default = "default_phonk_pulse_mode")]
     pub phonk_pulse_mode: PhonkPulseMode,
+    /// Phonk: user-editable BPM for fixed-BPM Beat Pump mode (default `130.0`).
+    #[serde(default = "default_phonk_bpm")]
+    pub phonk_bpm: f32,
+    /// Phonk: toggle RGB chromatic aberration split (default `true`).
+    #[serde(default = "default_true")]
+    pub phonk_rgb_split: bool,
     /// Phonk: gritty drift-phonk grain & moody edge vignette (default `true`).
     #[serde(default = "default_true")]
     pub phonk_grain: bool,
     /// Phonk: flash the tint color on every beat in both live preview and export (default `false`).
     #[serde(default)]
     pub phonk_color_flash: bool,
+    /// Phonk: independent Color Flash strength multiplier (0.0..=10.0, default `1.0`).
+    #[serde(default = "default_one_f32")]
+    pub phonk_flash_strength: f32,
     /// Phonk: independent Beat Bump strength multiplier (0.0..=10.0, default `1.0`).
-    /// Scales beat-pump zoom, beat RGB-split boost, and optional beat Color Flash independently of overall Phonk strength.
+    /// Scales beat-pump zoom and beat RGB-split boost independently of overall Phonk strength.
     #[serde(default = "default_one_f32")]
     pub phonk_bump_strength: f32,
     /// Phonk: optional manually-edited beat bump timestamps (timeline seconds).
@@ -565,8 +578,11 @@ impl VideoEffect {
             audio_enabled: true,
             phonk_pulse: true,
             phonk_pulse_mode: PhonkPulseMode::Fixed130Bpm,
+            phonk_bpm: 130.0,
+            phonk_rgb_split: true,
             phonk_grain: true,
             phonk_color_flash: false,
+            phonk_flash_strength: 1.0,
             phonk_bump_strength: 1.0,
             phonk_custom_beats: None,
             tuff_color_shift: false,
@@ -636,9 +652,11 @@ pub enum PixelEffectOpKind {
     Phonk {
         strength: f32,
         bump_strength: f32,
+        flash_strength: f32,
         tint_color: [u8; 3],
         beat_hit: f32,
         pulse: bool,
+        rgb_split: bool,
         grain: bool,
         color_flash: bool,
     },
@@ -841,21 +859,25 @@ impl EvaluatedEffectsPreview {
                 PixelEffectOpKind::Phonk {
                     strength,
                     bump_strength,
+                    flash_strength,
                     tint_color,
                     beat_hit,
                     pulse,
+                    rgb_split,
                     grain,
                     color_flash,
                 } => {
                     11u8.hash(&mut h);
                     ((strength * 100.0).round() as u32).hash(&mut h);
                     ((bump_strength * 100.0).round() as u32).hash(&mut h);
+                    ((flash_strength * 100.0).round() as u32).hash(&mut h);
                     tint_color.hash(&mut h);
                     ((beat_hit * 100.0).round() as u32).hash(&mut h);
                     pulse.hash(&mut h);
+                    rgb_split.hash(&mut h);
                     grain.hash(&mut h);
                     color_flash.hash(&mut h);
-                    if pulse || grain {
+                    if pulse || grain || color_flash {
                         time_dependent = true;
                     }
                 }
@@ -1136,6 +1158,8 @@ pub fn evaluate_effects_preview_with_beats(
             EffectKind::Phonk => {
                 let ps = inten.clamp(0.01, 100.0);
                 let bs = fx.phonk_bump_strength.clamp(0.0, 10.0);
+                let fs = fx.phonk_flash_strength.clamp(0.0, 10.0);
+                let bps = (fx.phonk_bpm.clamp(10.0, 1000.0) as f64) / 60.0;
                 let elapsed = (time_secs - fx.start_secs).max(0.0);
                 let pulse_mode = fx.effective_phonk_pulse_mode();
                 let beat_hit = if pulse_mode == PhonkPulseMode::Off {
@@ -1146,18 +1170,19 @@ pub fn evaluate_effects_preview_with_beats(
                     match pulse_mode {
                         PhonkPulseMode::Off => 0.0,
                         PhonkPulseMode::Fixed130Bpm => {
-                            let beat_phase = ((elapsed * 2.1667) % 1.0) as f32;
+                            let beat_phase = ((elapsed * bps) % 1.0) as f32;
                             (-beat_phase * 7.5).exp()
                         }
                         PhonkPulseMode::AudioBeatSync => beats
                             .map(|b| b.sample_at(time_secs))
                             .unwrap_or_else(|| {
-                                let beat_phase = ((elapsed * 2.1667) % 1.0) as f32;
+                                let beat_phase = ((elapsed * bps) % 1.0) as f32;
                                 (-beat_phase * 7.5).exp()
                             }),
                     }
                 };
                 let pulse_on = pulse_mode != PhonkPulseMode::Off && bs > 0.001;
+                let flash_on = pulse_mode != PhonkPulseMode::Off && fx.phonk_color_flash && fs > 0.001;
                 if pulse_on && beat_hit > 0.02 {
                     let punch_zoom = 1.0 + (0.075 * beat_hit * bs).clamp(0.0, 1.5);
                     if fx.main_clip_only {
@@ -1170,11 +1195,13 @@ pub fn evaluate_effects_preview_with_beats(
                     kind: PixelEffectOpKind::Phonk {
                         strength: ps,
                         bump_strength: bs,
+                        flash_strength: fs,
                         tint_color: fx.color,
                         beat_hit,
                         pulse: pulse_on,
+                        rgb_split: fx.phonk_rgb_split,
                         grain: fx.phonk_grain,
-                        color_flash: fx.phonk_color_flash,
+                        color_flash: flash_on,
                     },
                     region: None,
                     post_composite: !fx.main_clip_only,
@@ -1675,29 +1702,36 @@ fn apply_single_pixel_op(
         PixelEffectOpKind::Phonk {
             strength,
             bump_strength,
+            flash_strength,
             tint_color,
             beat_hit,
             pulse,
+            rgb_split,
             grain,
             color_flash,
         } => {
             // Drift Phonk / Brazilian Phonk edit look:
-            // - Pulsing RGB chromatic aberration split (widens on the beat!)
+            // - Optional pulsing RGB chromatic aberration split (widens on the beat!)
             // - Crushed deep shadows + aggressive high-contrast neon purple/magenta/custom grade
             // - Optional toggleable beat-synced Color Flash + smooth dark radial vignette + gritty grain
             let ps = strength.clamp(0.01, 100.0);
             let bs = bump_strength.clamp(0.0, 10.0);
+            let fs = flash_strength.clamp(0.0, 10.0);
             let src = buf[..width * height * 4].to_vec();
             let wi = width as i32;
             let hi = height as i32;
             let max_shift = ((width / 2).saturating_sub(1)).max(2) as f32;
-            let base_shift = 4.0 * ps;
-            let pulse_shift = if pulse { beat_hit * 10.0 * bs } else { 0.0 };
-            let shift = (base_shift + pulse_shift).round().clamp(1.0, max_shift) as i32;
-            let vshift = (shift / 3).max(1);
+            let (shift, vshift) = if rgb_split {
+                let base_shift = 4.0 * ps;
+                let pulse_shift = if pulse { beat_hit * 10.0 * bs } else { 0.0 };
+                let s = (base_shift + pulse_shift).round().clamp(1.0, max_shift) as i32;
+                (s, (s / 3).max(1))
+            } else {
+                (0, 0)
+            };
             let contrast = (1.42 + 0.36 * ps).clamp(1.05, 8.0);
-            let flash_alpha = if pulse && color_flash {
-                (0.24 * beat_hit * bs).clamp(0.0, 0.75)
+            let flash_alpha = if color_flash && beat_hit > 0.005 {
+                (0.24 * beat_hit * fs).clamp(0.0, 0.92)
             } else {
                 0.0
             };
@@ -2645,14 +2679,25 @@ fn compile_single_post_composite_filter(
             // + optional toggleable beat Color Flash!
             let ps = inten.clamp(0.01, 100.0);
             let bs = (fx.phonk_bump_strength as f64).clamp(0.0, 10.0);
+            let fs = (fx.phonk_flash_strength as f64).clamp(0.0, 10.0);
+            let bpm = (fx.phonk_bpm as f64).clamp(10.0, 1000.0);
+            let beat_period = (60.0 / bpm).max(0.06);
+            let beat_decay_rate = 7.5 / beat_period;
+            let beat_flash_dur = (beat_period * 0.20).clamp(0.03, 0.12);
             let pulse_mode = fx.effective_phonk_pulse_mode();
-            let pulse_on = pulse_mode != PhonkPulseMode::Off && bs > 0.001;
-            let max_shift = ((ow / 2).saturating_sub(1) as f64).max(2.0);
-            let shift = (5.5 * ps.sqrt() + if pulse_on { 3.5 * bs } else { 0.0 })
-                .round()
-                .clamp(1.0, max_shift) as i32;
-            let vshift = (shift / 3).max(1);
-            let rgbs = build_safe_rgbashift_chain(shift, vshift);
+            let beat_active = pulse_mode != PhonkPulseMode::Off;
+            let pulse_on = beat_active && bs > 0.001;
+            let flash_on = beat_active && fx.phonk_color_flash && fs > 0.001;
+            let rgbs_part = if fx.phonk_rgb_split {
+                let max_shift = ((ow / 2).saturating_sub(1) as f64).max(2.0);
+                let shift = (5.5 * ps.sqrt() + if pulse_on { 3.5 * bs } else { 0.0 })
+                    .round()
+                    .clamp(1.0, max_shift) as i32;
+                let vshift = (shift / 3).max(1);
+                format!(",{}", build_safe_rgbashift_chain(shift, vshift))
+            } else {
+                String::new()
+            };
             let contrast = (1.42 + 0.36 * ps).clamp(1.05, 5.0);
             let sat = (1.28 + 0.25 * ps).clamp(1.0, 3.0);
             let gamma = (0.86 / (1.0 + 0.08 * (ps - 1.0).max(0.0))).clamp(0.35, 0.96);
@@ -2677,7 +2722,7 @@ fn compile_single_post_composite_filter(
             // Chunk into <= 64 beats per balanced-tree `scale` expression so FFmpeg's `av_expr_parse`
             // never hits its AST recursion depth or node-count limit (`Cannot allocate memory`) on long clips!
             let zoom_amp = (0.075 * bs).clamp(0.0, 1.5);
-            let explicit_beats: Option<&[f64]> = if !pulse_on {
+            let explicit_beats: Option<&[f64]> = if !beat_active {
                 None
             } else if let Some(custom) = &fx.phonk_custom_beats {
                 Some(custom.as_slice())
@@ -2716,16 +2761,18 @@ fn compile_single_post_composite_filter(
                     stages
                 }
             } else {
-                let z = format!("(1+{zoom_amp:.4}*exp(-mod(max(0\\,t-{rs:.4})\\,0.4615)*16.25))");
+                let z = format!(
+                    "(1+{zoom_amp:.4}*exp(-mod(max(0\\,t-{rs:.4})\\,{beat_period:.4})*{beat_decay_rate:.3}))"
+                );
                 format!(
                     ",scale=w='trunc({ow}*{z}/2)*2':h='trunc({oh}*{z}/2)*2':eval=frame:flags=bilinear,crop=w={ow}:h={oh}:x='(iw-{ow})*0.5':y='(ih-{oh})*0.5':exact=1,setsar=1"
                 )
             };
-            // Optional toggleable Color Flash (OFF by default so export matches preview!)
+            // Optional toggleable Color Flash with independent `phonk_flash_strength` (OFF by default!)
             // Chunk into <= 100 beats per balanced-tree `drawbox` enable expression to avoid FFmpeg eval ENOMEM.
-            let pulse_flash_part = if fx.phonk_color_flash && pulse_on {
+            let pulse_flash_part = if flash_on {
                 if let Some(active_beats) = explicit_beats {
-                    let fa = (0.20 * bs).clamp(0.02, 0.65);
+                    let fa = (0.20 * fs).clamp(0.01, 0.90);
                     let mut terms: Vec<String> = Vec::new();
                     for &bt in active_beats {
                         let rt = (bt - clip_start) / spd.max(0.05);
@@ -2751,9 +2798,9 @@ fn compile_single_post_composite_filter(
                         stages
                     }
                 } else {
-                    let fa = (0.18 * bs).clamp(0.02, 0.65);
+                    let fa = (0.18 * fs).clamp(0.01, 0.90);
                     format!(
-                        ",drawbox=x=0:y=0:w=iw:h=ih:color=0x{:02X}{:02X}{:02X}@{fa:.3}:t=fill:enable='lt(mod(t-{rs:.4},0.4615),0.09)'",
+                        ",drawbox=x=0:y=0:w=iw:h=ih:color=0x{:02X}{:02X}{:02X}@{fa:.3}:t=fill:enable='lt(mod(t-{rs:.4},{beat_period:.4}),{beat_flash_dur:.3})'",
                         fx.color[0], fx.color[1], fx.color[2]
                     )
                 }
@@ -2762,7 +2809,7 @@ fn compile_single_post_composite_filter(
             };
             let tag = format!("{tag_prefix}ph{fx_idx}");
             Some(format!(
-                "split[{tag}bg][{tag}fg];[{tag}fg]format=rgba,{rgbs},eq=contrast={contrast:.2}:saturation={sat:.2}:brightness=-0.04:gamma={gamma:.2},colorbalance=rs={cb_r:.2}:gs={cb_g:.2}:bs={cb_b:.2}:rm={cb_r:.2}:gm={cb_g:.2}:bm={cb_b:.2}:rh={cb_r:.2}:gh={cb_g:.2}:bh={cb_b:.2},vignette=angle={vig_angle:.3}{grain_part}{zoom_pump_part}{pulse_flash_part}[{tag}p];[{tag}bg][{tag}p]overlay=x=0:y=0:format=auto:enable='between(t,{rs:.4},{re:.4})'"
+                "split[{tag}bg][{tag}fg];[{tag}fg]format=rgba{rgbs_part},eq=contrast={contrast:.2}:saturation={sat:.2}:brightness=-0.04:gamma={gamma:.2},colorbalance=rs={cb_r:.2}:gs={cb_g:.2}:bs={cb_b:.2}:rm={cb_r:.2}:gm={cb_g:.2}:bm={cb_b:.2}:rh={cb_r:.2}:gh={cb_g:.2}:bh={cb_b:.2},vignette=angle={vig_angle:.3}{grain_part}{zoom_pump_part}{pulse_flash_part}[{tag}p];[{tag}bg][{tag}p]overlay=x=0:y=0:format=auto:enable='between(t,{rs:.4},{re:.4})'"
             ))
         }
         EffectKind::Tuff => {
@@ -3540,6 +3587,58 @@ mod tests {
             long_out.status.success(),
             "220-beat Phonk FFmpeg filtergraph must not hit eval ENOMEM: {}",
             String::from_utf8_lossy(&long_out.stderr)
+        );
+
+        // Independent Phonk Flash strength meter: works even with bump_strength = 0.0 and scales export alpha
+        let mut ph_fl = VideoEffect::new(34, EffectKind::Phonk, 0.0, 2.0);
+        ph_fl.phonk_pulse_mode = PhonkPulseMode::AudioBeatSync;
+        ph_fl.phonk_custom_beats = Some(vec![0.5]);
+        ph_fl.phonk_bump_strength = 0.0;
+        ph_fl.phonk_color_flash = true;
+        ph_fl.phonk_flash_strength = 2.0;
+        let vf_fl = compile_post_composite_effects_ffmpeg_filters_with_beats(
+            &[ph_fl.clone()],
+            0.0,
+            2.0,
+            1.0,
+            160,
+            120,
+            &[],
+        );
+        assert!(
+            vf_fl[0].contains("@0.400:") && !vf_fl[0].contains("eval=frame"),
+            "Phonk flash_strength=2.0 with bump_strength=0.0 must emit @0.400 drawbox without scale zoom: {}",
+            vf_fl[0]
+        );
+        let ev_fl = evaluate_effects_preview_with_beats(&[ph_fl.clone()], 0.51, None);
+        assert!((ev_fl.post_zoom_factor - 1.0).abs() < 0.001);
+        let out_fl_hi = apply_pixel_effects_preview(&img, w, h, &ev_fl);
+        ph_fl.phonk_flash_strength = 0.0;
+        let ev_fl0 = evaluate_effects_preview_with_beats(&[ph_fl], 0.51, None);
+        let out_fl_lo = apply_pixel_effects_preview(&img, w, h, &ev_fl0);
+        assert_ne!(
+            out_fl_hi, out_fl_lo,
+            "Phonk flash_strength must visibly change live preview flash intensity independently of bump_strength"
+        );
+
+        // Custom BPM & optional RGB Split toggle in Phonk mode (preview + FFmpeg export)
+        let mut ph_bpm = VideoEffect::new(35, EffectKind::Phonk, 0.0, 3.0);
+        ph_bpm.phonk_pulse_mode = PhonkPulseMode::Fixed130Bpm;
+        ph_bpm.phonk_bpm = 60.0; // 1.0s period
+        ph_bpm.phonk_rgb_split = false;
+        let ev_at_1s = evaluate_effects_preview_with_beats(&[ph_bpm.clone()], 1.01, None);
+        let ev_at_half = evaluate_effects_preview_with_beats(&[ph_bpm.clone()], 0.50, None);
+        assert!(
+            ev_at_1s.post_zoom_factor > ev_at_half.post_zoom_factor + 0.04,
+            "Custom 60 BPM Phonk must pump at 1.01s ({}) and relax at 0.50s ({})",
+            ev_at_1s.post_zoom_factor,
+            ev_at_half.post_zoom_factor
+        );
+        let vf_bpm = compile_post_composite_effects_ffmpeg_filters(&[ph_bpm], 0.0, 3.0, 1.0, 160, 120);
+        assert!(
+            vf_bpm[0].contains("1.0000") && !vf_bpm[0].contains("rgbashift"),
+            "60 BPM Phonk with rgb_split=false must use 1.0000s period and omit rgbashift: {}",
+            vf_bpm[0]
         );
     }
 }
