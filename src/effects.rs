@@ -2433,6 +2433,24 @@ fn build_safe_noise_chain(total_strength: u32) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Combine FFmpeg expression terms into a balanced binary sum tree `((a+b)+(c+d))` so
+/// `libavutil/eval.c` AST recursion depth stays `O(log2 N)` instead of `O(N)` (which
+/// overflows FFmpeg's ~100-frame expression stack with `ENOMEM / Cannot allocate memory`).
+fn balanced_sum_expr(terms: &[String]) -> String {
+    match terms.len() {
+        0 => "0".to_string(),
+        1 => terms[0].clone(),
+        n => {
+            let mid = n / 2;
+            format!(
+                "({}+{})",
+                balanced_sum_expr(&terms[..mid]),
+                balanced_sum_expr(&terms[mid..])
+            )
+        }
+    }
+}
+
 fn compile_single_post_composite_filter(
     fx: &VideoEffect,
     fx_idx: usize,
@@ -2656,6 +2674,8 @@ fn compile_single_post_composite_filter(
                 String::new()
             };
             // Beat-synced Zoom Pump matching live preview (Custom Beats, 130 BPM, or Audio Beat Sync!)
+            // Chunk into <= 64 beats per balanced-tree `scale` expression so FFmpeg's `av_expr_parse`
+            // never hits its AST recursion depth or node-count limit (`Cannot allocate memory`) on long clips!
             let zoom_amp = (0.075 * bs).clamp(0.0, 1.5);
             let explicit_beats: Option<&[f64]> = if !pulse_on {
                 None
@@ -2679,19 +2699,21 @@ fn compile_single_post_composite_filter(
                             hit_terms.push(format!(
                                 "between(t\\,{b0:.3}\\,{b1:.3})*exp(-(t-{b0:.3})*14.0)"
                             ));
-                            if hit_terms.len() >= 80 {
-                                break;
-                            }
                         }
                     }
                 }
                 if hit_terms.is_empty() {
                     String::new()
                 } else {
-                    let z = format!("(1+{zoom_amp:.4}*min(1\\,{}))", hit_terms.join("+"));
-                    format!(
-                        ",scale=w='trunc({ow}*{z}/2)*2':h='trunc({oh}*{z}/2)*2':eval=frame:flags=bilinear,crop=w={ow}:h={oh}:x='(iw-{ow})*0.5':y='(ih-{oh})*0.5':exact=1,setsar=1"
-                    )
+                    let mut stages = String::new();
+                    for chunk in hit_terms.chunks(64) {
+                        let sum = balanced_sum_expr(chunk);
+                        let z = format!("(1+{zoom_amp:.4}*min(1\\,{sum}))");
+                        stages.push_str(&format!(
+                            ",scale=w='trunc({ow}*{z}/2)*2':h='trunc({oh}*{z}/2)*2':eval=frame:flags=bilinear,crop=w={ow}:h={oh}:x='(iw-{ow})*0.5':y='(ih-{oh})*0.5':exact=1,setsar=1"
+                        ));
+                    }
+                    stages
                 }
             } else {
                 let z = format!("(1+{zoom_amp:.4}*exp(-mod(max(0\\,t-{rs:.4})\\,0.4615)*16.25))");
@@ -2700,6 +2722,7 @@ fn compile_single_post_composite_filter(
                 )
             };
             // Optional toggleable Color Flash (OFF by default so export matches preview!)
+            // Chunk into <= 100 beats per balanced-tree `drawbox` enable expression to avoid FFmpeg eval ENOMEM.
             let pulse_flash_part = if fx.phonk_color_flash && pulse_on {
                 if let Some(active_beats) = explicit_beats {
                     let fa = (0.20 * bs).clamp(0.02, 0.65);
@@ -2711,22 +2734,21 @@ fn compile_single_post_composite_filter(
                             let b1 = (rt + 0.10).min(re);
                             if b1 > b0 + 0.005 {
                                 terms.push(format!("between(t,{b0:.3},{b1:.3})"));
-                                if terms.len() >= 110 {
-                                    break;
-                                }
                             }
                         }
                     }
                     if terms.is_empty() {
                         String::new()
                     } else {
-                        format!(
-                            ",drawbox=x=0:y=0:w=iw:h=ih:color=0x{:02X}{:02X}{:02X}@{fa:.3}:t=fill:enable='{}'",
-                            fx.color[0],
-                            fx.color[1],
-                            fx.color[2],
-                            terms.join("+")
-                        )
+                        let mut stages = String::new();
+                        for chunk in terms.chunks(100) {
+                            let en = balanced_sum_expr(chunk);
+                            stages.push_str(&format!(
+                                ",drawbox=x=0:y=0:w=iw:h=ih:color=0x{:02X}{:02X}{:02X}@{fa:.3}:t=fill:enable='{en}'",
+                                fx.color[0], fx.color[1], fx.color[2],
+                            ));
+                        }
+                        stages
                     }
                 } else {
                     let fa = (0.18 * bs).clamp(0.02, 0.65);
@@ -3486,6 +3508,38 @@ mod tests {
             vf_custom[0].contains("between(t\\,0.350\\,") && vf_custom[0].contains("between(t\\,1.150\\,"),
             "Phonk custom beats must compile directly into FFmpeg zoom pump even with empty auto beats: {}",
             vf_custom[0]
+        );
+
+        // Regression test: 220 beats (like a 60s+ clip with Audio Beat Sync + Color Flash) must NOT
+        // overflow FFmpeg's `av_expr_parse` recursion stack / node limit (`Cannot allocate memory`)!
+        let many_beats: Vec<f64> = (0..220).map(|i| 0.25 + i as f64 * 0.28).collect();
+        let mut ph_long = VideoEffect::new(33, EffectKind::Phonk, 0.0, 65.0);
+        ph_long.phonk_pulse_mode = PhonkPulseMode::AudioBeatSync;
+        ph_long.phonk_color_flash = true;
+        let vf_long = compile_post_composite_effects_ffmpeg_filters_with_beats(
+            &[ph_long],
+            0.0,
+            65.0,
+            1.0,
+            160,
+            120,
+            &many_beats,
+        );
+        let long_fc = format!("[0:v]{}[vout]", vf_long.join(","));
+        let long_out = crate::platform::tool_command("ffmpeg")
+            .args([
+                "-v", "error", "-y",
+                "-f", "lavfi", "-i", "testsrc=size=160x120:rate=24:duration=1",
+                "-filter_complex", &long_fc,
+                "-map", "[vout]",
+                "-f", "null", "-",
+            ])
+            .output()
+            .expect("validate 220-beat phonk ffmpeg graph");
+        assert!(
+            long_out.status.success(),
+            "220-beat Phonk FFmpeg filtergraph must not hit eval ENOMEM: {}",
+            String::from_utf8_lossy(&long_out.stderr)
         );
     }
 }
