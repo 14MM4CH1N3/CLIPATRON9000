@@ -81,6 +81,12 @@ const OVERLAY_MEDIA_EXTENSIONS: &[&str] = &[
 ];
 const DROP_IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif", "apng", "avif"];
 
+#[derive(Debug, Clone)]
+struct PendingDropMedia {
+    media_files: Vec<PathBuf>,
+    audio_files: Vec<PathBuf>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SingleClipDropAction {
     LoadInitialSource(PathBuf),
@@ -834,11 +840,8 @@ pub struct ClipatronApp {
     global_output_dir_dialog_rx: Option<mpsc::Receiver<Option<PathBuf>>>,
     show_output_dir_window: bool,
 
-    // Drop-zone rects for appending clips ("+ Add Clip" & Project Bin) and inserting at playhead ("Insert Clip")
-    add_clip_drop_rects: Vec<egui::Rect>,
-    pending_add_clip_drop_rects: Vec<egui::Rect>,
-    insert_clip_drop_rects: Vec<egui::Rect>,
-    pending_insert_clip_drop_rects: Vec<egui::Rect>,
+    // Pending dropped media awaiting user action choice in the 3-box Drop Action popup
+    pending_drop_media: Option<PendingDropMedia>,
 
     // Kdenlive UI layout state
     kdenlive_left_tab: KdenliveLeftTab,
@@ -1167,10 +1170,7 @@ impl ClipatronApp {
             settings_tab: SettingsTab::General,
             global_output_dir_dialog_rx: None,
             show_output_dir_window: false,
-            add_clip_drop_rects: Vec::new(),
-            pending_add_clip_drop_rects: Vec::new(),
-            insert_clip_drop_rects: Vec::new(),
-            pending_insert_clip_drop_rects: Vec::new(),
+            pending_drop_media: None,
             kdenlive_left_tab: KdenliveLeftTab::ProjectBin,
             kdenlive_tool: KdenliveTimelineTool::Select,
             phonk_beat_envelope_key: 0,
@@ -5618,10 +5618,6 @@ impl ClipatronApp {
     }
 
     fn handle_shortcuts_and_drops(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
-            // Keep polling live OS cursor coordinates smoothly while external files are dragged over the window
-            ctx.request_repaint_after(std::time::Duration::from_millis(33));
-        }
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if !dropped.is_empty() {
             let paths: Vec<PathBuf> = dropped.into_iter().filter_map(|f| f.path).collect();
@@ -5630,6 +5626,7 @@ impl ClipatronApp {
                     if self.player.is_playing() {
                         self.player.pause();
                     }
+                    self.pending_drop_media = None;
                     self.app_mode = AppMode::BatchCrawler;
                     self.batch_root_input = paths[0].display().to_string();
                     self.trigger_batch_scan();
@@ -5653,50 +5650,29 @@ impl ClipatronApp {
                     || !self.segments.is_empty()
                     || self.active_load.is_some();
                 let file_paths: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
-                let drop_pos = crate::platform::live_os_cursor_in_window(ctx);
-                let dropped_on_insert_clip = drop_pos.is_some_and(|pos| {
-                    self.insert_clip_drop_rects.iter().any(|r| r.contains(pos))
-                });
-                let dropped_on_add_clip = drop_pos.is_some_and(|pos| {
-                    self.add_clip_drop_rects.iter().any(|r| r.contains(pos))
-                });
-                if has_loaded_source && dropped_on_insert_clip {
-                    let (clip_files, audio_files) = classify_add_clip_drop(&file_paths);
-                    let any_added = !clip_files.is_empty() || !audio_files.is_empty();
-                    if !clip_files.is_empty() {
-                        self.insert_local_clip_paths_at_playhead(clip_files, ctx);
-                    }
-                    if !audio_files.is_empty() {
+                if has_loaded_source {
+                    let (media_files, audio_files) = classify_add_clip_drop(&file_paths);
+                    if !media_files.is_empty() {
+                        // Open the dedicated 3-box Drop Action popup so the user can choose
+                        // Overlay, + Add Clip, or Insert Clip with reliable click/hover feedback.
+                        self.pending_drop_media = Some(PendingDropMedia {
+                            media_files,
+                            audio_files,
+                        });
+                    } else if !audio_files.is_empty() {
                         self.add_external_audio_paths(audio_files, ctx);
-                    }
-                    if !any_added && !file_paths.is_empty() {
+                    } else if !file_paths.is_empty() {
                         self.banner = BannerState::Error(
-                            "Unsupported file type dropped on 'Insert Clip'.".to_string(),
-                        );
-                    }
-                } else if has_loaded_source && dropped_on_add_clip {
-                    let (clip_files, audio_files) = classify_add_clip_drop(&file_paths);
-                    let any_added = !clip_files.is_empty() || !audio_files.is_empty();
-                    if !clip_files.is_empty() {
-                        let count = clip_files.len();
-                        self.push_undo_now();
-                        self.append_local_clip_paths(clip_files, ctx);
-                        if !matches!(self.banner, BannerState::Error(_)) {
-                            self.banner = BannerState::Success(format!(
-                                "Appended {count} clip(s) to timeline sequence."
-                            ));
-                        }
-                    }
-                    if !audio_files.is_empty() {
-                        self.add_external_audio_paths(audio_files, ctx);
-                    }
-                    if !any_added && !file_paths.is_empty() {
-                        self.banner = BannerState::Error(
-                            "Unsupported file type dropped on '+ Add Clip'.".to_string(),
+                            "Unsupported dropped file type. Use Browse in the Source bar to replace the source clip.".to_string(),
                         );
                     }
                 } else {
-                    match classify_single_clip_drop(has_loaded_source, &file_paths) {
+                    match classify_single_clip_drop(false, &file_paths) {
+                        SingleClipDropAction::LoadInitialSource(first) => {
+                            let path_str = first.display().to_string();
+                            self.source_input = path_str.clone();
+                            self.trigger_load(path_str, ctx);
+                        }
                         SingleClipDropAction::AddMedia { overlays, audios } => {
                             if !overlays.is_empty() {
                                 self.add_image_overlay_paths(overlays, ctx);
@@ -5705,18 +5681,7 @@ impl ClipatronApp {
                                 self.add_external_audio_paths(audios, ctx);
                             }
                         }
-                        SingleClipDropAction::LoadInitialSource(first) => {
-                            let path_str = first.display().to_string();
-                            self.source_input = path_str.clone();
-                            self.trigger_load(path_str, ctx);
-                        }
-                        SingleClipDropAction::Unsupported => {
-                            if has_loaded_source && !file_paths.is_empty() {
-                                self.banner = BannerState::Error(
-                                    "Unsupported dropped file type. Use Browse in the Source bar to replace the source clip.".to_string(),
-                                );
-                            }
-                        }
+                        SingleClipDropAction::Unsupported => {}
                     }
                 }
             }
@@ -6188,9 +6153,7 @@ impl ClipatronApp {
                                     !busy && self.add_clips_dialog_rx.is_none(),
                                     egui::Button::new("+ Add Clip").small(),
                                 )
-                                .on_hover_text("Append clip(s) to sequence (or drag & drop here)");
-                            self.pending_add_clip_drop_rects
-                                .push(add_resp.rect.expand(8.0));
+                                .on_hover_text("Append clip(s) to the end of the timeline sequence");
                             if add_resp.clicked() {
                                 self.open_add_clips_picker(ctx);
                             }
@@ -6429,7 +6392,7 @@ impl ClipatronApp {
                         let tab_bar_h = 30.0;
                         let scroll_h = (ui.available_height() - tab_bar_h - 6.0).max(120.0);
 
-                        let bin_area = ScrollArea::vertical()
+                        ScrollArea::vertical()
                             .id_salt("kdenlive_left_dock_scroll")
                             .max_height(scroll_h)
                             .auto_shrink([false, false])
@@ -6621,12 +6584,6 @@ impl ClipatronApp {
                                     self.render_images_controls(ui, ctx, exporting);
                                 }
                             });
-
-                        // Register Project Bin area as a clip-append drop zone!
-                        if self.kdenlive_left_tab == KdenliveLeftTab::ProjectBin {
-                            self.pending_add_clip_drop_rects
-                                .push(bin_area.inner_rect.expand(6.0));
-                        }
 
                         ui.add_space(4.0);
                         ui.separator();
@@ -7098,10 +7055,8 @@ impl ClipatronApp {
                                         .min_size(Vec2::new(add_clip_width, 28.0)),
                                     );
                                     let add_clip_resp = add_clip_btn.on_hover_text(
-                                        "Append one or more videos, GIFs, or images to play right after the current clip(s) — or drag & drop files here",
+                                        "Append one or more videos, GIFs, or images to play right after the current clip(s)",
                                     );
-                                    self.pending_add_clip_drop_rects
-                                        .push(add_clip_resp.rect.expand(8.0));
                                     if add_clip_resp.clicked() {
                                         self.open_add_clips_picker(ctx);
                                     }
@@ -19159,119 +19114,45 @@ impl ClipatronApp {
 
                             ui.separator();
 
-                            // + Add Clip (append) and Insert Clip (at playhead) right beside Audio & Subs controls,
-                            // both acting as live OS drag-and-drop targets!
-                            let hovering_files_btm = ctx.input(|i| !i.raw.hovered_files.is_empty());
-                            let live_cursor_btm = if hovering_files_btm {
-                                crate::platform::live_os_cursor_in_window(ctx)
-                            } else {
-                                None
-                            };
-                            let over_add_btm = live_cursor_btm.is_some_and(|p| {
-                                self.add_clip_drop_rects.iter().any(|r| r.contains(p))
-                            });
-                            let over_ins_btm = live_cursor_btm.is_some_and(|p| {
-                                self.insert_clip_drop_rects.iter().any(|r| r.contains(p))
-                            });
-
-                            let add_lbl = if over_add_btm {
-                                "Drop: Append Clip!"
-                            } else if hovering_files_btm {
-                                "Drop: + Add Clip"
-                            } else {
-                                "+ Add Clip"
-                            };
+                            // + Add Clip (append) and Insert Clip (at playhead) right beside Audio & Subs controls
                             let add_btn = ui
                                 .add_enabled(
                                     !self.is_loading()
                                         && !self.is_exporting()
                                         && self.add_clips_dialog_rx.is_none(),
                                     egui::Button::new(
-                                        RichText::new(add_lbl)
+                                        RichText::new("+ Add Clip")
                                             .strong()
                                             .size(11.5)
-                                            .color(if hovering_files_btm {
-                                                Color32::WHITE
-                                            } else {
-                                                theme::cyan_bright()
-                                            }),
+                                            .color(theme::cyan_bright()),
                                     )
-                                    .fill(if over_add_btm {
-                                        theme::emerald_btn()
-                                    } else if hovering_files_btm {
-                                        theme::cyan_fill()
-                                    } else {
-                                        theme::cyan_dim_bg()
-                                    })
-                                    .stroke(Stroke::new(
-                                        if hovering_files_btm { 1.6_f32 } else { 1.0_f32 },
-                                        if over_add_btm {
-                                            theme::emerald()
-                                        } else {
-                                            theme::cyan()
-                                        },
-                                    ))
-                                    .min_size(Vec2::new(
-                                        if hovering_files_btm { 126.0 } else { 80.0 },
-                                        26.0,
-                                    )),
+                                    .fill(theme::cyan_dim_bg())
+                                    .stroke(Stroke::new(1.0_f32, theme::cyan()))
+                                    .min_size(Vec2::new(80.0, 26.0)),
                                 )
                                 .on_hover_text(
-                                    "Click or drag & drop video(s), GIF(s), or image(s) here to append after the last clip",
+                                    "Append video(s), GIF(s), or image(s) after the last clip",
                                 );
-                            self.pending_add_clip_drop_rects
-                                .push(add_btn.rect.expand(14.0));
                             if add_btn.clicked() {
                                 self.open_add_clips_picker(ctx);
                             }
 
-                            let ins_lbl = if over_ins_btm {
-                                "Drop: Insert Here!"
-                            } else if hovering_files_btm {
-                                "Drop: Insert Clip"
-                            } else {
-                                "Insert Clip"
-                            };
                             let ins_btn = ui
                                 .add_enabled(
                                     has_media && !self.is_exporting(),
                                     egui::Button::new(
-                                        RichText::new(ins_lbl)
+                                        RichText::new("Insert Clip")
                                             .strong()
                                             .size(11.5)
-                                            .color(if hovering_files_btm {
-                                                Color32::WHITE
-                                            } else {
-                                                theme::text_primary()
-                                            }),
+                                            .color(theme::text_primary()),
                                     )
-                                    .fill(if over_ins_btm {
-                                        theme::emerald_btn()
-                                    } else if hovering_files_btm {
-                                        theme::cyan_fill()
-                                    } else {
-                                        theme::bg_btn_idle()
-                                    })
-                                    .stroke(Stroke::new(
-                                        if hovering_files_btm { 1.6_f32 } else { 1.0_f32 },
-                                        if over_ins_btm {
-                                            theme::emerald()
-                                        } else if hovering_files_btm {
-                                            theme::cyan_bright()
-                                        } else {
-                                            theme::border_well()
-                                        },
-                                    ))
-                                    .min_size(Vec2::new(
-                                        if hovering_files_btm { 126.0 } else { 78.0 },
-                                        26.0,
-                                    )),
+                                    .fill(theme::bg_btn_idle())
+                                    .stroke(Stroke::new(1.0_f32, theme::border_well()))
+                                    .min_size(Vec2::new(78.0, 26.0)),
                                 )
                                 .on_hover_text(
-                                    "Click or drag & drop video(s), GIF(s), or image(s) here to insert at the current playhead (splits active clip)",
+                                    "Insert video(s), GIF(s), or image(s) at the current playhead (splits active clip)",
                                 );
-                            self.pending_insert_clip_drop_rects
-                                .push(ins_btn.rect.expand(14.0));
                             if ins_btn.clicked() {
                                 if let Some(paths) = rfd::FileDialog::new()
                                     .add_filter("Media", OVERLAY_MEDIA_EXTENSIONS)
@@ -21062,12 +20943,7 @@ impl ClipatronApp {
                 }
 
                 let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
-                let hover_over_clip_drop = hovering_files
-                    && crate::platform::live_os_cursor_in_window(ctx).is_some_and(|p| {
-                        self.add_clip_drop_rects.iter().any(|r| r.contains(p))
-                            || self.insert_clip_drop_rects.iter().any(|r| r.contains(p))
-                    });
-                if hovering_files && !hover_over_clip_drop {
+                if hovering_files && !self.player.has_media() && self.segments.is_empty() {
                     painter.rect(
                         outer_rect,
                         CornerRadius::same(6),
@@ -21075,15 +20951,10 @@ impl ClipatronApp {
                         Stroke::new(2.0_f32, theme::cyan()),
                         egui::StrokeKind::Inside,
                     );
-                    let drop_msg = if self.player.has_media() {
-                        "Drop here to add as overlay (or drop on 'Insert Clip' / '+ Add Clip' below)"
-                    } else {
-                        "Drop video file to load"
-                    };
                     painter.text(
                         inner_rect.center(),
                         Align2::CENTER_CENTER,
-                        drop_msg,
+                        "Drop video file to load",
                         egui::FontId::proportional(19.0),
                         theme::cyan_bright(),
                     );
@@ -28002,18 +27873,336 @@ impl ClipatronApp {
     }
 
     fn render_clip_drop_target_popup(&mut self, ctx: &egui::Context) {
-        let hovered_files = ctx.input(|i| i.raw.hovered_files.clone());
-        if hovered_files.is_empty() || self.is_exporting() {
+        if self.is_exporting() {
+            self.pending_drop_media = None;
             return;
         }
         let has_loaded_source =
             self.player.has_media() || !self.segments.is_empty() || self.active_load.is_some();
         if !has_loaded_source {
+            self.pending_drop_media = None;
             return;
         }
 
-        // If all hovered file paths are known and are audio-only, show a clean single audio banner;
-        // otherwise show the 3 large unmistakable Drop Target Cards!
+        let screen = ctx.screen_rect();
+
+        // Phase 2: Interactive 3-box Drop Action popup shown right after dropping media files.
+        // Uses native egui hover & click (100% reliable on Wayland, X11, Windows, and macOS —
+        // no OS pointer-polling bugs during Wayland/XWayland XDND grabs!).
+        if let Some(pending) = self.pending_drop_media.clone() {
+            enum ChosenDropAction {
+                Overlay,
+                AppendClip,
+                InsertClip,
+                Cancel,
+            }
+            let mut chosen: Option<ChosenDropAction> = None;
+
+            // Keyboard shortcuts while the Drop Action popup is open
+            ctx.input_mut(|i| {
+                if i.consume_key(Modifiers::NONE, Key::Escape) {
+                    chosen = Some(ChosenDropAction::Cancel);
+                } else if i.consume_key(Modifiers::NONE, Key::Num1)
+                    || i.consume_key(Modifiers::NONE, Key::Enter)
+                {
+                    chosen = Some(ChosenDropAction::Overlay);
+                } else if i.consume_key(Modifiers::NONE, Key::Num2) {
+                    chosen = Some(ChosenDropAction::AppendClip);
+                } else if i.consume_key(Modifiers::NONE, Key::Num3) {
+                    chosen = Some(ChosenDropAction::InsertClip);
+                }
+            });
+
+            let subtitle_files = if pending.media_files.len() == 1 {
+                pending.media_files[0]
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("1 media file")
+                    .to_string()
+            } else {
+                format!("{} media files", pending.media_files.len())
+            };
+
+            egui::Area::new(egui::Id::new("clip_drop_action_modal_overlay"))
+                .order(egui::Order::Foreground)
+                .interactable(true)
+                .fixed_pos(screen.min)
+                .show(ctx, |ui| {
+                    let modal_w = (screen.width() * 0.80)
+                        .clamp(520.0, 940.0)
+                        .min(screen.width() - 28.0);
+                    let modal_h = 286.0_f32;
+                    let modal_rect =
+                        Rect::from_center_size(screen.center(), Vec2::new(modal_w, modal_h));
+
+                    // Full-screen translucent scrim (click outside modal to cancel)
+                    let scrim_resp = ui.allocate_rect(screen, Sense::click());
+                    ui.painter().rect_filled(
+                        screen,
+                        CornerRadius::ZERO,
+                        Color32::from_rgba_unmultiplied(6, 8, 12, 185),
+                    );
+                    if scrim_resp.clicked()
+                        && scrim_resp
+                            .interact_pointer_pos()
+                            .is_some_and(|p| !modal_rect.contains(p))
+                    {
+                        chosen = Some(ChosenDropAction::Cancel);
+                    }
+
+                    // Modal card container
+                    let painter = ui.painter();
+                    painter.rect(
+                        modal_rect,
+                        CornerRadius::same(12),
+                        theme::bg_panel(),
+                        Stroke::new(2.0_f32, theme::cyan()),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.text(
+                        pos2(modal_rect.center().x, modal_rect.min.y + 26.0),
+                        Align2::CENTER_CENTER,
+                        "ADD DROPPED MEDIA",
+                        FontId::proportional(18.0),
+                        theme::cyan_bright(),
+                    );
+                    painter.text(
+                        pos2(modal_rect.center().x, modal_rect.min.y + 49.0),
+                        Align2::CENTER_CENTER,
+                        format!("{subtitle_files}  •  Click an action below (or press 1 / 2 / 3)"),
+                        FontId::proportional(12.0),
+                        theme::text_secondary(),
+                    );
+
+                    // 3 huge truly interactive side-by-side cards
+                    let pad_x = 18.0_f32;
+                    let gap = 14.0_f32;
+                    let cards_top = modal_rect.min.y + 70.0;
+                    let cards_bottom = modal_rect.max.y - 46.0;
+                    let inner_w = (modal_rect.width() - pad_x * 2.0 - gap * 2.0).max(180.0);
+                    let card_w = inner_w / 3.0;
+
+                    let overlay_card = Rect::from_min_max(
+                        pos2(modal_rect.min.x + pad_x, cards_top),
+                        pos2(modal_rect.min.x + pad_x + card_w, cards_bottom),
+                    );
+                    let add_card = Rect::from_min_max(
+                        pos2(overlay_card.max.x + gap, cards_top),
+                        pos2(overlay_card.max.x + gap + card_w, cards_bottom),
+                    );
+                    let insert_card = Rect::from_min_max(
+                        pos2(add_card.max.x + gap, cards_top),
+                        pos2(add_card.max.x + gap + card_w, cards_bottom),
+                    );
+
+                    let render_card = |rect: Rect,
+                                           id_salt: &str,
+                                           accent: Color32,
+                                           hotkey: &str,
+                                           title: &str,
+                                           desc1: &str,
+                                           desc2: &str|
+                     -> bool {
+                        let resp = ui.interact(rect, ui.id().with(id_salt), Sense::click());
+                        let hovered = resp.hovered();
+                        if hovered {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        let fill = if hovered {
+                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 72)
+                        } else {
+                            theme::bg_well()
+                        };
+                        let stroke = Stroke::new(
+                            if hovered { 3.0_f32 } else { 1.4_f32 },
+                            if hovered {
+                                accent
+                            } else {
+                                Color32::from_rgba_unmultiplied(
+                                    accent.r(),
+                                    accent.g(),
+                                    accent.b(),
+                                    125,
+                                )
+                            },
+                        );
+                        let p = ui.painter();
+                        p.rect(
+                            rect,
+                            CornerRadius::same(10),
+                            fill,
+                            stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                        let cx = rect.center().x;
+                        let cy = rect.center().y;
+                        p.text(
+                            pos2(cx, cy - 42.0),
+                            Align2::CENTER_CENTER,
+                            hotkey,
+                            FontId::monospace(11.0),
+                            if hovered { Color32::WHITE } else { accent },
+                        );
+                        p.text(
+                            pos2(cx, cy - 12.0),
+                            Align2::CENTER_CENTER,
+                            title,
+                            FontId::proportional(20.0),
+                            if hovered {
+                                Color32::WHITE
+                            } else {
+                                theme::text_primary()
+                            },
+                        );
+                        p.text(
+                            pos2(cx, cy + 20.0),
+                            Align2::CENTER_CENTER,
+                            desc1,
+                            FontId::proportional(12.0),
+                            if hovered {
+                                Color32::from_rgb(245, 248, 252)
+                            } else {
+                                theme::text_secondary()
+                            },
+                        );
+                        p.text(
+                            pos2(cx, cy + 38.0),
+                            Align2::CENTER_CENTER,
+                            desc2,
+                            FontId::proportional(11.5),
+                            if hovered {
+                                theme::emerald_bright()
+                            } else {
+                                theme::text_muted()
+                            },
+                        );
+                        resp.clicked()
+                    };
+
+                    if render_card(
+                        overlay_card,
+                        "drop_card_overlay",
+                        theme::cyan(),
+                        "[1] LAYER",
+                        "Add as Overlay",
+                        "Place video, GIF, or image",
+                        "on top of the current video",
+                    ) {
+                        chosen = Some(ChosenDropAction::Overlay);
+                    }
+                    if render_card(
+                        add_card,
+                        "drop_card_append",
+                        theme::emerald(),
+                        "[2] APPEND",
+                        "+ Add Clip",
+                        "Append after the last clip",
+                        "in the timeline sequence",
+                    ) {
+                        chosen = Some(ChosenDropAction::AppendClip);
+                    }
+                    if render_card(
+                        insert_card,
+                        "drop_card_insert",
+                        theme::amber(),
+                        "[3] SPLIT & INSERT",
+                        "Insert Clip",
+                        "Split active clip & insert",
+                        "at the current playhead",
+                    ) {
+                        chosen = Some(ChosenDropAction::InsertClip);
+                    }
+
+                    // Bottom cancel button
+                    let cancel_rect = Rect::from_center_size(
+                        pos2(modal_rect.center().x, modal_rect.max.y - 22.0),
+                        Vec2::new(116.0, 26.0),
+                    );
+                    let cancel_resp =
+                        ui.interact(cancel_rect, ui.id().with("drop_card_cancel"), Sense::click());
+                    let cancel_hov = cancel_resp.hovered();
+                    if cancel_hov {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    ui.painter().rect(
+                        cancel_rect,
+                        CornerRadius::same(5),
+                        if cancel_hov {
+                            theme::crimson_bg()
+                        } else {
+                            theme::bg_btn_idle()
+                        },
+                        Stroke::new(
+                            1.0_f32,
+                            if cancel_hov {
+                                theme::crimson()
+                            } else {
+                                theme::border_well()
+                            },
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        cancel_rect.center(),
+                        Align2::CENTER_CENTER,
+                        "Cancel (Esc)",
+                        FontId::proportional(11.5),
+                        if cancel_hov {
+                            theme::crimson_text()
+                        } else {
+                            theme::text_secondary()
+                        },
+                    );
+                    if cancel_resp.clicked() {
+                        chosen = Some(ChosenDropAction::Cancel);
+                    }
+                });
+
+            if let Some(action) = chosen {
+                self.pending_drop_media = None;
+                match action {
+                    ChosenDropAction::Overlay => {
+                        if !pending.media_files.is_empty() {
+                            self.add_image_overlay_paths(pending.media_files, ctx);
+                        }
+                        if !pending.audio_files.is_empty() {
+                            self.add_external_audio_paths(pending.audio_files, ctx);
+                        }
+                    }
+                    ChosenDropAction::AppendClip => {
+                        if !pending.media_files.is_empty() {
+                            let count = pending.media_files.len();
+                            self.push_undo_now();
+                            self.append_local_clip_paths(pending.media_files, ctx);
+                            if !matches!(self.banner, BannerState::Error(_)) {
+                                self.banner = BannerState::Success(format!(
+                                    "Appended {count} clip(s) to timeline sequence."
+                                ));
+                            }
+                        }
+                        if !pending.audio_files.is_empty() {
+                            self.add_external_audio_paths(pending.audio_files, ctx);
+                        }
+                    }
+                    ChosenDropAction::InsertClip => {
+                        if !pending.media_files.is_empty() {
+                            self.insert_local_clip_paths_at_playhead(pending.media_files, ctx);
+                        }
+                        if !pending.audio_files.is_empty() {
+                            self.add_external_audio_paths(pending.audio_files, ctx);
+                        }
+                    }
+                    ChosenDropAction::Cancel => {}
+                }
+            }
+            return;
+        }
+
+        // Phase 1: While dragging external files over the window, show a clean drop cue overlay
+        let hovered_files = ctx.input(|i| i.raw.hovered_files.clone());
+        if hovered_files.is_empty() {
+            return;
+        }
         let known_paths: Vec<&PathBuf> = hovered_files
             .iter()
             .filter_map(|f| f.path.as_ref())
@@ -28029,233 +28218,55 @@ impl ClipatronApp {
                     })
             });
 
-        let screen = ctx.screen_rect();
-        let live_cursor = crate::platform::live_os_cursor_in_window(ctx);
-
         egui::Area::new(egui::Id::new("clip_drop_target_popup_overlay"))
             .order(egui::Order::Foreground)
             .interactable(false)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let painter = ui.painter();
-                // Translucent dark backdrop so the drop cards pop immediately
                 painter.rect_filled(
                     screen,
                     CornerRadius::ZERO,
-                    Color32::from_rgba_unmultiplied(6, 8, 12, 175),
+                    Color32::from_rgba_unmultiplied(6, 8, 12, 165),
                 );
-
-                let modal_w = (screen.width() * 0.80).clamp(520.0, 940.0).min(screen.width() - 28.0);
-                let modal_h = if audio_only { 132.0 } else { 268.0 };
-                let modal_rect = Rect::from_center_size(screen.center(), Vec2::new(modal_w, modal_h));
-
+                let modal_w = (screen.width() * 0.62)
+                    .clamp(420.0, 680.0)
+                    .min(screen.width() - 32.0);
+                let modal_h = 136.0_f32;
+                let modal_rect =
+                    Rect::from_center_size(screen.center(), Vec2::new(modal_w, modal_h));
                 painter.rect(
                     modal_rect,
                     CornerRadius::same(12),
                     theme::bg_panel(),
-                    Stroke::new(2.0_f32, theme::cyan()),
+                    Stroke::new(2.0_f32, if audio_only { theme::emerald() } else { theme::cyan() }),
                     egui::StrokeKind::Inside,
                 );
-
-                if audio_only {
-                    painter.text(
-                        pos2(modal_rect.center().x, modal_rect.center().y - 16.0),
-                        Align2::CENTER_CENTER,
-                        "DROP AUDIO TO ADD TRACK",
-                        FontId::proportional(22.0),
-                        theme::emerald_bright(),
-                    );
-                    painter.text(
-                        pos2(modal_rect.center().x, modal_rect.center().y + 18.0),
-                        Align2::CENTER_CENTER,
-                        "Release anywhere to add as an external audio track on the timeline",
-                        FontId::proportional(13.0),
-                        theme::text_secondary(),
-                    );
-                    return;
-                }
-
-                // Header
                 painter.text(
-                    pos2(modal_rect.center().x, modal_rect.min.y + 26.0),
+                    pos2(modal_rect.center().x, modal_rect.center().y - 16.0),
                     Align2::CENTER_CENTER,
-                    "DROP MEDIA — CHOOSE ACTION",
-                    FontId::proportional(18.0),
-                    theme::cyan_bright(),
+                    if audio_only {
+                        "DROP AUDIO TO ADD TRACK"
+                    } else {
+                        "DROP MEDIA HERE"
+                    },
+                    FontId::proportional(22.0),
+                    if audio_only {
+                        theme::emerald_bright()
+                    } else {
+                        theme::cyan_bright()
+                    },
                 );
                 painter.text(
-                    pos2(modal_rect.center().x, modal_rect.min.y + 48.0),
+                    pos2(modal_rect.center().x, modal_rect.center().y + 18.0),
                     Align2::CENTER_CENTER,
-                    "Move cursor onto a zone and release  •  Audio files always add as audio tracks",
-                    FontId::proportional(11.5),
+                    if audio_only {
+                        "Release anywhere to add as an external audio track on the timeline"
+                    } else {
+                        "Release anywhere to choose: Add as Overlay  •  + Add Clip  •  Insert Clip"
+                    },
+                    FontId::proportional(12.5),
                     theme::text_secondary(),
-                );
-
-                // 3 huge side-by-side drop target cards
-                let pad_x = 18.0_f32;
-                let gap = 14.0_f32;
-                let cards_top = modal_rect.min.y + 68.0;
-                let cards_bottom = modal_rect.max.y - 18.0;
-                let inner_w = (modal_rect.width() - pad_x * 2.0 - gap * 2.0).max(180.0);
-                let card_w = inner_w / 3.0;
-
-                let overlay_card = Rect::from_min_max(
-                    pos2(modal_rect.min.x + pad_x, cards_top),
-                    pos2(modal_rect.min.x + pad_x + card_w, cards_bottom),
-                );
-                let add_card = Rect::from_min_max(
-                    pos2(overlay_card.max.x + gap, cards_top),
-                    pos2(overlay_card.max.x + gap + card_w, cards_bottom),
-                );
-                let insert_card = Rect::from_min_max(
-                    pos2(add_card.max.x + gap, cards_top),
-                    pos2(add_card.max.x + gap + card_w, cards_bottom),
-                );
-
-                // Keep any non-overlapping bottom button rects, strip background rects hidden behind the
-                // Overlay card, and register our giant forgiving popup hitboxes!
-                self.pending_add_clip_drop_rects
-                    .retain(|r| !r.intersects(overlay_card) && !r.intersects(insert_card));
-                self.pending_insert_clip_drop_rects
-                    .retain(|r| !r.intersects(overlay_card) && !r.intersects(add_card));
-                let add_hit = Rect::from_min_max(
-                    pos2(add_card.min.x - gap * 0.45, add_card.min.y - 12.0),
-                    pos2(add_card.max.x + gap * 0.45, add_card.max.y + 18.0),
-                );
-                let insert_hit = Rect::from_min_max(
-                    pos2(insert_card.min.x - gap * 0.45, insert_card.min.y - 12.0),
-                    pos2(insert_card.max.x + pad_x, insert_card.max.y + 18.0),
-                );
-                self.pending_add_clip_drop_rects.push(add_hit);
-                self.pending_insert_clip_drop_rects.push(insert_hit);
-
-                // Match exact drop routing priority in `handle_shortcuts_and_drops` (Insert > Add > Overlay)
-                let over_insert = live_cursor.is_some_and(|p| {
-                    insert_hit.contains(p)
-                        || self
-                            .insert_clip_drop_rects
-                            .iter()
-                            .any(|r| !r.intersects(overlay_card) && r.contains(p))
-                });
-                let over_add = !over_insert
-                    && live_cursor.is_some_and(|p| {
-                        add_hit.contains(p)
-                            || self
-                                .add_clip_drop_rects
-                                .iter()
-                                .any(|r| !r.intersects(overlay_card) && r.contains(p))
-                    });
-                let over_overlay = !over_add && !over_insert;
-
-                let draw_card = |rect: Rect,
-                                 active: bool,
-                                 accent: Color32,
-                                 badge: &str,
-                                 title: &str,
-                                 desc1: &str,
-                                 desc2: &str| {
-                    let fill = if active {
-                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 68)
-                    } else {
-                        theme::bg_well()
-                    };
-                    let stroke = Stroke::new(
-                        if active { 3.0_f32 } else { 1.4_f32 },
-                        if active {
-                            accent
-                        } else {
-                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 120)
-                        },
-                    );
-                    painter.rect(
-                        rect,
-                        CornerRadius::same(10),
-                        fill,
-                        stroke,
-                        egui::StrokeKind::Inside,
-                    );
-                    let cx = rect.center().x;
-                    let cy = rect.center().y;
-                    painter.text(
-                        pos2(cx, cy - 42.0),
-                        Align2::CENTER_CENTER,
-                        badge,
-                        FontId::monospace(11.0),
-                        if active { Color32::WHITE } else { accent },
-                    );
-                    painter.text(
-                        pos2(cx, cy - 12.0),
-                        Align2::CENTER_CENTER,
-                        title,
-                        FontId::proportional(20.0),
-                        if active {
-                            Color32::WHITE
-                        } else {
-                            theme::text_primary()
-                        },
-                    );
-                    painter.text(
-                        pos2(cx, cy + 20.0),
-                        Align2::CENTER_CENTER,
-                        desc1,
-                        FontId::proportional(12.0),
-                        if active {
-                            Color32::from_rgb(245, 248, 252)
-                        } else {
-                            theme::text_secondary()
-                        },
-                    );
-                    painter.text(
-                        pos2(cx, cy + 38.0),
-                        Align2::CENTER_CENTER,
-                        desc2,
-                        FontId::proportional(11.5),
-                        if active {
-                            theme::emerald_bright()
-                        } else {
-                            theme::text_muted()
-                        },
-                    );
-                };
-
-                draw_card(
-                    overlay_card,
-                    over_overlay,
-                    theme::cyan(),
-                    if over_overlay { "● ACTIVE TARGET" } else { "LAYER" },
-                    "Add as Overlay",
-                    "Place video, GIF, or image",
-                    if over_overlay {
-                        "Release to layer on top!"
-                    } else {
-                        "on top of the current video"
-                    },
-                );
-                draw_card(
-                    add_card,
-                    over_add,
-                    theme::emerald(),
-                    if over_add { "● ACTIVE TARGET" } else { "APPEND" },
-                    "+ Add Clip",
-                    "Append after the last clip",
-                    if over_add {
-                        "Release to append clip!"
-                    } else {
-                        "in the timeline sequence"
-                    },
-                );
-                draw_card(
-                    insert_card,
-                    over_insert,
-                    theme::amber(),
-                    if over_insert { "● ACTIVE TARGET" } else { "SPLIT & INSERT" },
-                    "Insert Clip",
-                    "Split active clip & insert",
-                    if over_insert {
-                        "Release to insert at playhead!"
-                    } else {
-                        "at the current playhead"
-                    },
                 );
             });
     }
@@ -28304,6 +28315,7 @@ impl ClipatronApp {
         self.phonk_beat_editor_dragging_idx = None;
         self.phonk_beat_editor_zoom = 1.0;
         self.phonk_beat_editor_view_start = 0.0;
+        self.pending_drop_media = None;
         self.fx_preview_texture = None;
         self.fx_preview_key = None;
         self.viewport_zone_select_effect_id = None;
@@ -28512,8 +28524,6 @@ impl eframe::App for ClipatronApp {
 
         self.maybe_autosave();
         self.render_global_output_dir_window(ctx);
-        self.add_clip_drop_rects = std::mem::take(&mut self.pending_add_clip_drop_rects);
-        self.insert_clip_drop_rects = std::mem::take(&mut self.pending_insert_clip_drop_rects);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
