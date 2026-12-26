@@ -2701,8 +2701,12 @@ fn compile_single_post_composite_filter(
                 String::new()
             };
             let tag = format!("{tag_prefix}hv{fx_idx}");
+            // Force planar RGB (`format=gbrp`) into `blend=all_mode=screen`! `blend` does not
+            // support packed `rgba`, so without `format=gbrp` FFmpeg negotiates YUV (`yuv444p` /
+            // `yuv420p`) after `eq`, where screening chroma U=128,V=128 -> U=192,V=192 turns the
+            // entire frame bright purple/magenta instead of warm golden-white bloom.
             Some(format!(
-                "split[{tag}bg][{tag}fg];[{tag}fg]format=rgba,split[{tag}s1][{tag}s2];[{tag}s2]boxblur=luma_radius={rad}:luma_power={power}:chroma_radius={rad}:chroma_power={power},eq=brightness={bright:.2}:saturation=1.22[{tag}bl];[{tag}s1][{tag}bl]blend=all_mode=screen:all_opacity={op:.2},colorbalance=rs={cb_rs:.2}:gs={cb_gs:.2}:bs=-0.04:rh={cb_rh:.2}:gh={cb_gh:.2}:bh=0.06,eq=brightness={bright:.2}:gamma={gamma:.2}{wash_suffix}[{tag}p];[{tag}bg][{tag}p]overlay=x=0:y=0:format=auto:enable='between(t,{rs:.4},{re:.4})'"
+                "split[{tag}bg][{tag}fg];[{tag}fg]format=gbrp,split[{tag}s1][{tag}s2];[{tag}s2]boxblur=luma_radius={rad}:luma_power={power}:chroma_radius={rad}:chroma_power={power},eq=brightness={bright:.2}:saturation=1.22,format=gbrp[{tag}bl];[{tag}s1][{tag}bl]blend=all_mode=screen:all_opacity={op:.2},colorbalance=rs={cb_rs:.2}:gs={cb_gs:.2}:bs=-0.04:rh={cb_rh:.2}:gh={cb_gh:.2}:bh=0.06,eq=brightness={bright:.2}:gamma={gamma:.2}{wash_suffix},format=rgba[{tag}p];[{tag}bg][{tag}p]overlay=x=0:y=0:format=auto:enable='between(t,{rs:.4},{re:.4})'"
             ))
         }
         EffectKind::LostMedia => {
@@ -3838,6 +3842,51 @@ mod tests {
             "Preview shake at 0.2x speed @ 0.03s ({:?}) must match 1.0x speed @ 0.006s ({:?})",
             ev_slow.shake_offset_norm,
             ev_fast_equiv.shake_offset_norm
+        );
+    }
+
+    #[test]
+    fn heaven_mode_ffmpeg_export_blends_in_rgb_not_purple_yuv() {
+        let fx = VideoEffect::new(50, EffectKind::Heaven, 0.0, 2.0);
+        let filters = compile_post_composite_effects_ffmpeg_filters(&[fx], 0.0, 2.0, 1.0, 160, 160);
+        assert_eq!(filters.len(), 1);
+        assert!(
+            filters[0].contains("format=gbrp"),
+            "Heaven blend must force planar RGB (format=gbrp): {}",
+            filters[0]
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_png = dir.path().join("heaven_gray.png");
+        let st = crate::platform::tool_command("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x303030:s=160x160:d=0.5",
+                "-filter_complex",
+                &format!("[0:v]{}[v]", filters[0]),
+                "-map",
+                "[v]",
+                "-frames:v",
+                "1",
+            ])
+            .arg(&out_png)
+            .status()
+            .expect("run ffmpeg heaven");
+        assert!(st.success(), "Heaven FFmpeg filter must succeed");
+        let img = image::open(&out_png).expect("open heaven png").to_rgb8();
+        let px = img.get_pixel(80, 80);
+        // Warm golden-white glow on neutral dark gray: R >= G > B (never purple/magenta where B > G!)
+        assert!(
+            px[0] >= px[1] && px[1] > px[2],
+            "Heaven Mode on neutral gray must produce warm golden-white (R>=G>B), not purple/magenta! Got RGB=({}, {}, {})",
+            px[0],
+            px[1],
+            px[2]
         );
     }
 }
