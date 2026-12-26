@@ -733,8 +733,9 @@ fn attach_anim_source_inputs(
             } else if crate::media::is_animated_image_codec(&sl.seg.media.video_codec) {
                 cmd.arg("-i").arg(&sl.seg.media.path);
             } else {
+                let raw_dur = (sl.local_dur * sl.seg.effective_speed()).max(0.05);
                 cmd.args(["-ss", &format!("{:.6}", sl.local_start)])
-                    .args(["-t", &format!("{:.6}", sl.local_dur)])
+                    .args(["-t", &format!("{raw_dur:.6}")])
                     .arg("-i")
                     .arg(&sl.seg.media.path);
             }
@@ -779,7 +780,22 @@ fn build_anim_video_graph(
             || (speed_segs.len() == 1 && (speed_segs[0].2 - speed).abs() > 0.001));
     let comp_speed = if has_speed_regions { 1.0 } else { speed };
     let speed_changed = (comp_speed - 1.0).abs() > 0.001;
-    let is_multi_or_still = !is_image_seq && (slices.len() > 1 || slices[0].seg.is_still_image);
+    let min_seg_spd = speed_segs
+        .iter()
+        .map(|s| s.2)
+        .fold(1.0_f64, f64::min)
+        .max(0.05);
+    // When slow-mo speed regions (<1.0x) are active, keep a higher working framerate before
+    // the final speed-region split/concat so slow-mo zones + Shake stay smooth at full output FPS.
+    let work_fps = if has_speed_regions && min_seg_spd < 0.999 {
+        (fps / min_seg_spd).clamp(fps, 60.0)
+    } else {
+        fps
+    };
+    let is_multi_or_still = !is_image_seq
+        && (slices.len() > 1
+            || slices[0].seg.is_still_image
+            || (slices[0].seg.effective_speed() - 1.0).abs() > 0.001);
 
     let resize_filter = build_resize_filter(
         layers.out_w,
@@ -815,8 +831,8 @@ fn build_anim_video_graph(
             let chain = match sub {
                 Some(track) if track.is_bitmap_subtitle() => {
                     format!(
-                        "[{si}:v:0][{si}:s:{}]overlay=eof_action=pass,fps={fps:.4},{slice_resize},format=rgba,setpts=PTS-STARTPTS{lbl}",
-                        track.track_index
+                        "[{si}:v:0][{si}:s:{}]overlay=eof_action=pass,setpts=PTS-STARTPTS,fps={work_fps:.4},{slice_resize},format=rgba,trim=duration={:.6},setpts=PTS-STARTPTS{lbl}",
+                        track.track_index, sl.local_dur
                     )
                 }
                 Some(track) => {
@@ -828,25 +844,33 @@ fn build_anim_video_graph(
                     }
                     f.push(sub_f);
                     f.push("setpts=PTS-STARTPTS".to_string());
-                    f.push(format!("fps={fps:.4}"));
+                    f.push(format!("fps={work_fps:.4}"));
                     f.push(slice_resize.clone());
                     f.push("format=rgba".to_string());
+                    f.push(format!("trim=duration={:.6},setpts=PTS-STARTPTS", sl.local_dur));
                     format!("[{si}:v:0]{}{lbl}", f.join(","))
                 }
                 None => {
                     let mut f = Vec::new();
+                    let seg_spd = sl.seg.effective_speed();
                     if !sl.seg.is_still_image
                         && crate::media::is_animated_image_codec(&sl.seg.media.video_codec)
                     {
+                        let raw_dur = (sl.local_dur * seg_spd).max(0.05);
                         f.push(format!(
-                            "trim=start={:.6}:duration={:.6},setpts=PTS-STARTPTS",
-                            sl.local_start, sl.local_dur
+                            "trim=start={:.6}:duration={raw_dur:.6},setpts=PTS-STARTPTS",
+                            sl.local_start
                         ));
                     }
-                    f.push(format!("fps={fps:.4}"));
+                    if !sl.seg.is_still_image && (seg_spd - 1.0).abs() > 0.001 {
+                        f.push(format!("setpts=(PTS-STARTPTS)/{seg_spd:.6}"));
+                    } else {
+                        f.push("setpts=PTS-STARTPTS".to_string());
+                    }
+                    f.push(format!("fps={work_fps:.4}"));
                     f.push(slice_resize.clone());
                     f.push("format=rgba".to_string());
-                    f.push("setpts=PTS-STARTPTS".to_string());
+                    f.push(format!("trim=duration={:.6},setpts=PTS-STARTPTS", sl.local_dur));
                     format!("[{si}:v:0]{}{lbl}", f.join(","))
                 }
             };
@@ -887,7 +911,7 @@ fn build_anim_video_graph(
                 if speed_changed {
                     c.push_str(&format!(",setpts=(PTS-STARTPTS)/{speed:.6}"));
                 }
-                c.push_str(&format!(",fps={fps:.4},{crop_then_resize}[vbase]"));
+                c.push_str(&format!(",fps={work_fps:.4},{crop_then_resize}[vbase]"));
                 c
             }
             Some(track) => {
@@ -903,7 +927,7 @@ fn build_anim_video_graph(
                 } else if sl0.local_start > 0.0001 {
                     f.push("setpts=PTS-STARTPTS".to_string());
                 }
-                f.push(format!("fps={fps:.4}"));
+                f.push(format!("fps={work_fps:.4}"));
                 f.push(crop_then_resize);
                 format!("[0:v:0]{}[vbase]", f.join(","))
             }
@@ -923,7 +947,7 @@ fn build_anim_video_graph(
                 {
                     f.push("setpts=PTS-STARTPTS".to_string());
                 }
-                f.push(format!("fps={fps:.4}"));
+                f.push(format!("fps={work_fps:.4}"));
                 f.push(crop_then_resize);
                 format!("[0:v:0]{}[vbase]", f.join(","))
             }
@@ -995,7 +1019,7 @@ fn build_anim_video_graph(
             let rel_e = (s1 - req.start_secs).max(rel_s + 0.005);
             let out_lbl = format!("[asvo{i}]");
             parts.push(format!(
-                "[asv{i}]trim=start={rel_s:.6}:end={rel_e:.6},setpts=(PTS-STARTPTS)/{seg_spd:.6}{out_lbl}"
+                "[asv{i}]trim=start={rel_s:.6}:end={rel_e:.6},setpts=(PTS-STARTPTS)/{seg_spd:.6},fps={fps:.4},setpts=PTS-STARTPTS{out_lbl}"
             ));
             cat_ins.push(out_lbl);
         }
@@ -2346,6 +2370,221 @@ mod tests {
             (probed_spd.duration_secs - 2.0).abs() <= 0.35,
             "GIF with 2x speed region on 1..3s should have ~2.0s duration (got {:.2}s)",
             probed_spd.duration_secs
+        );
+    }
+
+    #[test]
+    fn multi_segment_shake_speed_tuff_heaven_and_slowmo_speed_regions_export_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_path = dir.path().join("src_multi_shake.mp4");
+        let st = crate::platform::tool_command("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=240x320:rate=30:duration=6.0",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=6.0",
+                "-c:v",
+                "mpeg4",
+                "-q:v",
+                "5",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&src_path)
+            .status()
+            .expect("gen src");
+        assert!(st.success());
+
+        // Also verify rotated phone video metadata (Display Matrix 90 deg) reports portrait dimensions
+        let rot_raw = dir.path().join("rotated_phone_raw.mp4");
+        let rot_path = dir.path().join("rotated_phone.mp4");
+        let st_rot0 = crate::platform::tool_command("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=24:duration=1.0",
+                "-c:v",
+                "mpeg4",
+                "-q:v",
+                "5",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&rot_raw)
+            .status()
+            .expect("gen rotated raw");
+        assert!(st_rot0.success());
+        let st_rot = crate::platform::tool_command("ffmpeg")
+            .args(["-y", "-v", "error", "-display_rotation", "90", "-i"])
+            .arg(&rot_raw)
+            .args(["-c", "copy"])
+            .arg(&rot_path)
+            .status()
+            .expect("apply display_rotation");
+        assert!(st_rot.success());
+        let rot_info = probe_media(&rot_path, None, None, false).expect("probe rotated");
+        assert_eq!(
+            (rot_info.width, rot_info.height),
+            (180, 320),
+            "90-degree rotated phone video must report portrait display dimensions"
+        );
+
+        let info = probe_media(&src_path, None, None, false).expect("probe");
+        let mut s0 = crate::media::ClipSegment::from_media(1, info.clone());
+        s0.trim_start_secs = 0.5;
+        s0.trim_end_secs = Some(2.0);
+        let mut s1 = crate::media::ClipSegment::from_media(2, info.clone());
+        s1.trim_start_secs = 2.0;
+        s1.trim_end_secs = Some(3.8);
+        let mut s2 = crate::media::ClipSegment::from_media(3, info.clone());
+        s2.trim_start_secs = 3.8;
+        s2.trim_end_secs = Some(4.5);
+        let segs = vec![s0, s1, s2]; // total 4.0s
+
+        let mut fx_shake1 = crate::effects::VideoEffect::new(1, crate::effects::EffectKind::Shake, 1.0, 1.8);
+        fx_shake1.intensity = 1.95;
+        fx_shake1.shake_speed = 0.2;
+        let fx_tuff = crate::effects::VideoEffect::new(2, crate::effects::EffectKind::Tuff, 1.3, 3.2);
+        let fx_shake2 = crate::effects::VideoEffect::new(3, crate::effects::EffectKind::Shake, 3.0, 3.5);
+        let mut fx_heaven = crate::effects::VideoEffect::new(4, crate::effects::EffectKind::Heaven, 3.2, 4.0);
+        fx_heaven.intensity = 2.0;
+        let effects = vec![fx_shake1, fx_tuff, fx_shake2, fx_heaven];
+
+        // Verify Shake never uses dynamic `scale=eval=frame` (prevents mid-stream reconfig glitches)
+        let compiled_fx = crate::effects::compile_post_composite_effects_ffmpeg_filters(
+            &effects, 0.0, 4.0, 1.0, 240, 320,
+        );
+        assert!(
+            !compiled_fx.iter().any(|f| f.contains("eval=frame")),
+            "Shake/Tuff/Heaven chain must not use mid-stream eval=frame resizing: {compiled_fx:?}"
+        );
+
+        let speed_regions = vec![
+            crate::export::SpeedRegion {
+                id: 1,
+                start_secs: 0.0,
+                end_secs: 1.0,
+                speed: 0.5,
+                enabled: true,
+            },
+            crate::export::SpeedRegion {
+                id: 2,
+                start_secs: 3.2,
+                end_secs: 4.0,
+                speed: 0.5,
+                enabled: true,
+            },
+        ];
+        // Expected duration: 1.0/0.5 + 2.2/1.0 + 0.8/0.5 = 2.0 + 2.2 + 1.6 = 5.8s
+        let avail = AvailableEncoders::detect();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // 1) GIF export
+        let out_gif = dir.path().join("multi_shake_slowmo.gif");
+        let greq = AnimExportRequest {
+            media: info.clone(),
+            segments: segs.clone(),
+            output_path: out_gif,
+            start_secs: 0.0,
+            end_secs: 4.0,
+            speed: 1.0,
+            format: AnimFormat::Gif,
+            advanced: AnimAdvancedSettings::from_preset(AnimFormat::Gif, QualityPreset::Medium, 20.0),
+            resolution: ResolutionPreset::Original,
+            aspect_ratio: AspectRatioMode::Original,
+            custom_aspect: None,
+            aspect_fit: AspectFitMode::Crop,
+            custom_width: None,
+            custom_height: None,
+            subtitle_track: None,
+            caption: CaptionConfig::default(),
+            overlays: Vec::new(),
+            effects: effects.clone(),
+            speed_regions: speed_regions.clone(),
+            target_size_mb: Some(10.0),
+            allow_resolution_resize: true,
+        };
+        let (gp, gsz) = run_anim_export_sync(
+            &greq,
+            &avail,
+            &dir.path().join("w_gif_ms"),
+            &cancel,
+            &|_| {},
+        )
+        .expect("multi-segment shake + slow-mo GIF export must succeed");
+        assert!(gsz > 1000);
+        let gprobed = probe_media(&gp, None, None, false).expect("probe gif");
+        assert!(
+            (gprobed.duration_secs - 5.8).abs() <= 0.45,
+            "GIF duration should match ~5.8s (got {:.2}s)",
+            gprobed.duration_secs
+        );
+
+        // 2) MP4 export — intentionally pass a libx264 `"slow"` preset to verify cross-encoder safety!
+        let mut adv_x264_preset = crate::export::AdvancedExportSettings::from_preset(
+            crate::export::CodecPreset::H264,
+            QualityPreset::High,
+            &avail,
+        );
+        adv_x264_preset.encoder_preset = "slow".to_string();
+        let out_mp4 = dir.path().join("multi_shake_slowmo.mp4");
+        let vreq = crate::export::ExportRequest {
+            media: info,
+            segments: segs,
+            output_path: out_mp4,
+            start_secs: 0.0,
+            end_secs: 4.0,
+            speed: 1.0,
+            codec: crate::export::CodecPreset::H264,
+            advanced: adv_x264_preset,
+            resolution: ResolutionPreset::Original,
+            aspect_ratio: AspectRatioMode::Original,
+            custom_aspect: None,
+            aspect_fit: AspectFitMode::Crop,
+            custom_width: None,
+            custom_height: None,
+            web_optimize: false,
+            target_size_mb: None,
+            allow_resolution_resize: true,
+            include_video: true,
+            audio_track: Some(0),
+            source_audio: crate::export::SourceAudioSettings::default(),
+            external_audios: Vec::new(),
+            subtitle_track: None,
+            caption: CaptionConfig::default(),
+            overlays: Vec::new(),
+            effects,
+            speed_regions,
+            audio_effect_regions: Vec::new(),
+            output_fps: None,
+        };
+        let (vp, vsz) = crate::export::run_export_sync(
+            &vreq,
+            &avail,
+            &dir.path().join("w_mp4_ms"),
+            &cancel,
+            &|_| {},
+        )
+        .expect("multi-segment shake + slow-mo MP4 export must succeed even with cross-encoder preset");
+        assert!(vsz > 2000);
+        let vprobed = probe_media(&vp, None, None, false).expect("probe mp4");
+        assert!(
+            (vprobed.duration_secs - 5.8).abs() <= 0.35 && !vprobed.audio_tracks.is_empty(),
+            "MP4 duration should match ~5.8s with audio (got {:.2}s)",
+            vprobed.duration_secs
         );
     }
 }

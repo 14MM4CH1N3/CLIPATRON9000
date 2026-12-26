@@ -2357,7 +2357,7 @@ pub(crate) enum ExportError {
     Message(String),
 }
 
-fn run_export_sync(
+pub(crate) fn run_export_sync(
     req: &ExportRequest,
     avail: &AvailableEncoders,
     pass_log_dir: &Path,
@@ -3055,6 +3055,7 @@ fn build_ffmpeg_command(
                             f.push("setpts=PTS-STARTPTS".to_string());
                             f.push(slice_resize.clone());
                             f.push(format!("fps={seq_fps_str}"));
+                            f.push(format!("trim=duration={:.6},setpts=PTS-STARTPTS", sl.local_dur));
                             f.push("format=yuv420p".to_string());
                             format!("[{si}:v:0]{}{lbl}", f.join(","))
                         }
@@ -3077,6 +3078,7 @@ fn build_ffmpeg_command(
                             }
                             f.push(slice_resize.clone());
                             f.push(format!("fps={seq_fps_str}"));
+                            f.push(format!("trim=duration={:.6},setpts=PTS-STARTPTS", sl.local_dur));
                             f.push("format=yuv420p".to_string());
                             format!("[{si}:v:0]{}{lbl}", f.join(","))
                         }
@@ -3237,13 +3239,16 @@ fn build_ffmpeg_command(
                 let k = speed_segs.len();
                 let split_outs: Vec<String> = (0..k).map(|i| format!("[spv{i}]")).collect();
                 fc_parts.push(format!("{current_v}split={k}{}", split_outs.join("")));
+                let seg_fps_str = cfr_fps_str
+                    .clone()
+                    .unwrap_or_else(|| format_ffmpeg_fps(base_seq_fps.clamp(1.0, 240.0)));
                 let mut cat_ins = Vec::with_capacity(k);
                 for (i, &(s0, s1, seg_spd)) in speed_segs.iter().enumerate() {
                     let rel_s = (s0 - req.start_secs).max(0.0);
                     let rel_e = (s1 - req.start_secs).max(rel_s + 0.005);
                     let out_lbl = format!("[spvo{i}]");
                     fc_parts.push(format!(
-                        "[spv{i}]trim=start={rel_s:.6}:end={rel_e:.6},setpts=(PTS-STARTPTS)/{seg_spd:.6}{out_lbl}"
+                        "[spv{i}]trim=start={rel_s:.6}:end={rel_e:.6},setpts=(PTS-STARTPTS)/{seg_spd:.6},fps=fps={seg_fps_str},setpts=PTS-STARTPTS{out_lbl}"
                     ));
                     cat_ins.push(out_lbl);
                 }
@@ -3832,7 +3837,15 @@ fn append_video_encoder_args(
     budget: Option<BitrateBudget>,
 ) {
     let adv = &req.advanced;
-    let preset = adv.encoder_preset.trim();
+    let raw_preset = adv.encoder_preset.trim();
+    let valid_presets = preset_choices_for_encoder(encoder);
+    let preset = if !raw_preset.is_empty()
+        && (valid_presets.is_empty() || valid_presets.contains(&raw_preset))
+    {
+        raw_preset
+    } else {
+        ""
+    };
 
     if let Some(b) = budget {
         let v = b.video_kbps;

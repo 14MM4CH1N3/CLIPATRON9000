@@ -2287,13 +2287,18 @@ fn compile_effects_ffmpeg_filters_tagged(
             }
             EffectKind::Bounce => {
                 let zoom_pad = (1.08 + 0.06 * inten).clamp(1.08, 3.5);
-                let max_pad_y = ((oh as f64) * (zoom_pad - 1.0) * 0.48).max(2.0);
-                let amp_y = (oh as f64 * (0.08 * inten).min(0.48)).clamp(2.0, max_pad_y);
+                let sw = ((((ow as f64) * zoom_pad).round() as u32).max(ow + 4) + 1) & !1;
+                let sh = ((((oh as f64) * zoom_pad).round() as u32).max(oh + 4) + 1) & !1;
+                let pad_x = (sw - ow) as f64;
+                let pad_y = (sh - oh) as f64;
+                let max_amp_y = (pad_y * 0.48).max(1.0);
+                let amp_y = (oh as f64 * (0.08 * inten).min(0.48)).clamp(1.0, max_amp_y);
                 let freq = (8.0 * (1.0 + 0.22 * (inten - 1.0).max(0.0)).min(6.0)).clamp(8.0, 48.0);
-                let sw = format!("if(between(t\\,{rs:.4}\\,{re:.4})\\,trunc({ow}*{zoom_pad:.4}/2)*2\\,{ow})");
-                let sh = format!("if(between(t\\,{rs:.4}\\,{re:.4})\\,trunc({oh}*{zoom_pad:.4}/2)*2\\,{oh})");
+                let tag = format!("{tag_prefix}bnc{fx_idx}");
                 filters.push(format!(
-                    "scale=w='{sw}':h='{sh}':eval=frame:flags=bilinear,crop=w={ow}:h={oh}:x='(iw-{ow})/2':y='if(between(t\\,{rs:.4}\\,{re:.4})\\,max(0\\,(ih-{oh})/2-abs(sin(t*{freq:.2}))*{amp_y:.2})\\,0)':exact=1,setsar=1"
+                    "split[{tag}bg][{tag}fg];[{tag}fg]scale=w={sw}:h={sh}:flags=bilinear,crop=w={ow}:h={oh}:x='{:.2}':y='max(0\\,min({pad_y:.2}\\,{:.2}-abs(sin(t*{freq:.2}))*{amp_y:.2}))':exact=1,setsar=1[{tag}p];[{tag}bg][{tag}p]overlay=x=0:y=0:format=auto:enable='between(t,{rs:.4},{re:.4})'",
+                    pad_x * 0.5,
+                    pad_y * 0.5,
                 ));
             }
             EffectKind::ZoomIn | EffectKind::ZoomOut => {
@@ -2327,18 +2332,26 @@ fn compile_effects_ffmpeg_filters_tagged(
             }
             EffectKind::Shake => {
                 let zoom_pad = (1.08 + 0.045 * inten).clamp(1.08, 4.0);
-                let max_pad_x = ((ow as f64) * (zoom_pad - 1.0) * 0.48).max(2.0);
-                let max_pad_y = ((oh as f64) * (zoom_pad - 1.0) * 0.48).max(2.0);
-                let amp_x = (ow as f64 * (0.022 * inten).min(0.48)).clamp(2.0, max_pad_x);
-                let amp_y = (oh as f64 * (0.022 * inten).min(0.48)).clamp(2.0, max_pad_y);
+                let sw = ((((ow as f64) * zoom_pad).round() as u32).max(ow + 4) + 1) & !1;
+                let sh = ((((oh as f64) * zoom_pad).round() as u32).max(oh + 4) + 1) & !1;
+                let pad_x = (sw - ow) as f64;
+                let pad_y = (sh - oh) as f64;
+                let max_amp_x = (pad_x * 0.48).max(1.0);
+                let max_amp_y = (pad_y * 0.48).max(1.0);
+                let amp_x = (ow as f64 * (0.022 * inten).min(0.48)).clamp(1.0, max_amp_x);
+                let amp_y = (oh as f64 * (0.022 * inten).min(0.48)).clamp(1.0, max_amp_y);
                 let spd_mul = (fx.shake_speed as f64).clamp(0.02, 20.0);
                 let freq = (1.0 + 0.18 * (inten - 1.0).max(0.0)).min(5.0) * spd_mul;
                 let fx_s = 53.0 * freq;
                 let fy_s = 67.0 * freq;
-                let sw = format!("if(between(t\\,{rs:.4}\\,{re:.4})\\,trunc({ow}*{zoom_pad:.4}/2)*2\\,{ow})");
-                let sh = format!("if(between(t\\,{rs:.4}\\,{re:.4})\\,trunc({oh}*{zoom_pad:.4}/2)*2\\,{oh})");
+                let tag = format!("{tag_prefix}shk{fx_idx}");
+                // Use a constant-size split + fixed scale + crop + timed overlay instead of
+                // `scale=eval=frame` so Shake NEVER changes frame dimensions or SAR mid-stream
+                // (preventing filtergraph reconfig glitches in downstream Heaven/Tuff/speed-region concat).
                 filters.push(format!(
-                    "scale=w='{sw}':h='{sh}':eval=frame:flags=bilinear,crop=w={ow}:h={oh}:x='if(between(t\\,{rs:.4}\\,{re:.4})\\,(iw-{ow})/2+sin(t*{fx_s:.2})*{amp_x:.2}\\,0)':y='if(between(t\\,{rs:.4}\\,{re:.4})\\,(ih-{oh})/2+cos(t*{fy_s:.2})*{amp_y:.2}\\,0)':exact=1,setsar=1"
+                    "split[{tag}bg][{tag}fg];[{tag}fg]scale=w={sw}:h={sh}:flags=bilinear,crop=w={ow}:h={oh}:x='max(0\\,min({pad_x:.2}\\,{:.2}+sin(t*{fx_s:.2})*{amp_x:.2}))':y='max(0\\,min({pad_y:.2}\\,{:.2}+cos(t*{fy_s:.2})*{amp_y:.2}))':exact=1,setsar=1[{tag}p];[{tag}bg][{tag}p]overlay=x=0:y=0:format=auto:enable='between(t,{rs:.4},{re:.4})'",
+                    pad_x * 0.5,
+                    pad_y * 0.5,
                 ));
             }
             EffectKind::Flash => {

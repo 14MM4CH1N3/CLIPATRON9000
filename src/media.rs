@@ -173,6 +173,11 @@ struct FfprobeFormat {
 }
 
 #[derive(Deserialize)]
+struct FfprobeSideData {
+    rotation: Option<f64>,
+}
+
+#[derive(Deserialize)]
 struct FfprobeStream {
     codec_type: Option<String>,
     codec_name: Option<String>,
@@ -183,6 +188,8 @@ struct FfprobeStream {
     duration: Option<String>,
     disposition: Option<FfprobeDisposition>,
     tags: Option<FfprobeTags>,
+    #[serde(default)]
+    side_data_list: Vec<FfprobeSideData>,
 }
 
 #[derive(Deserialize)]
@@ -194,6 +201,7 @@ struct FfprobeDisposition {
 struct FfprobeTags {
     language: Option<String>,
     title: Option<String>,
+    rotate: Option<String>,
 }
 
 fn parse_fps(raw: Option<&str>) -> f64 {
@@ -279,8 +287,29 @@ pub fn probe_media(
         return Err("No video stream found in this file.".to_string());
     };
 
-    let width = video_stream.width.unwrap_or(0);
-    let height = video_stream.height.unwrap_or(0);
+    let raw_width = video_stream.width.unwrap_or(0);
+    let raw_height = video_stream.height.unwrap_or(0);
+    // Respect phone/camera display rotation metadata (displaymatrix side_data or tags.rotate)
+    // because FFmpeg auto-rotates decoded frames by default; otherwise portrait phone videos
+    // report swapped landscape dimensions!
+    let rotation_deg = video_stream
+        .side_data_list
+        .iter()
+        .find_map(|sd| sd.rotation)
+        .or_else(|| {
+            video_stream
+                .tags
+                .as_ref()
+                .and_then(|t| t.rotate.as_deref())
+                .and_then(|r| r.trim().parse::<f64>().ok())
+        })
+        .unwrap_or(0.0);
+    let swap_dims = (rotation_deg.round().abs() as i32) % 180 == 90;
+    let (width, height) = if swap_dims {
+        (raw_height, raw_width)
+    } else {
+        (raw_width, raw_height)
+    };
     if width == 0 || height == 0 {
         if let Some(info) = webp_fallback() {
             return Ok(info);
