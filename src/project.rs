@@ -12,7 +12,7 @@ use crate::export::{
     QualityPreset, ResolutionPreset, SourceAudioSettings, SpeedRegion,
 };
 use crate::image_export::{StillImageAdvancedSettings, StillImageFormat};
-use crate::overlay::{OverlayKeyframe, OverlayTransformEffect};
+use crate::overlay::{OverlayKeyframe, OverlayShapeConfig, OverlayTransformEffect};
 
 fn default_still_format() -> StillImageFormat {
     StillImageFormat::Png
@@ -53,6 +53,8 @@ pub struct SavedOverlay {
     pub id: u64,
     pub name: String,
     pub path: PathBuf,
+    #[serde(default)]
+    pub shape: Option<OverlayShapeConfig>,
     pub enabled: bool,
     #[serde(default = "default_true")]
     pub video_enabled: bool,
@@ -252,7 +254,36 @@ mod tests {
             timeline_markers: Vec::new(),
             output_fps: None,
             external_audios: Vec::new(),
-            overlays: Vec::new(),
+            overlays: vec![SavedOverlay {
+                id: 7,
+                name: "Shape: Star".to_string(),
+                path: PathBuf::new(),
+                shape: Some(crate::overlay::ShapeKind::Star.default_config()),
+                enabled: true,
+                video_enabled: true,
+                pos_x: 0.5,
+                pos_y: 0.5,
+                scale: 0.25,
+                rotation_deg: 15.0,
+                opacity: 1.0,
+                start_secs: Some(0.5),
+                end_secs: Some(3.0),
+                keyframes: Vec::new(),
+                applied_transforms: Vec::new(),
+                fade_in_secs: 0.0,
+                fade_out_secs: 0.0,
+                audio_enabled: false,
+                audio_volume: 1.0,
+                audio_pitch_semitones: 0.0,
+                playback_speed: 1.0,
+                loop_playback: true,
+                source_start_secs: 0.0,
+                source_end_secs: None,
+                audio_fx: crate::export::AudioFxSettings::default(),
+                item_effects: Vec::new(),
+                entrance_anim: crate::caption::TextAnimationKind::None,
+                entrance_anim_duration_secs: 0.55,
+            }],
             images_enabled: true,
             effects: vec![VideoEffect::new(1, crate::effects::EffectKind::ZoomIn, 1.0, 4.0)],
             caption: CaptionConfig::default(),
@@ -305,6 +336,11 @@ mod tests {
         assert_eq!(loaded.speed_regions[0].speed, 2.0);
         assert!(!loaded.export_allow_resize);
         assert_eq!(loaded.export_target_mb_input, "15.0");
+        assert_eq!(loaded.overlays.len(), 1);
+        assert_eq!(
+            loaded.overlays[0].shape,
+            Some(crate::overlay::ShapeKind::Star.default_config())
+        );
 
         // AppSettings JSON roundtrip (including custom theme colors & export defaults)
         let mut s = crate::platform::AppSettings::default();

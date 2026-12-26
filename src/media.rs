@@ -6,9 +6,7 @@ use image::{AnimationDecoder, ImageDecoder};
 use serde::Deserialize;
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct TrackInfo {
-    pub stream_index: usize,
     pub track_index: usize,
     pub codec: String,
     pub language: String,
@@ -39,10 +37,8 @@ impl TrackInfo {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct MediaInfo {
     pub path: PathBuf,
-    pub source: String,
     pub title: String,
     pub width: u32,
     pub height: u32,
@@ -178,7 +174,6 @@ struct FfprobeFormat {
 
 #[derive(Deserialize)]
 struct FfprobeStream {
-    index: Option<usize>,
     codec_type: Option<String>,
     codec_name: Option<String>,
     width: Option<u32>,
@@ -228,7 +223,7 @@ fn parse_positive_f64(raw: Option<&str>) -> f64 {
 
 pub fn probe_media(
     path: &Path,
-    source: Option<String>,
+    _source: Option<String>,
     title: Option<String>,
     is_remote: bool,
 ) -> Result<MediaInfo, String> {
@@ -238,7 +233,7 @@ pub fn probe_media(
 
     // Handle static still images (PNG without APNG, JPG/JPEG, BMP, static WebP) directly
     // so images can be loaded as first-class timed clips in the sequence timeline.
-    if let Some(still_info) = try_probe_still_image(path, source.clone(), title.clone(), is_remote) {
+    if let Some(still_info) = try_probe_still_image(path, title.clone(), is_remote) {
         return Ok(still_info);
     }
 
@@ -255,7 +250,7 @@ pub fn probe_media(
         .output()
         .map_err(|err| format!("Could not run ffprobe (is FFmpeg installed?): {err}"))?;
 
-    let webp_fallback = || probe_webp_media_fallback(path, source.clone(), title.clone(), is_remote);
+    let webp_fallback = || probe_webp_media_fallback(path, title.clone(), is_remote);
 
     if !output.status.success() {
         // Older FFmpeg builds (e.g. 6.x) cannot demux animated WebP; fall back to pure-Rust WebP decoder.
@@ -352,7 +347,6 @@ pub fn probe_media(
             Some("audio") => {
                 let idx = audio_tracks.len();
                 audio_tracks.push(TrackInfo {
-                    stream_index: stream.index.unwrap_or(idx),
                     track_index: idx,
                     codec,
                     language,
@@ -362,7 +356,6 @@ pub fn probe_media(
             Some("subtitle") => {
                 let idx = subtitle_tracks.len();
                 subtitle_tracks.push(TrackInfo {
-                    stream_index: stream.index.unwrap_or(idx),
                     track_index: idx,
                     codec,
                     language,
@@ -380,8 +373,7 @@ pub fn probe_media(
         .unwrap_or_else(|| "Untitled Video".to_string());
 
     Ok(MediaInfo {
-        path: canonical.clone(),
-        source: source.unwrap_or_else(|| canonical.display().to_string()),
+        path: canonical,
         title: title.filter(|t| !t.trim().is_empty()).unwrap_or(default_title),
         width,
         height,
@@ -406,7 +398,6 @@ pub fn is_still_image_codec(codec: &str) -> bool {
 /// One clip (video, animated GIF/WebP/APNG, or static still image) in a multi-clip sequence.
 #[derive(Debug, Clone)]
 pub struct ClipSegment {
-    #[allow(dead_code)]
     pub id: u64,
     pub media: MediaInfo,
     pub is_still_image: bool,
@@ -608,7 +599,6 @@ fn probe_webp_timing(path: &Path) -> Option<(f64, f64)> {
 
 fn probe_webp_media_fallback(
     path: &Path,
-    source: Option<String>,
     title: Option<String>,
     is_remote: bool,
 ) -> Option<MediaInfo> {
@@ -622,17 +612,18 @@ fn probe_webp_media_fallback(
         return None;
     }
     let (duration_secs, fps) = sum_animated_frames(decoder.into_frames())?;
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let resolved_title = title
         .filter(|t| !t.trim().is_empty())
         .or_else(|| {
-            path.file_name()
+            canonical
+                .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .filter(|n| !n.is_empty())
         })
         .unwrap_or_else(|| "Animated WebP".to_string());
     Some(MediaInfo {
-        path: path.to_path_buf(),
-        source: source.unwrap_or_else(|| path.display().to_string()),
+        path: canonical,
         title: resolved_title,
         width,
         height,
@@ -730,7 +721,6 @@ fn probe_packet_duration_fallback(path: &Path, fallback_fps: f64) -> Option<f64>
 
 fn try_probe_still_image(
     path: &Path,
-    source: Option<String>,
     title: Option<String>,
     is_remote: bool,
 ) -> Option<MediaInfo> {
@@ -769,15 +759,17 @@ fn try_probe_still_image(
         return None;
     }
 
-    let fallback_title = path
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let fallback_title = canonical
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Image".to_string());
 
     Some(MediaInfo {
-        path: path.to_path_buf(),
-        source: source.unwrap_or_else(|| path.display().to_string()),
-        title: title.unwrap_or(fallback_title),
+        path: canonical,
+        title: title
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or(fallback_title),
         duration_secs: 3.0,
         width: w,
         height: h,

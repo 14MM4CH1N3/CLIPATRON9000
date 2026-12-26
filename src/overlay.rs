@@ -374,11 +374,451 @@ pub fn apply_timed_transform_to_keyframes(
     );
 }
 
+/// Built-in procedural vector shapes that can be placed, styled, resized, rotated,
+/// timed on the timeline, keyframed, and given item effects just like image/video overlays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ShapeKind {
+    Circle,
+    Arrow,
+    DoubleArrow,
+    Star,
+    Rectangle,
+    RoundedRect,
+    Line,
+    Triangle,
+    Heart,
+    Cross,
+}
+
+impl ShapeKind {
+    pub const ALL: [ShapeKind; 10] = [
+        ShapeKind::Circle,
+        ShapeKind::Arrow,
+        ShapeKind::DoubleArrow,
+        ShapeKind::Star,
+        ShapeKind::Rectangle,
+        ShapeKind::RoundedRect,
+        ShapeKind::Line,
+        ShapeKind::Triangle,
+        ShapeKind::Heart,
+        ShapeKind::Cross,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ShapeKind::Circle => "Circle",
+            ShapeKind::Arrow => "Arrow",
+            ShapeKind::DoubleArrow => "Double Arrow",
+            ShapeKind::Star => "Star",
+            ShapeKind::Rectangle => "Rectangle",
+            ShapeKind::RoundedRect => "Rounded Box",
+            ShapeKind::Line => "Line",
+            ShapeKind::Triangle => "Triangle",
+            ShapeKind::Heart => "Heart",
+            ShapeKind::Cross => "Cross",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            ShapeKind::Circle => "Circle",
+            ShapeKind::Arrow => "Arrow",
+            ShapeKind::DoubleArrow => "2-Way",
+            ShapeKind::Star => "Star",
+            ShapeKind::Rectangle => "Box",
+            ShapeKind::RoundedRect => "Round",
+            ShapeKind::Line => "Line",
+            ShapeKind::Triangle => "Triangle",
+            ShapeKind::Heart => "Heart",
+            ShapeKind::Cross => "Cross",
+        }
+    }
+
+    pub fn default_config(self) -> OverlayShapeConfig {
+        match self {
+            ShapeKind::Circle => OverlayShapeConfig {
+                kind: self,
+                fill_color: [255, 55, 55],
+                fill_alpha: 0.0,
+                border_color: [255, 45, 45],
+                border_width: 0.14,
+                length_ratio: 1.0,
+                corner_radius: 0.2,
+                star_points: 5,
+            },
+            ShapeKind::Arrow => OverlayShapeConfig {
+                kind: self,
+                fill_color: [255, 45, 45],
+                fill_alpha: 1.0,
+                border_color: [255, 255, 255],
+                border_width: 0.08,
+                length_ratio: 2.0,
+                corner_radius: 0.2,
+                star_points: 5,
+            },
+            ShapeKind::DoubleArrow => OverlayShapeConfig {
+                kind: self,
+                fill_color: [45, 200, 255],
+                fill_alpha: 1.0,
+                border_color: [255, 255, 255],
+                border_width: 0.08,
+                length_ratio: 2.2,
+                corner_radius: 0.2,
+                star_points: 5,
+            },
+            ShapeKind::Star => OverlayShapeConfig {
+                kind: self,
+                fill_color: [255, 210, 40],
+                fill_alpha: 1.0,
+                border_color: [20, 20, 20],
+                border_width: 0.08,
+                length_ratio: 1.0,
+                corner_radius: 0.2,
+                star_points: 5,
+            },
+            ShapeKind::Rectangle => OverlayShapeConfig {
+                kind: self,
+                fill_color: [255, 165, 30],
+                fill_alpha: 0.22,
+                border_color: [255, 165, 30],
+                border_width: 0.10,
+                length_ratio: 1.5,
+                corner_radius: 0.0,
+                star_points: 5,
+            },
+            ShapeKind::RoundedRect => OverlayShapeConfig {
+                kind: self,
+                fill_color: [35, 145, 255],
+                fill_alpha: 0.85,
+                border_color: [255, 255, 255],
+                border_width: 0.08,
+                length_ratio: 1.6,
+                corner_radius: 0.22,
+                star_points: 5,
+            },
+            ShapeKind::Line => OverlayShapeConfig {
+                kind: self,
+                fill_color: [255, 55, 55],
+                fill_alpha: 1.0,
+                border_color: [255, 255, 255],
+                border_width: 0.06,
+                length_ratio: 3.0,
+                corner_radius: 0.2,
+                star_points: 5,
+            },
+            ShapeKind::Triangle => OverlayShapeConfig {
+                kind: self,
+                fill_color: [255, 195, 25],
+                fill_alpha: 1.0,
+                border_color: [20, 20, 20],
+                border_width: 0.09,
+                length_ratio: 1.0,
+                corner_radius: 0.2,
+                star_points: 5,
+            },
+            ShapeKind::Heart => OverlayShapeConfig {
+                kind: self,
+                fill_color: [255, 50, 110],
+                fill_alpha: 1.0,
+                border_color: [255, 255, 255],
+                border_width: 0.07,
+                length_ratio: 1.0,
+                corner_radius: 0.2,
+                star_points: 5,
+            },
+            ShapeKind::Cross => OverlayShapeConfig {
+                kind: self,
+                fill_color: [50, 220, 120],
+                fill_alpha: 1.0,
+                border_color: [20, 20, 20],
+                border_width: 0.08,
+                length_ratio: 1.0,
+                corner_radius: 0.2,
+                star_points: 5,
+            },
+        }
+    }
+}
+
+fn default_shape_alpha() -> f32 {
+    1.0
+}
+fn default_shape_length_ratio() -> f32 {
+    1.0
+}
+fn default_shape_corner_radius() -> f32 {
+    0.2
+}
+fn default_shape_star_points() -> u8 {
+    5
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverlayShapeConfig {
+    pub kind: ShapeKind,
+    pub fill_color: [u8; 3],
+    #[serde(default = "default_shape_alpha")]
+    pub fill_alpha: f32,
+    pub border_color: [u8; 3],
+    /// Inward border thickness as a fraction of the shape's minor half-extent (`0.0..=0.45`).
+    pub border_width: f32,
+    /// Aspect / length ratio (`width / height`, e.g. `2.5` stretches an arrow/line/box horizontally).
+    #[serde(default = "default_shape_length_ratio")]
+    pub length_ratio: f32,
+    /// Corner roundness (`0.0..=0.5`) used by `ShapeKind::RoundedRect`.
+    #[serde(default = "default_shape_corner_radius")]
+    pub corner_radius: f32,
+    /// Number of star points (`3..=12`) used by `ShapeKind::Star`.
+    #[serde(default = "default_shape_star_points")]
+    pub star_points: u8,
+}
+
+#[inline]
+fn sd_box_2d(px: f32, py: f32, bx: f32, by: f32) -> f32 {
+    let qx = px.abs() - bx;
+    let qy = py.abs() - by;
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0)
+}
+
+#[inline]
+fn sd_polygon_2d(px: f32, py: f32, verts: &[(f32, f32)]) -> f32 {
+    let n = verts.len();
+    if n < 3 {
+        return 1e6;
+    }
+    let mut d2 = (px - verts[0].0).powi(2) + (py - verts[0].1).powi(2);
+    let mut sign = 1.0_f32;
+    let mut j = n - 1;
+    for i in 0..n {
+        let (vx, vy) = verts[i];
+        let (ux, uy) = verts[j];
+        let ex = ux - vx;
+        let ey = uy - vy;
+        let wx = px - vx;
+        let wy = py - vy;
+        let denom = (ex * ex + ey * ey).max(1e-8);
+        let t = ((wx * ex + wy * ey) / denom).clamp(0.0, 1.0);
+        let bx = wx - ex * t;
+        let by = wy - ey * t;
+        d2 = d2.min(bx * bx + by * by);
+        let c1 = py >= vy;
+        let c2 = py < uy;
+        let c3 = ex * wy > ey * wx;
+        if (c1 && c2 && c3) || (!c1 && !c2 && !c3) {
+            sign = -sign;
+        }
+        j = i;
+    }
+    sign * d2.sqrt()
+}
+
+#[inline]
+fn sd_heart_norm(x_in: f32, y: f32) -> f32 {
+    let x = x_in.abs();
+    if y + x > 1.0 {
+        ((x - 0.25).powi(2) + (y - 0.75).powi(2)).sqrt() - (std::f32::consts::SQRT_2 * 0.25)
+    } else {
+        let d_a = x * x + (y - 1.0).powi(2);
+        let m = 0.5 * (x + y).max(0.0);
+        let d_b = (x - m).powi(2) + (y - m).powi(2);
+        let s = if x >= y { 1.0 } else { -1.0 };
+        d_a.min(d_b).sqrt() * s
+    }
+}
+
+/// Rasterize a crisp, anti-aliased RGBA image for any `OverlayShapeConfig`.
+pub fn render_shape_rgba(cfg: &OverlayShapeConfig) -> RgbaImage {
+    let ratio = cfg.length_ratio.clamp(0.2, 8.0);
+    let base = 384.0_f32;
+    let (raw_w, raw_h) = if ratio >= 1.0 {
+        let w = (base * ratio).min(1536.0);
+        let h = (w / ratio).max(96.0);
+        (w, h)
+    } else {
+        let h = (base / ratio).min(1536.0);
+        let w = (h * ratio).max(96.0);
+        (w, h)
+    };
+    let w = (((raw_w.round() as u32).max(64)) + 1) & !1;
+    let h = (((raw_h.round() as u32).max(64)) + 1) & !1;
+
+    let wf = w as f32;
+    let hf = h as f32;
+    let pad = 8.0_f32;
+    let hx = (wf * 0.5 - pad).max(8.0);
+    let hy = (hf * 0.5 - pad).max(8.0);
+    let r_min = hx.min(hy);
+    let bw_px = cfg.border_width.clamp(0.0, 0.45) * r_min;
+    let fa = cfg.fill_alpha.clamp(0.0, 1.0);
+    let fill_rgb = [
+        cfg.fill_color[0] as f32,
+        cfg.fill_color[1] as f32,
+        cfg.fill_color[2] as f32,
+    ];
+    let border_rgb = [
+        cfg.border_color[0] as f32,
+        cfg.border_color[1] as f32,
+        cfg.border_color[2] as f32,
+    ];
+
+    // Precompute polygon vertices once per shape for polygon-based kinds
+    let poly_verts: Vec<(f32, f32)> = match cfg.kind {
+        ShapeKind::Arrow => {
+            let head_len = (hy * 1.15).min(hx * 1.15);
+            let x_neck = hx - head_len;
+            let shaft_hy = hy * 0.34;
+            vec![
+                (-hx, -shaft_hy),
+                (x_neck, -shaft_hy),
+                (x_neck, -hy),
+                (hx, 0.0),
+                (x_neck, hy),
+                (x_neck, shaft_hy),
+                (-hx, shaft_hy),
+            ]
+        }
+        ShapeKind::DoubleArrow => {
+            let head_len = (hy * 0.95).min(hx * 0.65);
+            let x_left = -hx + head_len;
+            let x_right = hx - head_len;
+            let shaft_hy = hy * 0.32;
+            vec![
+                (-hx, 0.0),
+                (x_left, -hy),
+                (x_left, -shaft_hy),
+                (x_right, -shaft_hy),
+                (x_right, -hy),
+                (hx, 0.0),
+                (x_right, hy),
+                (x_right, shaft_hy),
+                (x_left, shaft_hy),
+                (x_left, hy),
+            ]
+        }
+        ShapeKind::Triangle => vec![(0.0, -hy), (hx, hy), (-hx, hy)],
+        ShapeKind::Star => {
+            let pts = cfg.star_points.clamp(3, 12) as usize;
+            let mut v = Vec::with_capacity(pts * 2);
+            let step = std::f32::consts::PI / pts as f32;
+            for i in 0..(pts * 2) {
+                let ang = -std::f32::consts::FRAC_PI_2 + i as f32 * step;
+                let r_mul = if i % 2 == 0 { 1.0 } else { 0.42 };
+                v.push((ang.cos() * hx * r_mul, ang.sin() * hy * r_mul));
+            }
+            v
+        }
+        ShapeKind::Cross => {
+            let arm = r_min * 0.34;
+            let ax = arm.min(hx * 0.8);
+            let ay = arm.min(hy * 0.8);
+            vec![
+                (-ax, -hy),
+                (ax, -hy),
+                (ax, -ay),
+                (hx, -ay),
+                (hx, ay),
+                (ax, ay),
+                (ax, hy),
+                (-ax, hy),
+                (-ax, ay),
+                (-hx, ay),
+                (-hx, -ay),
+                (-ax, -ay),
+            ]
+        }
+        _ => Vec::new(),
+    };
+
+    let cr = (cfg.corner_radius.clamp(0.0, 0.5) * 2.0 * r_min)
+        .min(r_min - 1.0)
+        .max(0.0);
+    let line_half_t = (hy * 0.24).max(10.0).min(hx * 0.45);
+    let line_ax = (hx - line_half_t).max(0.0);
+    let heart_scale = (hx / 0.6036).min(hy / 0.5518);
+    let ellipse_is_circle = (hx - hy).abs() < 0.5;
+    let aa = 1.2_f32;
+
+    let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+    for y in 0..h {
+        let py = (y as f32 + 0.5) - hf * 0.5;
+        let row_off = (y as usize) * (w as usize) * 4;
+        for x in 0..w {
+            let px = (x as f32 + 0.5) - wf * 0.5;
+            let sd = match cfg.kind {
+                ShapeKind::Circle => {
+                    if ellipse_is_circle {
+                        px.hypot(py) - r_min
+                    } else {
+                        let k0 = ((px / hx).powi(2) + (py / hy).powi(2)).sqrt();
+                        if k0 < 1e-6 {
+                            -r_min
+                        } else {
+                            let k1 = ((px / (hx * hx)).powi(2) + (py / (hy * hy)).powi(2)).sqrt();
+                            k0 * (k0 - 1.0) / k1.max(1e-6)
+                        }
+                    }
+                }
+                ShapeKind::Rectangle => sd_box_2d(px, py, hx, hy),
+                ShapeKind::RoundedRect => sd_box_2d(px, py, (hx - cr).max(1.0), (hy - cr).max(1.0)) - cr,
+                ShapeKind::Line => (px - px.clamp(-line_ax, line_ax)).hypot(py) - line_half_t,
+                ShapeKind::Heart => {
+                    let nx = px / hx * 0.6036;
+                    let ny = 0.5518 - (py / hy) * 0.5518;
+                    sd_heart_norm(nx, ny) * heart_scale
+                }
+                ShapeKind::Arrow
+                | ShapeKind::DoubleArrow
+                | ShapeKind::Triangle
+                | ShapeKind::Star
+                | ShapeKind::Cross => sd_polygon_2d(px, py, &poly_verts),
+            };
+
+            let outer_cov = (0.5 - sd / aa).clamp(0.0, 1.0);
+            if outer_cov <= 0.001 {
+                continue;
+            }
+            let (out_r, out_g, out_b, out_a) = if bw_px > 0.25 {
+                let fill_cov = (0.5 - (sd + bw_px) / aa).clamp(0.0, 1.0);
+                let border_cov = (outer_cov - fill_cov).clamp(0.0, 1.0);
+                let a_fill = fill_cov * fa;
+                let a_border = border_cov;
+                let a = (a_fill + a_border).clamp(0.0, 1.0);
+                if a <= 0.001 {
+                    continue;
+                }
+                let inv_a = 1.0 / a;
+                (
+                    ((fill_rgb[0] * a_fill + border_rgb[0] * a_border) * inv_a).clamp(0.0, 255.0),
+                    ((fill_rgb[1] * a_fill + border_rgb[1] * a_border) * inv_a).clamp(0.0, 255.0),
+                    ((fill_rgb[2] * a_fill + border_rgb[2] * a_border) * inv_a).clamp(0.0, 255.0),
+                    a,
+                )
+            } else {
+                let a = (outer_cov * fa).clamp(0.0, 1.0);
+                if a <= 0.001 {
+                    continue;
+                }
+                (fill_rgb[0], fill_rgb[1], fill_rgb[2], a)
+            };
+
+            let idx = row_off + (x as usize) * 4;
+            buf[idx] = out_r.round() as u8;
+            buf[idx + 1] = out_g.round() as u8;
+            buf[idx + 2] = out_b.round() as u8;
+            buf[idx + 3] = (out_a * 255.0).round() as u8;
+        }
+    }
+
+    RgbaImage::from_raw(w, h, buf).unwrap_or_else(|| RgbaImage::new(w, h))
+}
+
 #[derive(Debug, Clone)]
 pub struct ImageOverlay {
     pub id: u64,
     pub name: String,
     pub path: PathBuf,
+    /// When `Some`, this overlay is a built-in procedural editable vector shape (no file on disk required).
+    pub shape: Option<OverlayShapeConfig>,
     pub enabled: bool,
     pub pos_x: f32,              // 0.0..=1.0 normalized center X on video
     pub pos_y: f32,              // 0.0..=1.0 normalized center Y on video
@@ -417,6 +857,66 @@ pub struct ImageOverlay {
 }
 
 impl ImageOverlay {
+    /// Create a built-in editable procedural shape overlay (no disk file needed).
+    pub fn from_shape(id: u64, cfg: OverlayShapeConfig) -> Self {
+        let rgba = render_shape_rgba(&cfg);
+        let w = rgba.width().max(1);
+        let h = rgba.height().max(1);
+        let default_scale = if cfg.length_ratio > 1.6 { 0.36 } else { 0.24 };
+        Self {
+            id,
+            name: format!("Shape: {}", cfg.kind.label()),
+            path: PathBuf::new(),
+            shape: Some(cfg),
+            enabled: true,
+            pos_x: 0.5,
+            pos_y: 0.5,
+            scale: default_scale,
+            rotation_deg: 0.0,
+            opacity: 1.0,
+            start_secs: None,
+            end_secs: None,
+            keyframes: Vec::new(),
+            applied_transforms: Vec::new(),
+            fade_in_secs: 0.0,
+            fade_out_secs: 0.0,
+            image: Arc::new(rgba),
+            anim_frames: Vec::new(),
+            anim_duration_secs: 0.0,
+            is_video: false,
+            video_enabled: true,
+            src_width: w,
+            src_height: h,
+            src_fps: 0.0,
+            has_audio: false,
+            audio_enabled: false,
+            audio_volume: 1.0,
+            audio_pitch_semitones: 0.0,
+            playback_speed: 1.0,
+            loop_playback: true,
+            source_start_secs: 0.0,
+            source_end_secs: None,
+            audio_fx: crate::export::AudioFxSettings::default(),
+            item_effects: Vec::new(),
+            entrance_anim: crate::caption::TextAnimationKind::None,
+            entrance_anim_duration_secs: 0.55,
+        }
+    }
+
+    pub fn is_shape(&self) -> bool {
+        self.shape.is_some()
+    }
+
+    /// Re-rasterize `self.image` (and `src_width`/`src_height`) after editing `self.shape`.
+    pub fn rebuild_shape_image(&mut self) {
+        if let Some(cfg) = &self.shape {
+            let rgba = render_shape_rgba(cfg);
+            self.src_width = rgba.width().max(1);
+            self.src_height = rgba.height().max(1);
+            self.image = Arc::new(rgba);
+        }
+    }
+
     #[cfg(test)]
     pub fn from_rgba_image(id: u64, name: String, path: PathBuf, rgba: RgbaImage) -> Self {
         let w = rgba.width().max(1);
@@ -425,6 +925,7 @@ impl ImageOverlay {
             id,
             name,
             path,
+            shape: None,
             enabled: true,
             pos_x: 0.5,
             pos_y: 0.5,
@@ -488,6 +989,7 @@ impl ImageOverlay {
                     id,
                     name,
                     path,
+                    shape: None,
                     enabled: true,
                     pos_x: 0.5,
                     pos_y: 0.5,
@@ -537,6 +1039,7 @@ impl ImageOverlay {
             id,
             name,
             path,
+            shape: None,
             enabled: true,
             pos_x: 0.5,
             pos_y: 0.5,
@@ -1730,6 +2233,7 @@ fn load_video_overlay(id: u64, name: String, path: PathBuf) -> Result<ImageOverl
         id,
         name,
         path,
+        shape: None,
         enabled: true,
         pos_x: 0.5,
         pos_y: 0.5,
@@ -2028,5 +2532,55 @@ mod tests {
         let p_done = anim_ov.evaluate_pose_at(20.0, 0.0, 25.0);
         assert!(p_start.pos_y < 0.0 && p_start.scale > anim_ov.scale * 1.3);
         assert!((p_done.pos_y - anim_ov.pos_y).abs() < 1e-4);
+    }
+
+    #[test]
+    fn editable_default_shapes_render_with_color_hollow_border_and_length() {
+        for kind in ShapeKind::ALL {
+            let ov = ImageOverlay::from_shape(10, kind.default_config());
+            assert!(ov.is_shape());
+            assert!(ov.src_width >= 64 && ov.src_height >= 64);
+            let opaque_count = ov
+                .image
+                .pixels()
+                .filter(|p| p[3] > 180)
+                .count();
+            assert!(
+                opaque_count > 100,
+                "Shape {:?} must rasterize visible opaque pixels (got {opaque_count})",
+                kind
+            );
+            // Extreme corners must remain transparent (proper padding, no clipping)
+            assert_eq!(ov.image.get_pixel(0, 0)[3], 0, "Shape {:?} corner must be transparent", kind);
+        }
+
+        // Default Circle is hollow (transparent center, opaque red border ring)
+        let mut circle = ImageOverlay::from_shape(11, ShapeKind::Circle.default_config());
+        let cx = circle.src_width / 2;
+        let cy = circle.src_height / 2;
+        assert_eq!(circle.image.get_pixel(cx, cy)[3], 0, "Hollow circle center must be transparent");
+
+        // Switch Circle to solid blue fill & rebuild -> center becomes opaque blue
+        if let Some(sh) = circle.shape.as_mut() {
+            sh.fill_color = [20, 80, 255];
+            sh.fill_alpha = 1.0;
+        }
+        circle.rebuild_shape_image();
+        let center_px = circle.image.get_pixel(circle.src_width / 2, circle.src_height / 2);
+        assert_eq!(center_px[3], 255);
+        assert!(center_px[2] > 230 && center_px[0] < 40);
+
+        // Stretch Arrow length_ratio -> canvas widens cleanly
+        let mut arrow = ImageOverlay::from_shape(12, ShapeKind::Arrow.default_config());
+        if let Some(sh) = arrow.shape.as_mut() {
+            sh.length_ratio = 3.2;
+        }
+        arrow.rebuild_shape_image();
+        assert!(
+            arrow.src_width as f32 / arrow.src_height as f32 > 2.8,
+            "Arrow length_ratio=3.2 must produce wide aspect ({}x{})",
+            arrow.src_width,
+            arrow.src_height
+        );
     }
 }

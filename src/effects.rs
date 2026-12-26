@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum PhonkPulseMode {
     Off,
     #[default]
@@ -26,7 +26,7 @@ impl PhonkPulseMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum PhonkFlashMode {
     /// Sync Color Flash to the active Beat Pump source (BPM, Audio Beat Sync, or Custom Beats).
     #[default]
@@ -90,13 +90,33 @@ impl BeatEnvelope {
     /// Sample a punchy exponential-decay beat hit (`0.0..=1.0`) directly from explicit beat
     /// timestamps (matching the FFmpeg export `exp(-(t-b0)*14.0)` curve).
     pub fn sample_from_beat_times(beat_times: &[f64], t_secs: f64) -> f32 {
+        if beat_times.is_empty() {
+            return 0.0;
+        }
+        // Fast path: if sorted (the normal case from bpm_grid_beats / audio detector), binary search
+        // the window [t_secs - 0.45, t_secs]; fall back to linear scan only if unsorted.
+        let is_sorted = beat_times.windows(2).all(|w| w[0] <= w[1]);
         let mut best = 0.0_f32;
-        for &bt in beat_times {
-            let dt = t_secs - bt;
-            if (0.0..=0.45).contains(&dt) {
+        if is_sorted {
+            let start = beat_times.partition_point(|&bt| bt < t_secs - 0.45);
+            for &bt in &beat_times[start..] {
+                if bt > t_secs {
+                    break;
+                }
+                let dt = t_secs - bt;
                 let v = (-dt as f32 * 14.0).exp();
                 if v > best {
                     best = v;
+                }
+            }
+        } else {
+            for &bt in beat_times {
+                let dt = t_secs - bt;
+                if (0.0..=0.45).contains(&dt) {
+                    let v = (-dt as f32 * 14.0).exp();
+                    if v > best {
+                        best = v;
+                    }
                 }
             }
         }
@@ -570,6 +590,10 @@ pub struct VideoEffect {
     /// Tuff: independent Color Shifter strength (0.0..=10.0, default `0.75`).
     #[serde(default = "default_tuff_color_shift_strength")]
     pub tuff_color_shift_strength: f32,
+    /// Camera Shake oscillation speed multiplier (0.02..=20.0, default `1.0`).
+    /// Values `< 1.0` slow down the shake (e.g. `0.2x` = slow sway); `> 1.0` speeds it up.
+    #[serde(default = "default_one_f32")]
+    pub shake_speed: f32,
 }
 
 impl VideoEffect {
@@ -615,7 +639,67 @@ impl VideoEffect {
             phonk_custom_beats: None,
             tuff_color_shift: false,
             tuff_color_shift_strength: 0.75,
+            shake_speed: 1.0,
         }
+    }
+
+    /// Deterministic hash covering every configurable field on `VideoEffect` so undo/redo,
+    /// autosave, and caption/overlay preview caches never drift or omit fields.
+    pub fn hash_into<H: std::hash::Hasher>(&self, h: &mut H) {
+        use std::hash::Hash;
+        self.id.hash(h);
+        self.kind.hash(h);
+        self.enabled.hash(h);
+        self.start_secs.to_bits().hash(h);
+        self.end_secs.to_bits().hash(h);
+        self.intensity.to_bits().hash(h);
+        self.center_x.to_bits().hash(h);
+        self.center_y.to_bits().hash(h);
+        self.color.hash(h);
+        self.hold_color_outside.hash(h);
+        if let Some(r) = self.region {
+            1u8.hash(h);
+            for v in r {
+                v.to_bits().hash(h);
+            }
+        } else {
+            0u8.hash(h);
+        }
+        self.instant_zoom.hash(h);
+        self.zoom_in_secs.to_bits().hash(h);
+        self.zoom_out_secs.to_bits().hash(h);
+        self.color_temp.to_bits().hash(h);
+        self.hue_deg.to_bits().hash(h);
+        self.tint_strength.to_bits().hash(h);
+        self.main_clip_only.hash(h);
+        self.lost_media_scanlines.hash(h);
+        self.lost_media_tracking_bar.hash(h);
+        self.lost_media_bottom_bar.hash(h);
+        self.lost_media_glitch_lines.hash(h);
+        self.lost_media_noise.hash(h);
+        self.audio_enabled.hash(h);
+        self.phonk_pulse.hash(h);
+        self.phonk_pulse_mode.hash(h);
+        self.phonk_bpm.to_bits().hash(h);
+        self.phonk_rgb_split.hash(h);
+        self.phonk_grain.hash(h);
+        self.phonk_color_flash.hash(h);
+        self.phonk_flash_strength.to_bits().hash(h);
+        self.phonk_flash_mode.hash(h);
+        self.phonk_flash_bpm.to_bits().hash(h);
+        self.phonk_bump_strength.to_bits().hash(h);
+        if let Some(beats) = &self.phonk_custom_beats {
+            1u8.hash(h);
+            beats.len().hash(h);
+            for &b in beats {
+                b.to_bits().hash(h);
+            }
+        } else {
+            0u8.hash(h);
+        }
+        self.tuff_color_shift.hash(h);
+        self.tuff_color_shift_strength.to_bits().hash(h);
+        self.shake_speed.to_bits().hash(h);
     }
 
     pub fn effective_phonk_pulse_mode(&self) -> PhonkPulseMode {
@@ -718,20 +802,10 @@ pub struct EvaluatedEffectsPreview {
     pub vignette_alpha: f32,
     /// True when the active vignette should be drawn AFTER overlays/text (`!main_clip_only`).
     pub vignette_post_composite: bool,
-    /// Legacy summary flags (kept readable for tests/HUD inspection).
+    /// Summary flags used by preview alpha-preservation and unit tests.
     pub invert: bool,
-    pub grayscale: f32,
     pub blur_radius: u32,
-    pub rgb_split_px: i32,
     pub pixelate_block: u32,
-    pub color_temp: f32,
-    pub hue_deg: f32,
-    pub tint_color: [u8; 3],
-    pub tint_strength: f32,
-    pub grain_amount: f32,
-    pub nightmare_strength: f32,
-    pub heaven_strength: f32,
-    pub lost_media_strength: f32,
     pub frame_seed: u32,
     /// Ordered per-effect pixel operations, each with its own independent region mask.
     pub pixel_ops: Vec<PixelEffectOp>,
@@ -754,18 +828,8 @@ impl Default for EvaluatedEffectsPreview {
             vignette_alpha: 0.0,
             vignette_post_composite: false,
             invert: false,
-            grayscale: 0.0,
             blur_radius: 0,
-            rgb_split_px: 0,
             pixelate_block: 0,
-            color_temp: 0.0,
-            hue_deg: 0.0,
-            tint_color: [255, 255, 255],
-            tint_strength: 0.0,
-            grain_amount: 0.0,
-            nightmare_strength: 0.0,
-            heaven_strength: 0.0,
-            lost_media_strength: 0.0,
             frame_seed: 0,
             pixel_ops: Vec::new(),
             active_badges: Vec::new(),
@@ -778,30 +842,29 @@ impl EvaluatedEffectsPreview {
         !self.pixel_ops.is_empty()
     }
 
-    pub fn pre_composite_subset(&self) -> Self {
+    fn subset_by_composite(&self, want_post: bool) -> Self {
         let mut sub = Self::default();
         sub.frame_seed = self.frame_seed;
-        sub.pixel_ops = self
-            .pixel_ops
-            .iter()
-            .filter(|op| !op.post_composite)
-            .cloned()
-            .collect();
+        for op in self.pixel_ops.iter().filter(|op| op.post_composite == want_post) {
+            match op.kind {
+                PixelEffectOpKind::Invert => sub.invert = !sub.invert,
+                PixelEffectOpKind::Blur(r) => sub.blur_radius = sub.blur_radius.max(r),
+                PixelEffectOpKind::Pixelate(b) => sub.pixelate_block = sub.pixelate_block.max(b),
+                _ => {}
+            }
+            sub.pixel_ops.push(op.clone());
+        }
         sub
     }
 
-    /// Return a lightweight subset containing ONLY post-composite pixel ops (ColorShift, Nightmare,
-    /// Heaven, LostMedia) so overlays/sub-videos & text in live preview match export!
+    pub fn pre_composite_subset(&self) -> Self {
+        self.subset_by_composite(false)
+    }
+
+    /// Return a lightweight subset containing ONLY post-composite pixel ops so overlays/sub-videos
+    /// & text in live preview match export.
     pub fn post_composite_subset(&self) -> Self {
-        let mut sub = Self::default();
-        sub.frame_seed = self.frame_seed;
-        sub.pixel_ops = self
-            .pixel_ops
-            .iter()
-            .filter(|op| op.post_composite)
-            .cloned()
-            .collect();
-        sub
+        self.subset_by_composite(true)
     }
 
     pub fn pixel_fx_hash(&self) -> u64 {
@@ -968,6 +1031,10 @@ pub fn evaluate_effects_preview_with_beats(
             continue;
         };
         let inten = fx.intensity.clamp(0.01, 100.0);
+        let badge = fx.kind.label();
+        if !out.active_badges.contains(&badge) {
+            out.active_badges.push(badge);
+        }
         match fx.kind {
             EffectKind::Zoom => {
                 let dur = (fx.end_secs - fx.start_secs).max(0.01) as f32;
@@ -1049,7 +1116,8 @@ pub fn evaluate_effects_preview_with_beats(
             }
             EffectKind::Shake => {
                 let amp = (0.022 * inten).min(0.48);
-                let freq = (1.0 + 0.18 * (inten - 1.0).max(0.0)).min(5.0);
+                let spd_mul = fx.shake_speed.clamp(0.02, 20.0);
+                let freq = (1.0 + 0.18 * (inten - 1.0).max(0.0)).min(5.0) * spd_mul;
                 let sx = (time_secs as f32 * 53.0 * freq).sin() * amp;
                 let sy = (time_secs as f32 * 67.0 * freq).cos() * amp;
                 let z_mul = (1.08 + 0.045 * inten).clamp(1.08, 4.0);
@@ -1080,7 +1148,6 @@ pub fn evaluate_effects_preview_with_beats(
             }
             EffectKind::Grayscale => {
                 let amt = inten.clamp(0.0, 100.0);
-                out.grayscale = (out.grayscale + amt).clamp(0.0, 100.0);
                 out.pixel_ops.push(PixelEffectOp {
                     kind: PixelEffectOpKind::Grayscale(amt),
                     region: fx.region,
@@ -1106,7 +1173,6 @@ pub fn evaluate_effects_preview_with_beats(
             }
             EffectKind::RgbSplit => {
                 let s = (10.0 * inten).round().clamp(1.0, 4000.0) as i32;
-                out.rgb_split_px = out.rgb_split_px.max(s);
                 out.pixel_ops.push(PixelEffectOp {
                     kind: PixelEffectOpKind::RgbSplit(s),
                     region: fx.region,
@@ -1117,10 +1183,6 @@ pub fn evaluate_effects_preview_with_beats(
                 let temp = (fx.color_temp * inten).clamp(-5.0, 5.0);
                 let hue = fx.hue_deg * inten;
                 let tint = (fx.tint_strength * inten).clamp(0.0, 1.0);
-                out.color_temp = (out.color_temp + temp).clamp(-5.0, 5.0);
-                out.hue_deg += hue;
-                out.tint_color = fx.color;
-                out.tint_strength = (out.tint_strength + tint).clamp(0.0, 1.0);
                 if temp.abs() > 0.01 || hue.abs() > 0.5 || tint > 0.01 {
                     out.pixel_ops.push(PixelEffectOp {
                         kind: PixelEffectOpKind::ColorShift {
@@ -1145,7 +1207,6 @@ pub fn evaluate_effects_preview_with_beats(
             }
             EffectKind::FilmGrain => {
                 let g = (0.28 * inten).clamp(0.01, 10.0);
-                out.grain_amount = (out.grain_amount + g).clamp(0.0, 10.0);
                 out.pixel_ops.push(PixelEffectOp {
                     kind: PixelEffectOpKind::FilmGrain(g),
                     region: fx.region,
@@ -1154,7 +1215,6 @@ pub fn evaluate_effects_preview_with_beats(
             }
             EffectKind::Nightmare => {
                 let ns = inten.clamp(0.01, 100.0);
-                out.nightmare_strength = (out.nightmare_strength + ns).clamp(0.0, 100.0);
                 out.pixel_ops.push(PixelEffectOp {
                     kind: PixelEffectOpKind::Nightmare(ns),
                     region: None,
@@ -1163,7 +1223,6 @@ pub fn evaluate_effects_preview_with_beats(
             }
             EffectKind::Heaven => {
                 let hs = inten.clamp(0.01, 100.0);
-                out.heaven_strength = (out.heaven_strength + hs).clamp(0.0, 100.0);
                 out.pixel_ops.push(PixelEffectOp {
                     kind: PixelEffectOpKind::Heaven(hs),
                     region: None,
@@ -1172,7 +1231,6 @@ pub fn evaluate_effects_preview_with_beats(
             }
             EffectKind::LostMedia => {
                 let ls = inten.clamp(0.01, 100.0);
-                out.lost_media_strength = (out.lost_media_strength + ls).clamp(0.0, 100.0);
                 out.pixel_ops.push(PixelEffectOp {
                     kind: PixelEffectOpKind::LostMedia {
                         strength: ls,
@@ -1233,9 +1291,8 @@ pub fn evaluate_effects_preview_with_beats(
                 };
                 if pulse_on && beat_hit > 0.02 {
                     let punch_zoom = 1.0 + (0.075 * beat_hit * bs).clamp(0.0, 1.5);
-                    if fx.main_clip_only {
-                        out.zoom_factor = (out.zoom_factor * punch_zoom).clamp(1.0, 12.0);
-                    } else {
+                    out.zoom_factor = (out.zoom_factor * punch_zoom).clamp(1.0, 12.0);
+                    if !fx.main_clip_only {
                         out.post_zoom_factor = (out.post_zoom_factor * punch_zoom).clamp(1.0, 12.0);
                     }
                 }
@@ -1263,9 +1320,8 @@ pub fn evaluate_effects_preview_with_beats(
                 let impact = (-elapsed * 13.5).exp();
                 if impact > 0.03 {
                     let punch_zoom = 1.0 + 0.075 * impact * ts.sqrt().clamp(0.3, 2.5);
-                    if fx.main_clip_only {
-                        out.zoom_factor = (out.zoom_factor * punch_zoom).clamp(1.0, 12.0);
-                    } else {
+                    out.zoom_factor = (out.zoom_factor * punch_zoom).clamp(1.0, 12.0);
+                    if !fx.main_clip_only {
                         out.post_zoom_factor = (out.post_zoom_factor * punch_zoom).clamp(1.0, 12.0);
                     }
                 }
@@ -1322,28 +1378,35 @@ fn box_blur_rgba(src: &[u8], width: usize, height: usize, radius: i32, passes: u
                 sb = sb + buf[no + 2] as u32 - buf[oo + 2] as u32;
             }
         }
-        for x in 0..width {
-            let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
-            for dy in -r..=r {
-                let sy = dy.clamp(0, hi - 1) as usize;
-                let o = (sy * width + x) * 4;
-                sr += tmp[o] as u32;
-                sg += tmp[o + 1] as u32;
-                sb += tmp[o + 2] as u32;
+        // Cache-friendly row-major vertical box blur pass (sequential scanline access)
+        let mut col_r = vec![0u32; width];
+        let mut col_g = vec![0u32; width];
+        let mut col_b = vec![0u32; width];
+        for dy in -r..=r {
+            let sy = dy.clamp(0, hi - 1) as usize;
+            let row = sy * width * 4;
+            for x in 0..width {
+                let o = row + x * 4;
+                col_r[x] += tmp[o] as u32;
+                col_g[x] += tmp[o + 1] as u32;
+                col_b[x] += tmp[o + 2] as u32;
             }
-            for y in 0..height {
-                let o = (y * width + x) * 4;
-                buf[o] = (sr / win) as u8;
-                buf[o + 1] = (sg / win) as u8;
-                buf[o + 2] = (sb / win) as u8;
+        }
+        for y in 0..height {
+            let row = y * width * 4;
+            let old_row = (y as i32 - r).clamp(0, hi - 1) as usize * width * 4;
+            let new_row = (y as i32 + r + 1).clamp(0, hi - 1) as usize * width * 4;
+            for x in 0..width {
+                let o = row + x * 4;
+                buf[o] = (col_r[x] / win) as u8;
+                buf[o + 1] = (col_g[x] / win) as u8;
+                buf[o + 2] = (col_b[x] / win) as u8;
                 buf[o + 3] = tmp[o + 3];
-                let old_y = (y as i32 - r).clamp(0, hi - 1) as usize;
-                let new_y = (y as i32 + r + 1).clamp(0, hi - 1) as usize;
-                let oo = (old_y * width + x) * 4;
-                let no = (new_y * width + x) * 4;
-                sr = sr + tmp[no] as u32 - tmp[oo] as u32;
-                sg = sg + tmp[no + 1] as u32 - tmp[oo + 1] as u32;
-                sb = sb + tmp[no + 2] as u32 - tmp[oo + 2] as u32;
+                let oo = old_row + x * 4;
+                let no = new_row + x * 4;
+                col_r[x] = col_r[x] + tmp[no] as u32 - tmp[oo] as u32;
+                col_g[x] = col_g[x] + tmp[no + 1] as u32 - tmp[oo + 1] as u32;
+                col_b[x] = col_b[x] + tmp[no + 2] as u32 - tmp[oo + 2] as u32;
             }
         }
     }
@@ -2268,7 +2331,8 @@ fn compile_effects_ffmpeg_filters_tagged(
                 let max_pad_y = ((oh as f64) * (zoom_pad - 1.0) * 0.48).max(2.0);
                 let amp_x = (ow as f64 * (0.022 * inten).min(0.48)).clamp(2.0, max_pad_x);
                 let amp_y = (oh as f64 * (0.022 * inten).min(0.48)).clamp(2.0, max_pad_y);
-                let freq = (1.0 + 0.18 * (inten - 1.0).max(0.0)).min(5.0);
+                let spd_mul = (fx.shake_speed as f64).clamp(0.02, 20.0);
+                let freq = (1.0 + 0.18 * (inten - 1.0).max(0.0)).min(5.0) * spd_mul;
                 let fx_s = 53.0 * freq;
                 let fy_s = 67.0 * freq;
                 let sw = format!("if(between(t\\,{rs:.4}\\,{re:.4})\\,trunc({ow}*{zoom_pad:.4}/2)*2\\,{ow})");
@@ -2953,6 +3017,7 @@ pub fn compile_post_composite_effects_ffmpeg_filters_with_beats(
 
 /// Compile audio FX filter chain for all audio-affecting VideoEffects (`Nightmare`, `Heaven`, `LostMedia`)
 /// overlapping `[clip_start, clip_end]` — shared by BOTH live preview (`player.rs`) and export (`export.rs`)!
+#[cfg(test)]
 pub fn compile_effects_audio_filter(
     effects: &[VideoEffect],
     clip_start: f64,
@@ -3115,19 +3180,6 @@ pub fn compile_effects_audio_filter_scoped(
     }
 
     Some(parts.join(";"))
-}
-
-/// Legacy alias kept for tests.
-#[allow(dead_code)]
-pub fn compile_nightmare_audio_filter(
-    effects: &[VideoEffect],
-    clip_start: f64,
-    clip_end: f64,
-    speed: f64,
-    in_label: &str,
-    out_label: &str,
-) -> Option<String> {
-    compile_effects_audio_filter(effects, clip_start, clip_end, speed, in_label, out_label)
 }
 
 #[cfg(test)]
@@ -3738,6 +3790,41 @@ mod tests {
             vf_fl_bpm[0].contains("drawbox=") && vf_fl_bpm[0].contains("0.5000"),
             "Independent 120 BPM Color Flash must emit 0.5000s drawbox expression: {}",
             vf_fl_bpm[0]
+        );
+    }
+
+    #[test]
+    fn shake_speed_scales_oscillation_frequency_in_preview_and_export() {
+        let mut fast = VideoEffect::new(40, EffectKind::Shake, 0.0, 4.0);
+        fast.intensity = 1.0;
+        fast.shake_speed = 1.0;
+
+        let mut slow = fast.clone();
+        slow.shake_speed = 0.2;
+
+        let vf_fast =
+            compile_post_composite_effects_ffmpeg_filters(&[fast.clone()], 0.0, 4.0, 1.0, 320, 180);
+        let vf_slow =
+            compile_post_composite_effects_ffmpeg_filters(&[slow.clone()], 0.0, 4.0, 1.0, 320, 180);
+        assert!(
+            vf_fast.iter().any(|f| f.contains("53.00")),
+            "1.0x shake should emit 53.00 rad/s freq: {vf_fast:?}"
+        );
+        assert!(
+            vf_slow.iter().any(|f| f.contains("10.60")),
+            "0.2x shake should emit 10.60 rad/s freq: {vf_slow:?}"
+        );
+
+        // Preview parity: at t=0.03s, slow shake (0.2x) should move smoothly in the same direction
+        // as 1.0x shake at t=0.006s (exact 5x time-scale invariance!)
+        let ev_slow = evaluate_effects_preview(&[slow], 0.03);
+        let ev_fast_equiv = evaluate_effects_preview(&[fast], 0.006);
+        assert!(
+            (ev_slow.shake_offset_norm.0 - ev_fast_equiv.shake_offset_norm.0).abs() < 1e-4
+                && (ev_slow.shake_offset_norm.1 - ev_fast_equiv.shake_offset_norm.1).abs() < 1e-4,
+            "Preview shake at 0.2x speed @ 0.03s ({:?}) must match 1.0x speed @ 0.006s ({:?})",
+            ev_slow.shake_offset_norm,
+            ev_fast_equiv.shake_offset_norm
         );
     }
 }

@@ -5,7 +5,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use url::Url;
@@ -144,14 +144,50 @@ enum DownloadError {
     Message(String),
 }
 
+static YT_DLP_VERIFIED: AtomicBool = AtomicBool::new(false);
+
 fn has_yt_dlp() -> bool {
-    crate::platform::tool_command("yt-dlp")
+    if YT_DLP_VERIFIED.load(Ordering::Relaxed) {
+        return true;
+    }
+    let ok = crate::platform::tool_command("yt-dlp")
         .arg("--version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .map(|s| s.success())
-        .unwrap_or(false)
+        .unwrap_or(false);
+    if ok {
+        YT_DLP_VERIFIED.store(true, Ordering::Relaxed);
+    }
+    ok
+}
+
+fn sanitize_url_filename(raw: &str, fallback_ext: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() || trimmed == ".." || !trimmed.contains('.') {
+        return format!("downloaded_media.{fallback_ext}");
+    }
+    if trimmed.len() <= 160 {
+        return trimmed.to_string();
+    }
+    // Preserve extension while capping total length safely below OS 255-byte limits
+    if let Some((stem, ext)) = trimmed.rsplit_once('.') {
+        let ext_clean: String = ext.chars().take(16).collect();
+        let stem_clean: String = stem.chars().take(120).collect();
+        if !stem_clean.is_empty() && !ext_clean.is_empty() {
+            return format!("{stem_clean}.{ext_clean}");
+        }
+    }
+    format!("downloaded_media.{fallback_ext}")
 }
 
 fn standalone_yt_dlp_download_url() -> &'static str {
@@ -213,6 +249,7 @@ fn ensure_yt_dlp_available(
     let total = resp.content_length().unwrap_or(0);
     let mut got: u64 = 0;
     let mut buf = [0u8; 64 * 1024];
+    let mut last_ui_report = Instant::now() - Duration::from_secs(1);
     loop {
         if cancel_flag.load(Ordering::Relaxed) {
             drop(file);
@@ -228,7 +265,8 @@ fn ensure_yt_dlp_available(
         file.write_all(&buf[..n])
             .map_err(|e| DownloadError::Message(format!("Failed writing yt-dlp binary: {e}")))?;
         got += n as u64;
-        if total > 0 {
+        if total > 0 && last_ui_report.elapsed() >= Duration::from_millis(60) {
+            last_ui_report = Instant::now();
             let ratio = (got as f32 / total as f32).clamp(0.0, 1.0);
             send(LoadEvent::Progress(Some(ratio)));
             send(LoadEvent::Status(format!(
@@ -316,7 +354,8 @@ fn download_remote(
     cancel_flag: &Arc<AtomicBool>,
     send: &(impl Fn(LoadEvent) + Sync),
 ) -> Result<(PathBuf, Option<String>), DownloadError> {
-    if looks_like_direct_media_url(url) {
+    let tried_direct_first = looks_like_direct_media_url(url);
+    if tried_direct_first {
         if let Ok(result) = download_direct_http(url, job_dir, cancel_flag, send) {
             return Ok(result);
         }
@@ -337,24 +376,28 @@ fn download_remote(
             Ok(res) => Ok(res),
             Err(DownloadError::Cancelled) => Err(DownloadError::Cancelled),
             Err(yt_err) => {
-                // Fallback to direct HTTP download for extensionless CDN/GIF links
-                if let Ok(res) = download_direct_http(url, job_dir, cancel_flag, send) {
-                    Ok(res)
-                } else if cancel_flag.load(Ordering::Relaxed) {
-                    Err(DownloadError::Cancelled)
-                } else {
-                    Err(yt_err)
+                // Fallback to direct HTTP download for extensionless CDN/GIF links (skip if already tried)
+                if !tried_direct_first {
+                    if let Ok(res) = download_direct_http(url, job_dir, cancel_flag, send) {
+                        return Ok(res);
+                    }
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        return Err(DownloadError::Cancelled);
+                    }
                 }
+                Err(yt_err)
             }
         },
         Err(DownloadError::Cancelled) => Err(DownloadError::Cancelled),
         Err(setup_err) => {
-            // Only try direct HTTP if yt-dlp setup failed (e.g. offline direct CDN URL)
-            match download_direct_http(url, job_dir, cancel_flag, send) {
-                Ok(res) => Ok(res),
-                Err(DownloadError::Cancelled) => Err(DownloadError::Cancelled),
-                Err(_) => Err(setup_err),
+            if !tried_direct_first {
+                match download_direct_http(url, job_dir, cancel_flag, send) {
+                    Ok(res) => return Ok(res),
+                    Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
+                    Err(_) => {}
+                }
             }
+            Err(setup_err)
         }
     }
 }
@@ -370,7 +413,7 @@ fn download_direct_http(
 
     let client = reqwest::blocking::Client::builder()
         .user_agent("Mozilla/5.0 (CLIPATRON9000)")
-        .timeout(Duration::from_secs(60))
+        .connect_timeout(Duration::from_secs(20))
         .build()
         .map_err(|err| DownloadError::Message(format!("HTTP client error: {err}")))?;
 
@@ -402,18 +445,15 @@ fn download_direct_http(
         .transpose()?
         .flatten();
 
+    let fallback_ext = content_type_ext.unwrap_or("mp4");
     let filename = Url::parse(url)
         .ok()
         .and_then(|u| {
             u.path_segments()
                 .and_then(|mut s| s.next_back())
-                .map(|s| s.to_string())
+                .map(|s| sanitize_url_filename(s, fallback_ext))
         })
-        .filter(|name| !name.is_empty() && name.contains('.'))
-        .unwrap_or_else(|| {
-            let ext = content_type_ext.unwrap_or("mp4");
-            format!("downloaded_media.{ext}")
-        });
+        .unwrap_or_else(|| format!("downloaded_media.{fallback_ext}"));
 
     let dest = job_dir.join(&filename);
     let mut file = File::create(&dest)
@@ -423,6 +463,7 @@ fn download_direct_http(
     let mut downloaded: u64 = 0;
     let mut buf = [0u8; 64 * 1024];
     let mut checked_header = false;
+    let mut last_ui_report = Instant::now() - Duration::from_secs(1);
 
     loop {
         if cancel_flag.load(Ordering::Relaxed) {
@@ -452,7 +493,8 @@ fn download_direct_http(
             .map_err(|err| DownloadError::Message(format!("Disk write error: {err}")))?;
 
         downloaded += n as u64;
-        if total_bytes > 0 {
+        if total_bytes > 0 && last_ui_report.elapsed() >= Duration::from_millis(60) {
+            last_ui_report = Instant::now();
             let ratio = (downloaded as f32 / total_bytes as f32).clamp(0.0, 1.0);
             send(LoadEvent::Progress(Some(ratio)));
             send(LoadEvent::Status(format!(

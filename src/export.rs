@@ -335,6 +335,16 @@ pub fn build_speed_segments(
     out
 }
 
+pub(crate) fn has_active_speed_regions(
+    clip_start: f64,
+    clip_end: f64,
+    base_speed: f64,
+    regions: &[SpeedRegion],
+) -> bool {
+    let segs = build_speed_segments(clip_start, clip_end, base_speed, regions);
+    segs.len() > 1 || (segs.len() == 1 && (segs[0].2 - base_speed).abs() > 0.001)
+}
+
 pub fn compute_output_duration_with_speed_regions(
     clip_start: f64,
     clip_end: f64,
@@ -348,6 +358,7 @@ pub fn compute_output_duration_with_speed_regions(
         .max(0.05)
 }
 
+#[cfg(test)]
 pub fn map_src_time_to_output_secs(
     t_src: f64,
     clip_start: f64,
@@ -2450,6 +2461,17 @@ fn run_export_sync(
         }
     }
 
+    let comp_speed = if has_active_speed_regions(
+        req.start_secs,
+        req.end_secs,
+        speed,
+        &req.speed_regions,
+    ) {
+        1.0
+    } else {
+        speed
+    };
+
     let layers = if req.include_video {
         let text_target_fps = req
             .output_fps
@@ -2463,7 +2485,7 @@ fn run_export_sync(
             out_h,
             req.start_secs,
             req.end_secs,
-            speed,
+            comp_speed,
             text_target_fps,
             pass_log_dir,
         )?
@@ -2694,12 +2716,19 @@ fn build_ffmpeg_command(
     let speed_segs = build_speed_segments(req.start_secs, req.end_secs, speed, &req.speed_regions);
     let has_speed_regions = speed_segs.len() > 1
         || (speed_segs.len() == 1 && (speed_segs[0].2 - speed).abs() > 0.001);
+    // When timed Speed Regions are active, composite ALL visual layers, overlays, captions,
+    // effects, and audio tracks in 1.0x source-timeline space first, then apply the piecewise
+    // Speed Regions to the ENTIRE composited video & mixed audio at the end so everything
+    // (overlays, GIFs, text, FX, external audio, overlay audio) speeds up/slows down in lockstep!
+    let comp_speed = if has_speed_regions { 1.0 } else { speed };
+    let comp_duration = (req.end_secs - req.start_secs).max(0.05) / comp_speed;
     let output_duration = compute_output_duration_with_speed_regions(
         req.start_secs,
         req.end_secs,
         speed,
         &req.speed_regions,
     );
+    let _ = output_duration;
 
     // Attach all enabled external audio tracks and video-overlay audio tracks that overlap [req.start_secs, req.end_secs].
     let enabled_exts: Vec<&ExternalAudioConfig> =
@@ -2733,7 +2762,7 @@ fn build_ffmpeg_command(
             } else {
                 1.0
             };
-            let effective_speed = (speed * ext_spd).clamp(0.05, 100.0);
+            let effective_speed = (comp_speed * ext_spd).clamp(0.05, 100.0);
             let (src_start, src_end) = ext.resolved_source_window();
             let pre_elapsed = (ov_start - track_start).max(0.0) * ext_spd;
             let ext_seek = (src_start + pre_elapsed).max(0.0);
@@ -2746,13 +2775,7 @@ fn build_ffmpeg_command(
                     ext_read_dur = ext_read_dur.min((se - ext_seek).max(0.05));
                 }
             }
-            let delay_ms = (map_src_time_to_output_secs(
-                ov_start,
-                req.start_secs,
-                req.end_secs,
-                speed,
-                &req.speed_regions,
-            ) * 1000.0)
+            let delay_ms = (((ov_start - req.start_secs).max(0.0) / comp_speed) * 1000.0)
                 .round()
                 .max(0.0) as u64;
 
@@ -2795,7 +2818,7 @@ fn build_ffmpeg_command(
                 continue;
             }
             let ov_speed = ov.playback_speed.clamp(0.05, 100.0);
-            let effective_speed = (speed * ov_speed).clamp(0.05, 100.0);
+            let effective_speed = (comp_speed * ov_speed).clamp(0.05, 100.0);
             let src_start_crop = ov.source_start_secs.max(0.0);
             let src_end_crop = ov
                 .source_end_secs
@@ -2804,13 +2827,7 @@ fn build_ffmpeg_command(
             let crop_span = (src_end_crop - src_start_crop).max(0.0);
             let raw_seek = (ov_start - track_start).max(0.0) * ov_speed;
             let src_read_dur = (ov_end - ov_start).max(0.05) * ov_speed;
-            let delay_ms = (map_src_time_to_output_secs(
-                ov_start,
-                req.start_secs,
-                req.end_secs,
-                speed,
-                &req.speed_regions,
-            ) * 1000.0)
+            let delay_ms = (((ov_start - req.start_secs).max(0.0) / comp_speed) * 1000.0)
                 .round()
                 .max(0.0) as u64;
 
@@ -2870,13 +2887,18 @@ fn build_ffmpeg_command(
     {
         Some(format_ffmpeg_fps(forced_fps.clamp(1.0, 240.0)))
     } else {
+        let max_region_spd = speed_segs
+            .iter()
+            .map(|s| s.2)
+            .fold(speed, f64::max);
         let needs_cfr_cap = is_av1
             || has_anim_overlays
             || is_multi_or_still
+            || has_speed_regions
             || base_seq_fps > 240.0
-            || (speed_changed && base_seq_fps * speed > 120.0);
+            || (speed_changed && base_seq_fps * max_region_spd > 120.0);
         needs_cfr_cap
-            .then(|| format_ffmpeg_fps(resolve_safe_video_fps(base_seq_fps, speed, max_anim_fps)))
+            .then(|| format_ffmpeg_fps(resolve_safe_video_fps(base_seq_fps, max_region_spd, max_anim_fps)))
     };
 
     let sl0 = &slices[0];
@@ -2948,7 +2970,7 @@ fn build_ffmpeg_command(
         &req.effects,
         req.start_secs,
         req.end_secs,
-        speed,
+        comp_speed,
         layers.out_w,
         layers.out_h,
         &phonk_beat_times,
@@ -3148,25 +3170,6 @@ fn build_ffmpeg_command(
 
             current_v = "[vbase]".to_string();
 
-            // 1a) Optional timed Speed Regions (piecewise split -> trim -> setpts -> concat)
-            if has_speed_regions {
-                let k = speed_segs.len();
-                let split_outs: Vec<String> = (0..k).map(|i| format!("[spv{i}]")).collect();
-                fc_parts.push(format!("{current_v}split={k}{}", split_outs.join("")));
-                let mut cat_ins = Vec::with_capacity(k);
-                for (i, &(s0, s1, seg_spd)) in speed_segs.iter().enumerate() {
-                    let rel_s = (s0 - req.start_secs).max(0.0);
-                    let rel_e = (s1 - req.start_secs).max(rel_s + 0.005);
-                    let out_lbl = format!("[spvo{i}]");
-                    fc_parts.push(format!(
-                        "[spv{i}]trim=start={rel_s:.6}:end={rel_e:.6},setpts=(PTS-STARTPTS)/{seg_spd:.6}{out_lbl}"
-                    ));
-                    cat_ins.push(out_lbl);
-                }
-                fc_parts.push(format!("{}concat=n={k}:v=1:a=0[vspd]", cat_ins.join("")));
-                current_v = "[vspd]".to_string();
-            }
-
             // 1b) Optional timed Video Effects (Zoom, Flash, Shake, Fade, Vignette, Grayscale, Invert, Blur, RGB Split)
             if !effect_filters.is_empty() {
                 fc_parts.push(format!("{current_v}{}[vfx]", effect_filters.join(",")));
@@ -3215,7 +3218,7 @@ fn build_ffmpeg_command(
                 &req.effects,
                 req.start_secs,
                 req.end_secs,
-                speed,
+                comp_speed,
                 layers.final_w,
                 layers.final_h,
                 &phonk_beat_times,
@@ -3228,7 +3231,27 @@ fn build_ffmpeg_command(
                 current_v = "[vpostfx]".to_string();
             }
 
-            // 3b) Enforce clean CFR <= 240fps for AV1 / VFR sources
+            // 3a-2) Final unified timed Speed Regions applied AFTER all overlays, captions & FX
+            // so EVERY visual layer speeds up and slows down together matching live preview!
+            if has_speed_regions {
+                let k = speed_segs.len();
+                let split_outs: Vec<String> = (0..k).map(|i| format!("[spv{i}]")).collect();
+                fc_parts.push(format!("{current_v}split={k}{}", split_outs.join("")));
+                let mut cat_ins = Vec::with_capacity(k);
+                for (i, &(s0, s1, seg_spd)) in speed_segs.iter().enumerate() {
+                    let rel_s = (s0 - req.start_secs).max(0.0);
+                    let rel_e = (s1 - req.start_secs).max(rel_s + 0.005);
+                    let out_lbl = format!("[spvo{i}]");
+                    fc_parts.push(format!(
+                        "[spv{i}]trim=start={rel_s:.6}:end={rel_e:.6},setpts=(PTS-STARTPTS)/{seg_spd:.6}{out_lbl}"
+                    ));
+                    cat_ins.push(out_lbl);
+                }
+                fc_parts.push(format!("{}concat=n={k}:v=1:a=0[vspd]", cat_ins.join("")));
+                current_v = "[vspd]".to_string();
+            }
+
+            // 3b) Enforce clean CFR <= 240fps for AV1 / VFR / speed-warped sources
             if let Some(fps_s) = &cfr_fps_str {
                 fc_parts.push(format!("{current_v}fps=fps={fps_s}[vcfr]"));
                 current_v = "[vcfr]".to_string();
@@ -3239,76 +3262,25 @@ fn build_ffmpeg_command(
         let mut mapped_audio_label: Option<String> = None;
         if !is_pass1 {
             let keep_seq_audio = !mute_video_audio && any_slice_audio;
-            // Source audio pre-speed filters (mute regions + volume in source time)
-            let mut src_audio_pre: Vec<String> = Vec::new();
-            if let Some(mutes) = build_mute_regions_filter(
-                &req.source_audio.mute_regions,
-                req.start_secs,
-                req.end_secs,
-            ) {
-                src_audio_pre.push(mutes);
-            }
-            let vol = req.source_audio.volume.clamp(0.0, 100.0);
-            if (vol - 1.0).abs() > 0.005 {
-                src_audio_pre.push(format!("volume={vol:.3}"));
-            }
+            // Source audio filters in `comp_speed` timeline space (mute regions, volume, pitch, audio FX).
+            // When `has_speed_regions` is true, `comp_speed == 1.0` and the unified speed-region warp
+            // runs AFTER mixing ALL tracks + audio FX so every track speeds up/slows down together!
             let src_audio_suffix = build_source_audio_filters(
                 &req.source_audio,
-                speed,
+                comp_speed,
                 req.start_secs,
                 req.end_secs,
                 48000,
             );
             let append_src_speed_audio =
                 |fc_parts: &mut Vec<String>, in_lbl: &str, out_lbl: &str| {
-                    if has_speed_regions {
-                        let k = speed_segs.len();
-                        let split_outs: Vec<String> =
-                            (0..k).map(|i| format!("[spa{i}]")).collect();
-                        let mut pre = format!("{in_lbl}anull");
-                        for f in &src_audio_pre {
-                            pre.push(',');
-                            pre.push_str(f);
-                        }
-                        for f in build_audio_fx_filters(&req.source_audio.audio_fx) {
-                            pre.push(',');
-                            pre.push_str(&f);
-                        }
-                        pre.push_str(&format!(",asplit={k}{}", split_outs.join("")));
-                        fc_parts.push(pre);
-                        let mut cat_ins = Vec::with_capacity(k);
-                        for (i, &(s0, s1, seg_spd)) in speed_segs.iter().enumerate() {
-                            let rel_s = (s0 - req.start_secs).max(0.0);
-                            let rel_e = (s1 - req.start_secs).max(rel_s + 0.005);
-                            let seg_out = format!("[spao{i}]");
-                            let mut seg_c = format!(
-                                "[spa{i}]atrim=start={rel_s:.6}:end={rel_e:.6},asetpts=PTS-STARTPTS"
-                            );
-                            if let Some(ps) = build_pitch_and_speed_audio_filter(
-                                seg_spd,
-                                req.source_audio.pitch_semitones,
-                                48000,
-                            ) {
-                                seg_c.push(',');
-                                seg_c.push_str(&ps);
-                            }
-                            seg_c.push_str(&seg_out);
-                            fc_parts.push(seg_c);
-                            cat_ins.push(seg_out);
-                        }
-                        fc_parts.push(format!(
-                            "{}concat=n={k}:v=0:a=1{out_lbl}",
-                            cat_ins.join("")
-                        ));
-                    } else {
-                        let mut c = format!("{in_lbl}anull");
-                        for f in &src_audio_suffix {
-                            c.push(',');
-                            c.push_str(f);
-                        }
-                        c.push_str(out_lbl);
-                        fc_parts.push(c);
+                    let mut c = format!("{in_lbl}anull");
+                    for f in &src_audio_suffix {
+                        c.push(',');
+                        c.push_str(f);
                     }
+                    c.push_str(out_lbl);
+                    fc_parts.push(c);
                 };
             if is_multi_or_still {
                 if keep_seq_audio || !attached_exts.is_empty() {
@@ -3355,7 +3327,7 @@ fn build_ffmpeg_command(
                             AudioEffectTarget::MainClipOnly,
                             req.start_secs,
                             req.end_secs,
-                            speed,
+                            comp_speed,
                             &base_lbl,
                             "[abase_tfx]",
                             "tmc",
@@ -3367,7 +3339,7 @@ fn build_ffmpeg_command(
                             &req.effects,
                             req.start_secs,
                             req.end_secs,
-                            speed,
+                            comp_speed,
                             &base_lbl,
                             "[abase_vfx]",
                             Some(true),
@@ -3379,7 +3351,7 @@ fn build_ffmpeg_command(
                         mix_labels.push(base_lbl);
                     } else {
                         fc_parts.push(format!(
-                            "anullsrc=r=48000:cl=stereo:d={output_duration:.6}[abase]"
+                            "anullsrc=r=48000:cl=stereo:d={comp_duration:.6}[abase]"
                         ));
                         mix_labels.push("[abase]".to_string());
                     }
@@ -3418,7 +3390,7 @@ fn build_ffmpeg_command(
                             att.source_target,
                             req.start_secs,
                             req.end_secs,
-                            speed,
+                            comp_speed,
                             &lbl,
                             &format!("[aefx{k}]"),
                             &format!("tsub{k}"),
@@ -3441,7 +3413,7 @@ fn build_ffmpeg_command(
                     }
                 } else if mute_video_audio {
                     fc_parts.push(format!(
-                        "anullsrc=r=48000:cl=stereo:d={output_duration:.6}[aout]"
+                        "anullsrc=r=48000:cl=stereo:d={comp_duration:.6}[aout]"
                     ));
                     mapped_audio_label = Some("[aout]".to_string());
                 }
@@ -3460,7 +3432,7 @@ fn build_ffmpeg_command(
                             AudioEffectTarget::MainClipOnly,
                             req.start_secs,
                             req.end_secs,
-                            speed,
+                            comp_speed,
                             &base_lbl,
                             "[abase_tfx]",
                             "tmc",
@@ -3472,7 +3444,7 @@ fn build_ffmpeg_command(
                             &req.effects,
                             req.start_secs,
                             req.end_secs,
-                            speed,
+                            comp_speed,
                             &base_lbl,
                             "[abase_vfx]",
                             Some(true),
@@ -3485,7 +3457,7 @@ fn build_ffmpeg_command(
                     } else {
                         // Silent base bed of exact clip duration anchors amix so multiple spaced SFX tracks stay aligned.
                         fc_parts.push(format!(
-                            "anullsrc=r=48000:cl=stereo:d={output_duration:.6}[abase]"
+                            "anullsrc=r=48000:cl=stereo:d={comp_duration:.6}[abase]"
                         ));
                         mix_labels.push("[abase]".to_string());
                     }
@@ -3524,7 +3496,7 @@ fn build_ffmpeg_command(
                             att.source_target,
                             req.start_secs,
                             req.end_secs,
-                            speed,
+                            comp_speed,
                             &lbl,
                             &format!("[aefx{k}]"),
                             &format!("tsub{k}"),
@@ -3543,7 +3515,7 @@ fn build_ffmpeg_command(
                     mapped_audio_label = Some("[aout]".to_string());
                 } else if mute_video_audio {
                     fc_parts.push(format!(
-                        "anullsrc=r=48000:cl=stereo:d={output_duration:.6}[aout]"
+                        "anullsrc=r=48000:cl=stereo:d={comp_duration:.6}[aout]"
                     ));
                     mapped_audio_label = Some("[aout]".to_string());
                 } else if let Some(v_track) = valid_video_audio {
@@ -3562,7 +3534,7 @@ fn build_ffmpeg_command(
                             AudioEffectTarget::MainClipOnly,
                             req.start_secs,
                             req.end_secs,
-                            speed,
+                            comp_speed,
                             &base_lbl,
                             "[abase_tfx]",
                             "tmc",
@@ -3574,7 +3546,7 @@ fn build_ffmpeg_command(
                             &req.effects,
                             req.start_secs,
                             req.end_secs,
-                            speed,
+                            comp_speed,
                             &base_lbl,
                             "[abase_vfx]",
                             Some(true),
@@ -3592,6 +3564,7 @@ fn build_ffmpeg_command(
         }
 
         // 4b) Apply post-mix All-Audio timed FX + non-main-clip-only VideoEffect audio FX
+        //     + unified final Speed Regions across ALL mixed audio tracks!
         if !is_pass1 {
             if let Some(ref cur_a) = mapped_audio_label {
                 let mut cur_lbl = cur_a.clone();
@@ -3612,7 +3585,7 @@ fn build_ffmpeg_command(
                         AudioEffectTarget::AllAudio,
                         req.start_secs,
                         req.end_secs,
-                        speed,
+                        comp_speed,
                         &cur_lbl,
                         "[atallout]",
                         "tall",
@@ -3631,7 +3604,7 @@ fn build_ffmpeg_command(
                         &req.effects,
                         req.start_secs,
                         req.end_secs,
-                        speed,
+                        comp_speed,
                         &cur_lbl,
                         "[anmout]",
                         Some(false),
@@ -3640,6 +3613,37 @@ fn build_ffmpeg_command(
                         fc_parts.push(afx_filter);
                         cur_lbl = "[anmout]".to_string();
                     }
+                }
+                if has_speed_regions {
+                    ensure_norm(&mut fc_parts, &mut cur_lbl);
+                    let k = speed_segs.len();
+                    let split_outs: Vec<String> = (0..k).map(|i| format!("[spa{i}]")).collect();
+                    // Pad short audio cleanly to `comp_duration` before splitting so no speed slice is empty.
+                    fc_parts.push(format!(
+                        "{cur_lbl}aformat=sample_rates=48000:channel_layouts=stereo,apad=whole_dur={comp_duration:.6},asetpts=PTS-STARTPTS,asplit={k}{}",
+                        split_outs.join("")
+                    ));
+                    let mut cat_ins = Vec::with_capacity(k);
+                    for (i, &(s0, s1, seg_spd)) in speed_segs.iter().enumerate() {
+                        let rel_s = (s0 - req.start_secs).max(0.0);
+                        let rel_e = (s1 - req.start_secs).max(rel_s + 0.005);
+                        let seg_out = format!("[spao{i}]");
+                        let mut seg_c = format!(
+                            "[spa{i}]atrim=start={rel_s:.6}:end={rel_e:.6},asetpts=PTS-STARTPTS"
+                        );
+                        if (seg_spd - 1.0).abs() > 0.001 {
+                            seg_c.push(',');
+                            seg_c.push_str(&build_atempo_chain(seg_spd));
+                        }
+                        seg_c.push_str(&seg_out);
+                        fc_parts.push(seg_c);
+                        cat_ins.push(seg_out);
+                    }
+                    fc_parts.push(format!(
+                        "{}concat=n={k}:v=0:a=1[aspd]",
+                        cat_ins.join("")
+                    ));
+                    cur_lbl = "[aspd]".to_string();
                 }
                 mapped_audio_label = Some(cur_lbl);
             }
@@ -6222,5 +6226,205 @@ mod tests {
         assert!(sz > 2000, "exported mp4 must contain real media");
         let probed = probe_media(&p, None, None, false).expect("probe exported mp4");
         assert!(probed.duration_secs >= 1.4 && !probed.audio_tracks.is_empty());
+    }
+
+    #[test]
+    fn speed_regions_warp_all_composited_layers_overlays_shapes_and_audio_together() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let main_mp4 = dir.path().join("main_spd.mp4");
+        let ext_wav = dir.path().join("ext_tone.wav");
+
+        let st1 = crate::platform::tool_command("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=240x160:rate=24:duration=4.0",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=4.0",
+                "-c:v",
+                "mpeg4",
+                "-q:v",
+                "5",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+            ])
+            .arg(&main_mp4)
+            .status()
+            .expect("gen main mp4");
+        assert!(st1.success());
+
+        let st2 = crate::platform::tool_command("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=660:duration=4.0",
+                "-c:a",
+                "pcm_s16le",
+            ])
+            .arg(&ext_wav)
+            .status()
+            .expect("gen ext wav");
+        assert!(st2.success());
+
+        let info = probe_media(&main_mp4, None, None, false).expect("probe main");
+        let mut shape_ov = crate::overlay::ImageOverlay::from_shape(
+            1,
+            crate::overlay::ShapeKind::Circle.default_config(),
+        );
+        shape_ov.start_secs = Some(0.5);
+        shape_ov.end_secs = Some(3.5);
+        shape_ov.apply_timed_transform(
+            crate::overlay::OverlayTransformKind::Rotate,
+            0.5,
+            3.5,
+            0.0,
+            0.0,
+            180.0,
+            0.0,
+            0.0,
+            4.0,
+        );
+
+        let ext_audio = ExternalAudioConfig {
+            id: 1,
+            path: ext_wav,
+            name: "ext_tone.wav".to_string(),
+            enabled: true,
+            mode: ExternalAudioMode::Mix,
+            volume: 1.0,
+            offset_secs: 0.0,
+            source_end_secs: None,
+            play_at_secs: Some(0.5),
+            end_at_secs: Some(3.8),
+            audio_duration_secs: Some(4.0),
+            playback_speed: 1.0,
+            pitch_semitones: 0.0,
+            loop_audio: false,
+            audio_fx: AudioFxSettings::default(),
+        };
+
+        let fx_flash = crate::effects::VideoEffect::new(
+            1,
+            crate::effects::EffectKind::Flash,
+            1.5,
+            3.0,
+        );
+
+        let speed_regions = vec![SpeedRegion {
+            id: 1,
+            start_secs: 2.0,
+            end_secs: 4.0,
+            speed: 2.0,
+            enabled: true,
+        }];
+        let expected_dur = compute_output_duration_with_speed_regions(0.0, 4.0, 1.0, &speed_regions);
+        assert!((expected_dur - 3.0).abs() < 1e-4);
+
+        let avail = AvailableEncoders::detect();
+        let out_mp4 = dir.path().join("out_spd_all.mp4");
+        let req = ExportRequest {
+            media: info,
+            segments: Vec::new(),
+            output_path: out_mp4,
+            start_secs: 0.0,
+            end_secs: 4.0,
+            codec: CodecPreset::H264,
+            advanced: AdvancedExportSettings::from_preset(
+                CodecPreset::H264,
+                QualityPreset::Medium,
+                &avail,
+            ),
+            speed: 1.0,
+            resolution: ResolutionPreset::Original,
+            aspect_ratio: AspectRatioMode::Original,
+            custom_aspect: None,
+            aspect_fit: AspectFitMode::Crop,
+            custom_width: None,
+            custom_height: None,
+            web_optimize: false,
+            target_size_mb: None,
+            allow_resolution_resize: true,
+            include_video: true,
+            audio_track: Some(0),
+            source_audio: SourceAudioSettings::default(),
+            external_audios: vec![ext_audio],
+            subtitle_track: None,
+            caption: CaptionConfig::default(),
+            overlays: vec![shape_ov],
+            effects: vec![fx_flash],
+            speed_regions,
+            audio_effect_regions: Vec::new(),
+            output_fps: Some(24.0),
+        };
+
+        // Verify filter_complex orders [vspd] AFTER [vpostfx] and [aspd] AFTER amix
+        let work = dir.path().join("w_spd_all");
+        std::fs::create_dir_all(&work).unwrap();
+        let prepared = prepare_visual_layers_with_fps(
+            &req.caption,
+            &req.overlays,
+            240,
+            160,
+            0.0,
+            4.0,
+            1.0,
+            24.0,
+            &work,
+        )
+        .unwrap();
+        let cmd = build_ffmpeg_command(
+            &req,
+            &avail,
+            "libx264",
+            4.0,
+            1.0,
+            None,
+            None,
+            &prepared,
+            &work,
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let fc_idx = args.iter().position(|a| a == "-filter_complex").expect("fc");
+        let fc = &args[fc_idx + 1];
+        let vpost_pos = fc.find("[vpostfx]").expect("has [vpostfx]");
+        let vspd_pos = fc.find("[vspd]").expect("has [vspd]");
+        assert!(
+            vspd_pos > vpost_pos,
+            "Video speed-region warp [vspd] must run AFTER overlays & [vpostfx]: {fc}"
+        );
+        let amix_pos = fc.find("amix=").expect("has amix");
+        let aspd_pos = fc.find("[aspd]").expect("has [aspd]");
+        assert!(
+            aspd_pos > amix_pos,
+            "Audio speed-region warp [aspd] must run AFTER amix of all audio tracks: {fc}"
+        );
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (p, sz) = run_export_sync(&req, &avail, &dir.path().join("w_spd_run"), &cancel, &|_| {})
+            .expect("unified speed-region export must succeed");
+        assert!(sz > 2000);
+        let probed = probe_media(&p, None, None, false).expect("probe speed-region mp4");
+        assert!(
+            (probed.duration_secs - 3.0).abs() <= 0.25 && !probed.audio_tracks.is_empty(),
+            "Exported duration should match 3.0s (got {:.2}s)",
+            probed.duration_secs
+        );
     }
 }

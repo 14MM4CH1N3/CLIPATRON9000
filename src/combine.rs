@@ -829,6 +829,37 @@ pub fn run_combine_export_sync(
         Ok((out_frames, target_w, target_h))
     };
 
+    let target_bytes_opt = req
+        .target_size_mb
+        .filter(|&mb| mb.is_finite() && mb > 0.0)
+        .map(|mb| (mb * 1_000_000.0).max(5_000.0) as u64);
+
+    let mut base_adv = req.advanced.clone();
+    if target_bytes_opt.is_some() {
+        // When Target Filesize is active, automatically override Lossless / max-quality settings
+        // just like Video Target Filesize mode does.
+        match req.format {
+            AnimFormat::Gif => {
+                base_adv.gif_extra_effort = false;
+                base_adv.gif_quality = base_adv.gif_quality.min(82);
+                base_adv.gif_motion_quality = base_adv.gif_motion_quality.min(78);
+                base_adv.gif_lossy_quality = base_adv.gif_lossy_quality.min(78);
+            }
+            AnimFormat::WebP => {
+                base_adv.webp_lossless = false;
+                base_adv.webp_quality = base_adv.webp_quality.min(80);
+            }
+            AnimFormat::Avif => {
+                base_adv.avif_lossless = false;
+                base_adv.avif_crf = base_adv.avif_crf.max(28);
+            }
+            AnimFormat::Apng => {
+                base_adv.apng_lossless_rgb24 = false;
+                base_adv.apng_palette_colors = base_adv.apng_palette_colors.min(128);
+            }
+        }
+    }
+
     let (frames0, w0, h0) = render_frames(fps, 1.0, "Combine")?;
     let mut size_bytes = encode_rgba_frames_to_anim(
         &frames0,
@@ -836,21 +867,22 @@ pub fn run_combine_export_sync(
         h0,
         fps,
         req.format,
-        &req.advanced,
+        &base_adv,
         &req.output_path,
         avail,
         cancel_flag,
         send,
     )?;
 
-    if let Some(target_mb) = req.target_size_mb.filter(|&mb| mb.is_finite() && mb > 0.0) {
-        let target_bytes = (target_mb * 1_000_000.0).max(5_000.0) as u64;
+    if let Some(target_bytes) = target_bytes_opt {
+        let target_mb = (target_bytes as f64) / 1_000_000.0;
         if size_bytes > target_bytes {
-            let mut cur_adv = req.advanced.clone();
+            let mut cur_adv = base_adv;
             let mut cur_fps = fps;
             let mut cur_scale = 1.0_f64;
+            let min_scale = (48.0 / w0.min(h0).max(48) as f64).clamp(0.06, 0.25);
 
-            for attempt in 1..=5usize {
+            for attempt in 1..=8usize {
                 if cancel_flag.load(Ordering::Relaxed) {
                     return Err(ExportError::Cancelled);
                 }
@@ -858,24 +890,28 @@ pub fn run_combine_export_sync(
                 match req.format {
                     AnimFormat::Gif => {
                         cur_adv.gif_extra_effort = false;
-                        let drop_q = if attempt == 1 { 20 } else { 15 };
-                        let min_q = if req.allow_resolution_resize { 30 } else { 10 };
-                        let min_m = if req.allow_resolution_resize { 25 } else { 5 };
-                        cur_adv.gif_quality = cur_adv.gif_quality.saturating_sub(drop_q).max(min_q);
+                        let drop_q = if ratio < 0.35 {
+                            28
+                        } else if attempt == 1 {
+                            22
+                        } else {
+                            16
+                        };
+                        cur_adv.gif_quality = cur_adv.gif_quality.saturating_sub(drop_q).max(1);
                         cur_adv.gif_motion_quality =
-                            cur_adv.gif_motion_quality.saturating_sub(drop_q).max(min_m);
+                            cur_adv.gif_motion_quality.saturating_sub(drop_q).max(1);
                         cur_adv.gif_lossy_quality =
-                            cur_adv.gif_lossy_quality.saturating_sub(drop_q).max(min_m);
+                            cur_adv.gif_lossy_quality.saturating_sub(drop_q).max(1);
                     }
                     AnimFormat::WebP => {
                         cur_adv.webp_lossless = false;
-                        let min_q = if req.allow_resolution_resize { 20 } else { 5 };
-                        cur_adv.webp_quality = cur_adv.webp_quality.saturating_sub(18).max(min_q);
+                        let drop_q = if ratio < 0.4 { 26 } else { 18 };
+                        cur_adv.webp_quality = cur_adv.webp_quality.saturating_sub(drop_q).max(1);
                     }
                     AnimFormat::Avif => {
                         cur_adv.avif_lossless = false;
-                        let max_crf = if req.allow_resolution_resize { 56 } else { 63 };
-                        cur_adv.avif_crf = (cur_adv.avif_crf + 7).min(max_crf);
+                        let bump_crf = if ratio < 0.4 { 10 } else { 7 };
+                        cur_adv.avif_crf = (cur_adv.avif_crf + bump_crf).min(63);
                     }
                     AnimFormat::Apng => {
                         cur_adv.apng_lossless_rgb24 = false;
@@ -887,16 +923,25 @@ pub fn run_combine_export_sync(
                         };
                     }
                 }
-                if req.allow_resolution_resize && (ratio < 0.72 || attempt >= 2) {
-                    cur_scale = (cur_scale * (ratio.sqrt() * 0.93).clamp(0.45, 0.90)).max(0.20);
+                if req.allow_resolution_resize && (ratio < 0.85 || attempt >= 2) {
+                    let mul = (ratio.sqrt() * 0.90).clamp(0.42, 0.88);
+                    cur_scale = (cur_scale * mul).max(min_scale);
                 }
-                if attempt >= 2 && cur_fps > 8.0 && ratio < 0.85 {
-                    let min_fps = if req.allow_resolution_resize { 8.0 } else { 5.0 };
-                    cur_fps = (cur_fps * 0.78).max(min_fps);
+                if (attempt >= 2 || (!req.allow_resolution_resize && ratio < 0.65))
+                    && cur_fps > 4.0
+                    && ratio < 0.90
+                {
+                    let min_fps = if req.allow_resolution_resize { 4.0 } else { 2.0 };
+                    let fps_mul = if !req.allow_resolution_resize && ratio < 0.45 {
+                        0.60
+                    } else {
+                        0.76
+                    };
+                    cur_fps = (cur_fps * fps_mul).max(min_fps);
                 }
 
                 let lbl = format!(
-                    "Optimizing to fit {:.2} MB (was {}, pass {}/5)",
+                    "Optimizing to fit {:.2} MB (was {}, pass {}/8)",
                     target_mb,
                     format_file_size(size_bytes),
                     attempt

@@ -278,11 +278,6 @@ pub fn set_colors(colors: ThemeColors) {
     }
 }
 
-#[allow(dead_code)]
-pub fn current_colors() -> ThemeColors {
-    pal().colors
-}
-
 #[inline] pub fn bg_void() -> Color32 { pal().bg_void }
 #[inline] pub fn bg_panel() -> Color32 { pal().bg_panel }
 #[inline] pub fn bg_well() -> Color32 { pal().bg_well }
@@ -812,79 +807,6 @@ pub fn paint_standby_hud(painter: &egui::Painter, rect: Rect) {
         "No Video Loaded",
         "Paste a video or GIF URL/path above, click Browse, or drop a file here.",
         false,
-    );
-}
-
-/// Embedded PNG bytes of the CLIPATRON9000 application icon.
-pub const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
-
-/// Render the embedded app icon inside `rect` (or fall back cleanly if unavailable).
-#[allow(dead_code)]
-pub fn paint_app_icon_or_fallback(
-    ctx: &egui::Context,
-    painter: &egui::Painter,
-    rect: Rect,
-) {
-    let tex_id = egui::Id::new("clipatron_header_app_icon_tex");
-    let maybe_tex: Option<egui::TextureHandle> = ctx.data_mut(|d| d.get_temp(tex_id));
-    let tex = maybe_tex.or_else(|| {
-        let img = image::load_from_memory(APP_ICON_PNG).ok()?.to_rgba8();
-        let size = [img.width() as usize, img.height() as usize];
-        let cimg = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-        let handle = ctx.load_texture("clipatron_brand_icon", cimg, egui::TextureOptions::LINEAR);
-        ctx.data_mut(|d| d.insert_temp(tex_id, handle.clone()));
-        Some(handle)
-    });
-    if let Some(tex) = tex {
-        painter.rect(
-            rect,
-            CornerRadius::same(5),
-            Color32::from_rgb(252, 244, 232),
-            Stroke::new(1.2_f32, cyan()),
-            egui::StrokeKind::Inside,
-        );
-        let inner = rect.shrink(2.0);
-        painter.image(
-            tex.id(),
-            inner,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
-    } else {
-        paint_wireframe_scissors_icon(painter, rect);
-    }
-}
-
-/// Paint a crisp mini wireframe scissors emblem matching the app icon inside `rect`.
-#[allow(dead_code)]
-pub fn paint_wireframe_scissors_icon(painter: &egui::Painter, rect: Rect) {
-    let s = rect.width().min(rect.height());
-    let o = rect.center() - Vec2::splat(s * 0.5);
-    let p = |nx: f32, ny: f32| Pos2::new(o.x + nx * s, o.y + ny * s);
-
-    painter.rect(
-        rect,
-        CornerRadius::same((s * 0.22).round().max(3.0) as u8),
-        bg_void(),
-        Stroke::new(1.0_f32, border_deck()),
-        egui::StrokeKind::Inside,
-    );
-
-    let wire = Stroke::new((s * 0.068).max(1.25), cyan());
-    let wire_hi = Stroke::new((s * 0.068).max(1.25), cyan_bright());
-    let wire_lo = Stroke::new((s * 0.068).max(1.25), violet());
-
-    let r = s * 0.11;
-    painter.circle_stroke(p(0.29, 0.33), r, wire_hi);
-    painter.circle_stroke(p(0.29, 0.67), r, wire);
-    painter.line_segment([p(0.37, 0.61), p(0.81, 0.29)], wire);
-    painter.line_segment([p(0.37, 0.39), p(0.81, 0.71)], wire_lo);
-    let piv = p(0.52, 0.50);
-    painter.circle(
-        piv,
-        (s * 0.055).max(1.8),
-        bg_void(),
-        Stroke::new(1.1_f32, cyan_bright()),
     );
 }
 

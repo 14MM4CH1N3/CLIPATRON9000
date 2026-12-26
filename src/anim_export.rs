@@ -364,7 +364,12 @@ pub(crate) fn run_anim_export_sync(
     let base_out_duration = if is_image_seq {
         clip_duration
     } else {
-        clip_duration / speed
+        crate::export::compute_output_duration_with_speed_regions(
+            req.start_secs,
+            req.end_secs,
+            speed,
+            &req.speed_regions,
+        )
     };
     let total_out_duration = if req.advanced.ping_pong {
         base_out_duration * 2.0
@@ -399,11 +404,21 @@ pub(crate) fn run_anim_export_sync(
         req.custom_height,
     );
 
+    let has_speed_regions = !is_image_seq
+        && crate::export::has_active_speed_regions(
+            req.start_secs,
+            req.end_secs,
+            speed,
+            &req.speed_regions,
+        );
+    let comp_speed = if has_speed_regions { 1.0 } else { speed };
+
     let encode_pass = |pass_req: &AnimExportRequest,
                        pass_fps: f64,
                        pass_w: u32,
                        pass_h: u32,
-                       pass_dir: &Path|
+                       pass_dir: &Path,
+                       gif_palette_colors: Option<u32>|
      -> Result<u64, ExportError> {
         let layers = prepare_visual_layers(
             &pass_req.caption,
@@ -412,22 +427,47 @@ pub(crate) fn run_anim_export_sync(
             pass_h,
             pass_req.start_secs,
             pass_req.end_secs,
-            speed,
+            comp_speed,
             pass_dir,
         )?;
 
         match pass_req.format {
-            AnimFormat::Gif => run_gifski_export(
-                pass_req,
-                clip_duration,
-                speed,
-                pass_fps,
-                total_out_duration,
-                alpha_crop,
-                &layers,
-                cancel_flag,
-                send,
-            )?,
+            AnimFormat::Gif => {
+                if let Some(max_colors) = gif_palette_colors {
+                    let mut cmd = build_ffmpeg_compact_gif_command(
+                        pass_req,
+                        clip_duration,
+                        speed,
+                        pass_fps,
+                        alpha_crop,
+                        &layers,
+                        max_colors,
+                    )?;
+                    let label = format!("Optimizing GIF ({max_colors}-color palette)");
+                    send(ExportEvent::Status(format!("{label}...")));
+                    run_ffmpeg_with_progress(
+                        &mut cmd,
+                        total_out_duration,
+                        0.0,
+                        1.0,
+                        &label,
+                        cancel_flag,
+                        send,
+                    )?;
+                } else {
+                    run_gifski_export(
+                        pass_req,
+                        clip_duration,
+                        speed,
+                        pass_fps,
+                        total_out_duration,
+                        alpha_crop,
+                        &layers,
+                        cancel_flag,
+                        send,
+                    )?;
+                }
+            }
             AnimFormat::WebP | AnimFormat::Avif | AnimFormat::Apng => {
                 let mut cmd = build_ffmpeg_anim_command(
                     pass_req,
@@ -459,51 +499,122 @@ pub(crate) fn run_anim_export_sync(
             })
     };
 
-    let mut size_bytes = encode_pass(req, fps, base_out_w, base_out_h, work_dir)?;
+    let even_dim = |v: f64| -> u32 { ((v.round() as u32).max(48)) & !1 };
 
-    if let Some(target_mb) = req.target_size_mb.filter(|&mb| mb.is_finite() && mb > 0.0) {
+    let mut size_bytes = if let Some(target_mb) =
+        req.target_size_mb.filter(|&mb| mb.is_finite() && mb > 0.0)
+    {
         let target_bytes = (target_mb * 1_000_000.0).max(5_000.0) as u64;
-        if size_bytes > target_bytes {
-            let mut cur_req = req.clone();
-            let mut cur_fps = fps;
-            let mut cur_scale: f64 = 1.0;
+        let mut cur_req = req.clone();
+        // When Target filesize is enabled, override manual Quality / Lossless settings automatically
+        // (matching Video target-size behavior so Lossless never breaks target filesize!).
+        match cur_req.format {
+            AnimFormat::Gif => {
+                cur_req.advanced.gif_extra_effort = false;
+                cur_req.advanced.gif_fast = false;
+                cur_req.advanced.gif_quality = 85;
+                cur_req.advanced.gif_motion_quality = 80;
+                cur_req.advanced.gif_lossy_quality = 80;
+            }
+            AnimFormat::WebP => {
+                cur_req.advanced.webp_lossless = false;
+                cur_req.advanced.webp_quality = 82;
+                cur_req.advanced.webp_compression_level = 6;
+            }
+            AnimFormat::Avif => {
+                cur_req.advanced.avif_lossless = false;
+                cur_req.advanced.avif_crf = 30;
+            }
+            AnimFormat::Apng => {
+                cur_req.advanced.apng_lossless_rgb24 = false;
+                cur_req.advanced.apng_palette_colors = 256;
+            }
+        }
 
-            for attempt in 1..=5usize {
+        let mut cur_fps = fps;
+        let mut cur_scale: f64 = 1.0;
+
+        // Smart Pass-0 dimension pre-estimate for GIF/APNG when resizing is allowed so huge
+        // 1080p clips targeting small sizes don't waste time on a giant initial pass.
+        if cur_req.allow_resolution_resize
+            && matches!(cur_req.format, AnimFormat::Gif | AnimFormat::Apng)
+        {
+            let est_frames = (total_out_duration * cur_fps).max(1.0);
+            let bytes_per_px_frame = if cur_req.format == AnimFormat::Gif {
+                0.15
+            } else {
+                0.22
+            };
+            let est_bytes = (base_out_w as f64)
+                * (base_out_h as f64)
+                * est_frames
+                * bytes_per_px_frame;
+            if est_bytes > (target_bytes as f64) * 1.4 {
+                cur_scale = (((target_bytes as f64) * 1.15) / est_bytes)
+                    .sqrt()
+                    .clamp(0.18, 1.0);
+            }
+        }
+
+        let init_w = even_dim((base_out_w as f64) * cur_scale).min(base_out_w);
+        let init_h = even_dim((base_out_h as f64) * cur_scale).min(base_out_h);
+        let mut cur_size = encode_pass(&cur_req, cur_fps, init_w, init_h, work_dir, None)?;
+
+        if cur_size > target_bytes {
+            const MAX_ATTEMPTS: usize = 8;
+            for attempt in 1..=MAX_ATTEMPTS {
                 if cancel_flag.load(Ordering::Relaxed) {
                     return Err(ExportError::Cancelled);
                 }
-                let ratio = (target_bytes as f64) / (size_bytes.max(1) as f64);
+                let ratio = (target_bytes as f64) / (cur_size.max(1) as f64);
+                let mut gif_palette_fallback: Option<u32> = None;
 
-                // Step down quality first, then proportionally scale dimensions (if allowed) and FPS as needed.
+                // Step down quality smoothly proportional to overshoot, all the way down to 1 if needed.
                 match cur_req.format {
                     AnimFormat::Gif => {
                         cur_req.advanced.gif_extra_effort = false;
-                        let q_drop = if attempt == 1 { 20 } else { 15 };
-                        let min_q = if cur_req.allow_resolution_resize { 30 } else { 10 };
-                        let min_m = if cur_req.allow_resolution_resize { 25 } else { 5 };
+                        let q_drop: u8 = if ratio < 0.35 {
+                            30
+                        } else if ratio < 0.65 {
+                            22
+                        } else {
+                            15
+                        };
                         cur_req.advanced.gif_quality =
-                            cur_req.advanced.gif_quality.saturating_sub(q_drop).max(min_q);
+                            cur_req.advanced.gif_quality.saturating_sub(q_drop).max(1);
                         cur_req.advanced.gif_motion_quality = cur_req
                             .advanced
                             .gif_motion_quality
                             .saturating_sub(q_drop)
-                            .max(min_m);
+                            .max(1);
                         cur_req.advanced.gif_lossy_quality = cur_req
                             .advanced
                             .gif_lossy_quality
                             .saturating_sub(q_drop)
-                            .max(min_m);
+                            .max(1);
+                        // If gifski is already crushed low and still over target, switch to ultra-compact
+                        // FFmpeg diff-palette GIF encoding (64 -> 32 -> 16 colors).
+                        if (cur_req.advanced.gif_quality <= 10 && attempt >= 4)
+                            || (!cur_req.allow_resolution_resize && attempt >= 3 && ratio < 0.75)
+                        {
+                            gif_palette_fallback = Some(match attempt {
+                                0..=4 => 64,
+                                5..=6 => 32,
+                                _ => 16,
+                            });
+                        }
                     }
                     AnimFormat::WebP => {
                         cur_req.advanced.webp_lossless = false;
-                        let min_q = if cur_req.allow_resolution_resize { 20 } else { 5 };
+                        cur_req.advanced.webp_compression_level = 6;
+                        let q_drop: u32 = if ratio < 0.4 { 26 } else { 18 };
                         cur_req.advanced.webp_quality =
-                            cur_req.advanced.webp_quality.saturating_sub(18).max(min_q);
+                            cur_req.advanced.webp_quality.saturating_sub(q_drop).max(1);
                     }
                     AnimFormat::Avif => {
                         cur_req.advanced.avif_lossless = false;
-                        let max_crf = if cur_req.allow_resolution_resize { 56 } else { 63 };
-                        cur_req.advanced.avif_crf = (cur_req.advanced.avif_crf + 7).min(max_crf);
+                        let crf_step: u32 = if ratio < 0.4 { 10 } else { 6 };
+                        cur_req.advanced.avif_crf = (cur_req.advanced.avif_crf + crf_step).min(63);
                     }
                     AnimFormat::Apng => {
                         cur_req.advanced.apng_lossless_rgb24 = false;
@@ -511,44 +622,64 @@ pub(crate) fn run_anim_export_sync(
                             1 => cur_req.advanced.apng_palette_colors.min(128),
                             2 => cur_req.advanced.apng_palette_colors.min(64),
                             3 => cur_req.advanced.apng_palette_colors.min(32),
-                            _ => cur_req.advanced.apng_palette_colors.min(16),
+                            4 => cur_req.advanced.apng_palette_colors.min(16),
+                            _ => cur_req.advanced.apng_palette_colors.min(8),
                         };
                     }
                 }
 
-                if cur_req.allow_resolution_resize && (ratio < 0.72 || attempt >= 2) {
-                    let step_scale = (ratio.sqrt() * 0.93).clamp(0.45, 0.90);
-                    cur_scale = (cur_scale * step_scale).max(0.20);
-                }
-                if attempt >= 2 && cur_fps > 8.0 && ratio < 0.85 {
-                    let min_fps = if cur_req.allow_resolution_resize { 8.0 } else { 5.0 };
-                    cur_fps = (cur_fps * 0.78).max(min_fps);
+                if cur_req.allow_resolution_resize && (ratio < 0.85 || attempt >= 2) {
+                    let min_scale = (48.0 / (base_out_w.min(base_out_h).max(48) as f64)).min(1.0);
+                    let step_scale = (ratio.sqrt() * 0.90).clamp(0.35, 0.92);
+                    cur_scale = (cur_scale * step_scale).max(min_scale);
                 }
 
-                let even = |v: f64| -> u32 { ((v.round() as u32).max(48)) & !1 };
-                let pass_w = even((base_out_w as f64) * cur_scale).min(base_out_w);
-                let pass_h = even((base_out_h as f64) * cur_scale).min(base_out_h);
+                let min_fps = if cur_req.allow_resolution_resize {
+                    4.0
+                } else {
+                    2.0
+                };
+                if cur_fps > min_fps && ((attempt >= 2 && ratio < 0.85) || (!cur_req.allow_resolution_resize && ratio < 0.92)) {
+                    let fps_mul = if !cur_req.allow_resolution_resize && ratio < 0.5 {
+                        0.60
+                    } else {
+                        0.75
+                    };
+                    cur_fps = (cur_fps * fps_mul).max(min_fps);
+                }
+
+                let pass_w = even_dim((base_out_w as f64) * cur_scale).min(base_out_w);
+                let pass_h = even_dim((base_out_h as f64) * cur_scale).min(base_out_h);
 
                 send(ExportEvent::Status(format!(
-                    "Optimizing to fit {:.2} MB (was {}, pass {}/5 @ {}×{})...",
+                    "Optimizing to fit {:.2} MB (was {}, pass {attempt}/{MAX_ATTEMPTS} @ {pass_w}×{pass_h}, {:.0} fps)...",
                     target_mb,
-                    format_file_size(size_bytes),
-                    attempt,
-                    pass_w,
-                    pass_h
+                    format_file_size(cur_size),
+                    cur_fps
                 )));
 
                 let pass_dir = work_dir.join(format!("opt_{attempt}"));
-                let new_size = encode_pass(&cur_req, cur_fps, pass_w, pass_h, &pass_dir)?;
+                let new_size = encode_pass(
+                    &cur_req,
+                    cur_fps,
+                    pass_w,
+                    pass_h,
+                    &pass_dir,
+                    gif_palette_fallback,
+                )?;
                 let _ = fs::remove_dir_all(&pass_dir);
-                size_bytes = new_size;
+                cur_size = new_size;
 
-                if size_bytes <= target_bytes {
+                if cur_size <= target_bytes {
                     break;
                 }
             }
         }
-    }
+        cur_size
+    } else {
+        encode_pass(req, fps, base_out_w, base_out_h, work_dir, None)?
+    };
+    let _ = &mut size_bytes;
 
     send(ExportEvent::Progress(1.0));
     Ok((req.output_path.clone(), size_bytes))
@@ -636,8 +767,18 @@ fn build_anim_video_graph(
     poster_idx: Option<(usize, u32, u32)>,
     overlay_inputs: &[(usize, &TimedOverlayLayer)],
 ) -> String {
-    let speed_changed = (speed - 1.0).abs() > 0.001;
     let is_image_seq = req.media.video_codec == "image_sequence";
+    let speed_segs = crate::export::build_speed_segments(
+        req.start_secs,
+        req.end_secs,
+        speed,
+        &req.speed_regions,
+    );
+    let has_speed_regions = !is_image_seq
+        && (speed_segs.len() > 1
+            || (speed_segs.len() == 1 && (speed_segs[0].2 - speed).abs() > 0.001));
+    let comp_speed = if has_speed_regions { 1.0 } else { speed };
+    let speed_changed = (comp_speed - 1.0).abs() > 0.001;
     let is_multi_or_still = !is_image_seq && (slices.len() > 1 || slices[0].seg.is_still_image);
 
     let resize_filter = build_resize_filter(
@@ -791,36 +932,11 @@ fn build_anim_video_graph(
     }
 
     let mut cur = "[vbase]".to_string();
-    let speed_segs = crate::export::build_speed_segments(
-        req.start_secs,
-        req.end_secs,
-        1.0,
-        &req.speed_regions,
-    );
-    let has_speed_regions = speed_segs.len() > 1
-        || (speed_segs.len() == 1 && (speed_segs[0].2 - 1.0).abs() > 0.001);
-    if has_speed_regions && !is_image_seq {
-        let k = speed_segs.len();
-        let split_outs: Vec<String> = (0..k).map(|i| format!("[asv{i}]")).collect();
-        parts.push(format!("{cur}split={k}{}", split_outs.join("")));
-        let mut cat_ins = Vec::with_capacity(k);
-        for (i, &(s0, s1, reg_spd)) in speed_segs.iter().enumerate() {
-            let rel_s = ((s0 - req.start_secs).max(0.0)) / speed;
-            let rel_e = ((s1 - req.start_secs).max(rel_s + 0.005)) / speed;
-            let out_lbl = format!("[asvo{i}]");
-            parts.push(format!(
-                "[asv{i}]trim=start={rel_s:.6}:end={rel_e:.6},setpts=(PTS-STARTPTS)/{reg_spd:.6}{out_lbl}"
-            ));
-            cat_ins.push(out_lbl);
-        }
-        parts.push(format!("{}concat=n={k}:v=1:a=0,fps={fps:.4}[vspd]", cat_ins.join("")));
-        cur = "[vspd]".to_string();
-    }
     let effect_filters = crate::effects::compile_effects_ffmpeg_filters(
         &req.effects,
         req.start_secs,
         req.end_secs,
-        speed,
+        comp_speed,
         layers.out_w,
         layers.out_h,
     );
@@ -858,7 +974,7 @@ fn build_anim_video_graph(
         &req.effects,
         req.start_secs,
         req.end_secs,
-        speed,
+        comp_speed,
         layers.final_w,
         layers.final_h,
     );
@@ -867,9 +983,32 @@ fn build_anim_video_graph(
         cur = "[vpostfx]".to_string();
     }
 
+    // Apply unified timed Speed Regions AFTER all overlays, captions & effects so every layer
+    // speeds up and slows down together in lockstep with live preview!
+    if has_speed_regions {
+        let k = speed_segs.len();
+        let split_outs: Vec<String> = (0..k).map(|i| format!("[asv{i}]")).collect();
+        parts.push(format!("{cur}split={k}{}", split_outs.join("")));
+        let mut cat_ins = Vec::with_capacity(k);
+        for (i, &(s0, s1, seg_spd)) in speed_segs.iter().enumerate() {
+            let rel_s = (s0 - req.start_secs).max(0.0);
+            let rel_e = (s1 - req.start_secs).max(rel_s + 0.005);
+            let out_lbl = format!("[asvo{i}]");
+            parts.push(format!(
+                "[asv{i}]trim=start={rel_s:.6}:end={rel_e:.6},setpts=(PTS-STARTPTS)/{seg_spd:.6}{out_lbl}"
+            ));
+            cat_ins.push(out_lbl);
+        }
+        parts.push(format!(
+            "{}concat=n={k}:v=1:a=0,fps={fps:.4}[vspd]",
+            cat_ins.join("")
+        ));
+        cur = "[vspd]".to_string();
+    }
+
     // Re-lock clean CFR after animated/video overlays so AVIF (SVT-AV1) and WebP/APNG
     // never inherit mismatched timebases or VFR timestamps.
-    if has_anim_ov {
+    if has_anim_ov && !has_speed_regions {
         parts.push(format!("{cur}fps={fps:.4}[vcfr]"));
         cur = "[vcfr]".to_string();
     }
@@ -1167,6 +1306,55 @@ fn read_full_frame(reader: &mut impl Read, buf: &mut [u8]) -> bool {
         }
     }
     true
+}
+
+fn build_ffmpeg_compact_gif_command(
+    req: &AnimExportRequest,
+    clip_duration: f64,
+    speed: f64,
+    fps: f64,
+    alpha_crop: Option<AlphaCropBox>,
+    layers: &PreparedVisualLayers,
+    max_colors: u32,
+) -> Result<Command, ExportError> {
+    let mut cmd = crate::platform::tool_command("ffmpeg");
+    cmd.args(["-y", "-v", "error", "-nostdin", "-nostats", "-progress", "pipe:1"]);
+    let (slices, next_in) = attach_anim_source_inputs(&mut cmd, req, clip_duration, fps);
+    let (banner_idx, poster_idx, overlay_inputs) =
+        attach_visual_layer_inputs(&mut cmd, next_in, layers);
+    let base_graph = build_anim_video_graph(
+        req,
+        &slices,
+        speed,
+        fps,
+        alpha_crop,
+        layers,
+        banner_idx,
+        poster_idx,
+        &overlay_inputs,
+    );
+    let colors = max_colors.clamp(8, 256);
+    let graph = format!(
+        "{base_graph};[vpre]split[ga][gb];[ga]palettegen=max_colors={colors}:stats_mode=diff[pal];[gb][pal]paletteuse=dither=none:diff_mode=rectangle[gout]"
+    );
+    let loop_val = match req.advanced.loop_mode {
+        LoopMode::Infinite => "0".to_string(),
+        LoopMode::Once => "-1".to_string(),
+        LoopMode::Count(n) => n.saturating_sub(1).to_string(),
+    };
+    cmd.args([
+        "-filter_complex",
+        &graph,
+        "-map",
+        "[gout]",
+        "-an",
+        "-loop",
+        &loop_val,
+        "-f",
+        "gif",
+    ])
+    .arg(&req.output_path);
+    Ok(cmd)
 }
 
 fn build_ffmpeg_anim_command(
@@ -2033,6 +2221,131 @@ mod tests {
             intermediate >= 3,
             "WebP export must emit smooth live intermediate progress ticks (got {:?})",
             *ticks
+        );
+    }
+
+    #[test]
+    fn gif_target_filesize_hits_budget_and_speed_regions_apply_to_all_layers() {
+        let avail = AvailableEncoders::detect();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_path = dir.path().join("src_gif_target.mp4");
+        let status = crate::platform::tool_command("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=480x270:rate=20:duration=3.0",
+                "-c:v",
+                "mpeg4",
+                "-q:v",
+                "4",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&src_path)
+            .status()
+            .expect("ffmpeg gen");
+        assert!(status.success());
+
+        let info = probe_media(&src_path, None, None, false).expect("probe");
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // 1) Target filesize 0.15 MB (150 KB) even when advanced settings start at High/100 quality
+        let mut adv_hi = AnimAdvancedSettings::from_preset(AnimFormat::Gif, QualityPreset::Lossless, 20.0);
+        adv_hi.gif_quality = 100;
+        let out_gif_small = dir.path().join("target_150kb.gif");
+        let req_small = AnimExportRequest {
+            media: info.clone(),
+            segments: Vec::new(),
+            output_path: out_gif_small,
+            start_secs: 0.0,
+            end_secs: 3.0,
+            speed: 1.0,
+            format: AnimFormat::Gif,
+            advanced: adv_hi,
+            resolution: ResolutionPreset::Original,
+            aspect_ratio: AspectRatioMode::Original,
+            custom_aspect: None,
+            aspect_fit: AspectFitMode::Crop,
+            custom_width: None,
+            custom_height: None,
+            subtitle_track: None,
+            caption: CaptionConfig::default(),
+            overlays: Vec::new(),
+            effects: Vec::new(),
+            speed_regions: Vec::new(),
+            target_size_mb: Some(0.15),
+            allow_resolution_resize: true,
+        };
+        let (p_small, sz_small) = run_anim_export_sync(
+            &req_small,
+            &avail,
+            &dir.path().join("w_gif_small"),
+            &cancel,
+            &|_| {},
+        )
+        .expect("target-size GIF export must succeed");
+        let bytes_small = fs::read(&p_small).expect("read small gif");
+        assert!(bytes_small.starts_with(b"GIF89a") || bytes_small.starts_with(b"GIF87a"));
+        assert!(
+            sz_small <= 150_000,
+            "GIF target filesize (0.15 MB) must be respected (got {} bytes)",
+            sz_small
+        );
+
+        // 2) Speed region (2.0x on 1.0..3.0 -> expected 2.0s output) with a Shape overlay
+        let arrow = crate::overlay::ImageOverlay::from_shape(
+            1,
+            crate::overlay::ShapeKind::Arrow.default_config(),
+        );
+        let speed_reg = vec![crate::export::SpeedRegion {
+            id: 1,
+            start_secs: 1.0,
+            end_secs: 3.0,
+            speed: 2.0,
+            enabled: true,
+        }];
+        let out_gif_spd = dir.path().join("speed_zone_all.gif");
+        let req_spd = AnimExportRequest {
+            media: info,
+            segments: Vec::new(),
+            output_path: out_gif_spd,
+            start_secs: 0.0,
+            end_secs: 3.0,
+            speed: 1.0,
+            format: AnimFormat::Gif,
+            advanced: AnimAdvancedSettings::from_preset(AnimFormat::Gif, QualityPreset::Medium, 12.0),
+            resolution: ResolutionPreset::Original,
+            aspect_ratio: AspectRatioMode::Original,
+            custom_aspect: None,
+            aspect_fit: AspectFitMode::Crop,
+            custom_width: None,
+            custom_height: None,
+            subtitle_track: None,
+            caption: CaptionConfig::default(),
+            overlays: vec![arrow],
+            effects: Vec::new(),
+            speed_regions: speed_reg,
+            target_size_mb: None,
+            allow_resolution_resize: true,
+        };
+        let (p_spd, sz_spd) = run_anim_export_sync(
+            &req_spd,
+            &avail,
+            &dir.path().join("w_gif_spd"),
+            &cancel,
+            &|_| {},
+        )
+        .expect("speed-zone animated GIF export must succeed");
+        assert!(sz_spd > 500);
+        let probed_spd = probe_media(&p_spd, None, None, false).expect("probe speed gif");
+        assert!(
+            (probed_spd.duration_secs - 2.0).abs() <= 0.35,
+            "GIF with 2x speed region on 1..3s should have ~2.0s duration (got {:.2}s)",
+            probed_spd.duration_secs
         );
     }
 }

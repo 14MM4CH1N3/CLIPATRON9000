@@ -56,7 +56,7 @@ use crate::media::{
 };
 use crate::overlay::{
     evaluate_keyframes_pose, upsert_keyframe_in, EvaluatedOverlayPose, ImageOverlay,
-    OverlayKeyframe, OverlayTransformEffect, OverlayTransformKind,
+    OverlayKeyframe, OverlayTransformEffect, OverlayTransformKind, ShapeKind,
 };
 use crate::platform::{load_app_settings, save_app_settings, AppSettings};
 use crate::player::VideoPlayer;
@@ -1822,6 +1822,28 @@ impl ClipatronApp {
             }
             dialog.pick_files()
         }));
+    }
+
+    fn add_shape_overlay(&mut self, kind: ShapeKind, ctx: &egui::Context) {
+        self.push_undo_now();
+        let id = self.next_overlay_id;
+        self.next_overlay_id += 1;
+        let mut ov = ImageOverlay::from_shape(id, kind.default_config());
+        let existing_len = self.overlays.len();
+        let offset = ((existing_len % 6) as f32) * 0.03;
+        ov.pos_x = (0.5 + offset).clamp(0.15, 0.85);
+        ov.pos_y = (0.5 + offset).clamp(0.15, 0.85);
+        let cimg = ColorImage::from_rgba_unmultiplied(
+            [ov.image.width() as usize, ov.image.height() as usize],
+            ov.image.as_raw(),
+        );
+        let tex = ctx.load_texture(format!("image_overlay_{id}"), cimg, TextureOptions::LINEAR);
+        self.overlay_textures.insert(id, tex);
+        self.overlay_fx_keys.remove(&id);
+        self.overlays.push(ov);
+        self.images_enabled = true;
+        self.selected_overlay_id = Some(id);
+        self.refresh_selected_overlay_time_inputs(true);
     }
 
     fn add_image_overlay_paths(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
@@ -4972,16 +4994,20 @@ impl ClipatronApp {
             }
             o.item_effects.len().hash(&mut h);
             for fx in &o.item_effects {
-                fx.id.hash(&mut h);
-                fx.kind.hash(&mut h);
-                fx.enabled.hash(&mut h);
-                fx.start_secs.to_bits().hash(&mut h);
-                fx.end_secs.to_bits().hash(&mut h);
-                fx.intensity.to_bits().hash(&mut h);
-                fx.color.hash(&mut h);
-                fx.color_temp.to_bits().hash(&mut h);
-                fx.hue_deg.to_bits().hash(&mut h);
-                fx.tint_strength.to_bits().hash(&mut h);
+                fx.hash_into(&mut h);
+            }
+            if let Some(ref sh) = o.shape {
+                1u8.hash(&mut h);
+                sh.kind.hash(&mut h);
+                sh.fill_color.hash(&mut h);
+                sh.fill_alpha.to_bits().hash(&mut h);
+                sh.border_color.hash(&mut h);
+                sh.border_width.to_bits().hash(&mut h);
+                sh.length_ratio.to_bits().hash(&mut h);
+                sh.corner_radius.to_bits().hash(&mut h);
+                sh.star_points.hash(&mut h);
+            } else {
+                0u8.hash(&mut h);
             }
             o.audio_enabled.hash(&mut h);
             o.audio_volume.to_bits().hash(&mut h);
@@ -5017,36 +5043,7 @@ impl ClipatronApp {
         }
         self.effects.len().hash(&mut h);
         for fx in &self.effects {
-            fx.id.hash(&mut h);
-            fx.kind.hash(&mut h);
-            fx.enabled.hash(&mut h);
-            fx.start_secs.to_bits().hash(&mut h);
-            fx.end_secs.to_bits().hash(&mut h);
-            fx.intensity.to_bits().hash(&mut h);
-            fx.center_x.to_bits().hash(&mut h);
-            fx.center_y.to_bits().hash(&mut h);
-            fx.color.hash(&mut h);
-            fx.hold_color_outside.hash(&mut h);
-            fx.instant_zoom.hash(&mut h);
-            fx.zoom_in_secs.to_bits().hash(&mut h);
-            fx.zoom_out_secs.to_bits().hash(&mut h);
-            fx.color_temp.to_bits().hash(&mut h);
-            fx.hue_deg.to_bits().hash(&mut h);
-            fx.tint_strength.to_bits().hash(&mut h);
-            fx.main_clip_only.hash(&mut h);
-            fx.lost_media_scanlines.hash(&mut h);
-            fx.lost_media_tracking_bar.hash(&mut h);
-            fx.lost_media_bottom_bar.hash(&mut h);
-            fx.lost_media_glitch_lines.hash(&mut h);
-            fx.lost_media_noise.hash(&mut h);
-            if let Some(r) = fx.region {
-                1u8.hash(&mut h);
-                for v in r {
-                    v.to_bits().hash(&mut h);
-                }
-            } else {
-                0u8.hash(&mut h);
-            }
+            fx.hash_into(&mut h);
         }
         self.timeline_groups.len().hash(&mut h);
         self.export_speed_input.hash(&mut h);
@@ -5171,7 +5168,7 @@ impl ClipatronApp {
         self.overlay_texture_frame
             .retain(|id, _| active_ids.contains(id));
         for ov in &self.overlays {
-            if !self.overlay_textures.contains_key(&ov.id) {
+            if !self.overlay_textures.contains_key(&ov.id) || ov.is_shape() {
                 let cimg = ColorImage::from_rgba_unmultiplied(
                     [ov.image.width() as usize, ov.image.height() as usize],
                     ov.image.as_raw(),
@@ -9671,6 +9668,37 @@ impl ClipatronApp {
                                 ui.add(egui::Slider::new(&mut fx.tint_strength, 0.0..=1.0));
                             });
                         }
+                        if fx.kind == EffectKind::Shake {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new("Shake Speed:")
+                                        .size(11.0)
+                                        .color(theme::text_secondary()),
+                                );
+                                ui.spacing_mut().slider_width = 112.0;
+                                ui.add(
+                                    egui::Slider::new(&mut fx.shake_speed, 0.05..=3.0)
+                                        .logarithmic(true)
+                                        .clamping(egui::SliderClamping::Never)
+                                        .suffix("×")
+                                        .max_decimals(2),
+                                )
+                                .on_hover_text(
+                                    "Slow down (< 1.0×) or speed up (> 1.0×) the screen shake oscillation speed",
+                                );
+                                fx.shake_speed = fx.shake_speed.clamp(0.02, 20.0);
+                                for (lbl, val) in [
+                                    ("0.15×", 0.15_f32),
+                                    ("0.35×", 0.35_f32),
+                                    ("0.6×", 0.6_f32),
+                                    ("1.0×", 1.0_f32),
+                                ] {
+                                    if ui.small_button(lbl).clicked() {
+                                        fx.shake_speed = val;
+                                    }
+                                }
+                            });
+                        }
                         if fx.kind == EffectKind::LostMedia {
                             ui.horizontal_wrapped(|ui| {
                                 ui.checkbox(&mut fx.lost_media_scanlines, "Scanlines")
@@ -10645,10 +10673,35 @@ impl ClipatronApp {
 
             ui.add_space(6.0);
 
+            // Built-in default shapes strip (editable color, border, length, size, rotation, timeline & effects)
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                ui.label(
+                    RichText::new("+ Shape:")
+                        .strong()
+                        .size(11.0)
+                        .color(theme::text_secondary()),
+                );
+                for kind in ShapeKind::ALL {
+                    if ui
+                        .small_button(kind.short_label())
+                        .on_hover_text(format!(
+                            "Add editable {} shape overlay (supports color, border, length, rotation, keyframes & FX)",
+                            kind.label()
+                        ))
+                        .clicked()
+                    {
+                        self.add_shape_overlay(kind, ctx);
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
+
             if self.overlays.is_empty() {
                 ui.label(
                     RichText::new(
-                        "Load images, animated GIFs, or videos to overlay on top of your clip. Drag directly on the preview to move, resize corners, or rotate.",
+                        "Load images, animated GIFs, videos, or click a Shape above to overlay on top of your clip. Drag directly on the preview to move, resize corners, or rotate.",
                     )
                     .size(11.5)
                     .color(Color32::from_rgb(138, 146, 162)),
@@ -10735,13 +10788,31 @@ impl ClipatronApp {
                                     self.overlays[rev_i].anim_duration_secs,
                                     self.overlays[rev_i].playback_speed,
                                 )
+                            } else if self.overlays[rev_i].is_shape() {
+                                let kind_lbl = self.overlays[rev_i]
+                                    .shape
+                                    .as_ref()
+                                    .map(|s| s.kind.label())
+                                    .unwrap_or("Shape");
+                                format!(
+                                    "Built-in {kind_lbl} shape ({}×{}){fx_tip_suffix}",
+                                    self.overlays[rev_i].src_width,
+                                    self.overlays[rev_i].src_height,
+                                )
                             } else {
                                 format!("{}{fx_tip_suffix}", self.overlays[rev_i].path.display())
                             };
                             if label_resp.on_hover_text(hover_tip).clicked() {
                                 self.selected_overlay_id = Some(ov_id);
                             }
-                            if self.overlays[rev_i].is_video {
+                            if self.overlays[rev_i].is_shape() {
+                                ui.label(
+                                    RichText::new("SHAPE")
+                                        .monospace()
+                                        .size(9.0)
+                                        .color(theme::amber()),
+                                );
+                            } else if self.overlays[rev_i].is_video {
                                 let badge = if self.overlays[rev_i].has_audio {
                                     if self.overlays[rev_i].audio_enabled {
                                         "VID+A"
@@ -10861,17 +10932,23 @@ impl ClipatronApp {
             if let Some(sel_id) = self.selected_overlay_id {
                 let mut duplicate_source: Option<ImageOverlay> = None;
                 let mut paint_ov_afx_id: Option<u64> = None;
+                let mut shape_rebuilt_tex: Option<(u64, ColorImage)> = None;
                 if let Some(ov) = self.overlays.iter_mut().find(|o| o.id == sel_id) {
                     ui.add_space(6.0);
                     theme::well_frame().show(ui, |ui| {
                             ui.horizontal(|ui| {
+                                let header_tip = if let Some(ref sh) = ov.shape {
+                                    format!("Editable {} shape overlay", sh.kind.label())
+                                } else {
+                                    ov.path.display().to_string()
+                                };
                                 ui.label(
                                     RichText::new(truncate_middle(&ov.name, 20))
                                         .strong()
                                         .size(12.0)
                                         .color(Color32::from_rgb(210, 222, 244)),
                                 )
-                                .on_hover_text(ov.path.display().to_string());
+                                .on_hover_text(header_tip);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(
                                         RichText::new(format!(
@@ -10885,6 +10962,208 @@ impl ClipatronApp {
                                     );
                                 });
                             });
+
+                            // Shape appearance controls (color, fill opacity/hollow, border, length/aspect, star points, corner radius)
+                            if ov.shape.is_some() {
+                                ui.add_space(6.0);
+                                let mut shape_changed = false;
+                                if let Some(sh) = ov.shape.as_mut() {
+                                    let old_kind = sh.kind;
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add_sized([50.0, 18.0], egui::Label::new("Shape"));
+                                        egui::ComboBox::from_id_salt(("shape_kind_cb", ov.id))
+                                            .selected_text(sh.kind.label())
+                                            .width(126.0)
+                                            .show_ui(ui, |ui| {
+                                                for k in ShapeKind::ALL {
+                                                    if ui
+                                                        .selectable_value(&mut sh.kind, k, k.label())
+                                                        .changed()
+                                                    {
+                                                        shape_changed = true;
+                                                    }
+                                                }
+                                            });
+                                        if ui
+                                            .small_button("Reset Style")
+                                            .on_hover_text("Reset colors, border, and length to this shape's default")
+                                            .clicked()
+                                        {
+                                            *sh = sh.kind.default_config();
+                                            shape_changed = true;
+                                        }
+                                    });
+                                    if sh.kind != old_kind && ov.name.starts_with("Shape: ") {
+                                        ov.name = format!("Shape: {}", sh.kind.label());
+                                    }
+
+                                    // Fill color + fill opacity / Hollow toggle
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add_sized([50.0, 18.0], egui::Label::new("Fill"));
+                                        let mut fill_c = Color32::from_rgb(
+                                            sh.fill_color[0],
+                                            sh.fill_color[1],
+                                            sh.fill_color[2],
+                                        );
+                                        if ui.color_edit_button_srgba(&mut fill_c).changed() {
+                                            sh.fill_color = [fill_c.r(), fill_c.g(), fill_c.b()];
+                                            if sh.fill_alpha <= 0.01 {
+                                                sh.fill_alpha = 1.0;
+                                            }
+                                            shape_changed = true;
+                                        }
+                                        let mut fill_pct = sh.fill_alpha * 100.0;
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(&mut fill_pct)
+                                                    .range(0.0..=100.0)
+                                                    .speed(1.0)
+                                                    .fixed_decimals(0)
+                                                    .suffix("%"),
+                                            )
+                                            .on_hover_text("Fill opacity (0% = hollow outline only)")
+                                            .changed()
+                                        {
+                                            sh.fill_alpha = (fill_pct / 100.0).clamp(0.0, 1.0);
+                                            shape_changed = true;
+                                        }
+                                        let is_hollow = sh.fill_alpha <= 0.01;
+                                        if ui
+                                            .small_button(if is_hollow { "Solid" } else { "Hollow" })
+                                            .on_hover_text("Toggle between hollow outline and solid fill")
+                                            .clicked()
+                                        {
+                                            sh.fill_alpha = if is_hollow { 1.0 } else { 0.0 };
+                                            if !is_hollow && sh.border_width < 0.04 {
+                                                sh.border_width = 0.12;
+                                            }
+                                            shape_changed = true;
+                                        }
+                                    });
+
+                                    // Border color + border thickness
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add_sized([50.0, 18.0], egui::Label::new("Border"));
+                                        let mut border_c = Color32::from_rgb(
+                                            sh.border_color[0],
+                                            sh.border_color[1],
+                                            sh.border_color[2],
+                                        );
+                                        if ui.color_edit_button_srgba(&mut border_c).changed() {
+                                            sh.border_color =
+                                                [border_c.r(), border_c.g(), border_c.b()];
+                                            if sh.border_width <= 0.005 {
+                                                sh.border_width = 0.08;
+                                            }
+                                            shape_changed = true;
+                                        }
+                                        let mut bw_pct = sh.border_width * 100.0;
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(&mut bw_pct)
+                                                    .range(0.0..=45.0)
+                                                    .speed(0.4)
+                                                    .fixed_decimals(0)
+                                                    .suffix("%"),
+                                            )
+                                            .on_hover_text("Border thickness (0% = no border)")
+                                            .changed()
+                                        {
+                                            sh.border_width = (bw_pct / 100.0).clamp(0.0, 0.45);
+                                            shape_changed = true;
+                                        }
+                                        if sh.border_width > 0.005
+                                            && ui.small_button("None").clicked()
+                                        {
+                                            sh.border_width = 0.0;
+                                            if sh.fill_alpha <= 0.01 {
+                                                sh.fill_alpha = 1.0;
+                                            }
+                                            shape_changed = true;
+                                        }
+                                    });
+
+                                    // Length / Aspect ratio (stretches arrow, line, box, ellipse, etc.)
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add_sized([50.0, 18.0], egui::Label::new("Length"));
+                                        ui.spacing_mut().slider_width =
+                                            (ui.available_width() - 104.0).max(58.0);
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(&mut sh.length_ratio, 0.25..=5.0)
+                                                    .clamping(egui::SliderClamping::Never)
+                                                    .show_value(false),
+                                            )
+                                            .changed()
+                                        {
+                                            sh.length_ratio = sh.length_ratio.clamp(0.2, 8.0);
+                                            shape_changed = true;
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(&mut sh.length_ratio)
+                                                    .range(0.2..=8.0)
+                                                    .speed(0.05)
+                                                    .fixed_decimals(2)
+                                                    .suffix("x"),
+                                            )
+                                            .on_hover_text("Width-to-height ratio (stretch arrow/line/box length)")
+                                            .changed()
+                                        {
+                                            sh.length_ratio = sh.length_ratio.clamp(0.2, 8.0);
+                                            shape_changed = true;
+                                        }
+                                        if (sh.length_ratio - 1.0).abs() > 0.01
+                                            && ui.small_button("1:1").clicked()
+                                        {
+                                            sh.length_ratio = 1.0;
+                                            shape_changed = true;
+                                        }
+                                    });
+
+                                    // Shape-specific extras
+                                    if sh.kind == ShapeKind::Star {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.add_sized([50.0, 18.0], egui::Label::new("Points"));
+                                            let mut pts = sh.star_points as i32;
+                                            if ui
+                                                .add(
+                                                    egui::Slider::new(&mut pts, 3..=12)
+                                                        .integer(),
+                                                )
+                                                .changed()
+                                            {
+                                                sh.star_points = pts.clamp(3, 12) as u8;
+                                                shape_changed = true;
+                                            }
+                                        });
+                                    } else if sh.kind == ShapeKind::RoundedRect {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.add_sized([50.0, 18.0], egui::Label::new("Corner"));
+                                            let mut cr_pct = sh.corner_radius * 100.0;
+                                            if ui
+                                                .add(
+                                                    egui::Slider::new(&mut cr_pct, 0.0..=50.0)
+                                                        .suffix("%"),
+                                                )
+                                                .changed()
+                                            {
+                                                sh.corner_radius =
+                                                    (cr_pct / 100.0).clamp(0.0, 0.5);
+                                                shape_changed = true;
+                                            }
+                                        });
+                                    }
+                                }
+                                if shape_changed {
+                                    ov.rebuild_shape_image();
+                                    let cimg = ColorImage::from_rgba_unmultiplied(
+                                        [ov.image.width() as usize, ov.image.height() as usize],
+                                        ov.image.as_raw(),
+                                    );
+                                    shape_rebuilt_tex = Some((ov.id, cimg));
+                                }
+                            }
 
                             ui.add_space(6.0);
 
@@ -12095,6 +12374,20 @@ impl ClipatronApp {
                         });
                 }
 
+                if let Some((sid, cimg)) = shape_rebuilt_tex {
+                    if let Some(tex) = self.overlay_textures.get_mut(&sid) {
+                        tex.set(cimg, TextureOptions::LINEAR);
+                    } else {
+                        let tex = ctx.load_texture(
+                            format!("image_overlay_{sid}"),
+                            cimg,
+                            TextureOptions::LINEAR,
+                        );
+                        self.overlay_textures.insert(sid, tex);
+                    }
+                    self.overlay_fx_keys.remove(&sid);
+                }
+
                 if resync_overlay_inputs {
                     self.refresh_selected_overlay_time_inputs(true);
                     overlay_audio_dirty = true;
@@ -12162,25 +12455,32 @@ impl ClipatronApp {
 
         ui.add_space(4.0);
 
-        // Quality selector (same presets as Video / Animated Image)
+        // Quality selector (disabled automatically when Target filesize is active, matching Video export)
+        let still_target_controls_q = self.export_web_optimize;
         ui.horizontal(|ui| {
             ui.add_sized([74.0, 22.0], egui::Label::new("Quality"));
-            egui::ComboBox::from_id_salt("still_quality_combo")
-                .width(ui.available_width())
-                .selected_text(self.still_quality.label())
-                .show_ui(ui, |ui| {
-                    for preset in QualityPreset::ALL {
-                        let resp = ui.selectable_value(
-                            &mut self.still_quality,
-                            preset,
-                            preset.label(),
-                        );
-                        if resp.clicked() {
-                            self.still_advanced
-                                .apply_preset(self.still_format, self.still_quality);
+            ui.add_enabled_ui(!still_target_controls_q, |ui| {
+                egui::ComboBox::from_id_salt("still_quality_combo")
+                    .width(ui.available_width())
+                    .selected_text(if still_target_controls_q {
+                        "Auto (Target Size)"
+                    } else {
+                        self.still_quality.label()
+                    })
+                    .show_ui(ui, |ui| {
+                        for preset in QualityPreset::ALL {
+                            let resp = ui.selectable_value(
+                                &mut self.still_quality,
+                                preset,
+                                preset.label(),
+                            );
+                            if resp.clicked() {
+                                self.still_advanced
+                                    .apply_preset(self.still_format, self.still_quality);
+                            }
                         }
-                    }
-                });
+                    });
+            });
         });
 
         ui.add_space(4.0);
@@ -12387,17 +12687,24 @@ impl ClipatronApp {
 
         ui.add_space(6.0);
 
-        // Quality preset selector
+        // Quality preset selector (automatically controlled by Target filesize when enabled, matching Video export)
+        let target_controls_quality = self.export_web_optimize;
         ui.horizontal(|ui| {
             ui.add_sized([74.0, 22.0], egui::Label::new("Quality"));
-            egui::ComboBox::from_id_salt("anim_quality_combo")
-                .width(ui.available_width())
-                .selected_text(self.anim_quality.label())
-                .show_ui(ui, |ui| {
-                    for q in QualityPreset::ALL {
-                        ui.selectable_value(&mut self.anim_quality, q, q.label());
-                    }
-                });
+            ui.add_enabled_ui(!target_controls_quality, |ui| {
+                egui::ComboBox::from_id_salt("anim_quality_combo")
+                    .width(ui.available_width())
+                    .selected_text(if target_controls_quality {
+                        "Auto (Target Size)"
+                    } else {
+                        self.anim_quality.label()
+                    })
+                    .show_ui(ui, |ui| {
+                        for q in QualityPreset::ALL {
+                            ui.selectable_value(&mut self.anim_quality, q, q.label());
+                        }
+                    });
+            });
         });
 
         if self.anim_format != prev_fmt || self.anim_quality != prev_q {
@@ -12417,14 +12724,30 @@ impl ClipatronApp {
             self.anim_quality,
             self.anim_advanced.fps,
         );
-        let is_modified = self.anim_advanced != preset_defaults;
+        let is_modified = !target_controls_quality && self.anim_advanced != preset_defaults;
 
         // Live summary badge
         ui.add_space(4.0);
         theme::telemetry_badge_frame().show(ui, |ui| {
-            let mut text = self
-                .anim_advanced
-                .summary(self.anim_format, &self.available_encoders);
+            let mut text = if target_controls_quality {
+                let mb_str = self
+                    .parsed_target_mb()
+                    .map(|mb| format!("Target {mb:.2} MB"))
+                    .unwrap_or_else(|| "Target size".to_string());
+                let resize_str = if self.export_allow_resize {
+                    "auto Q/size/FPS"
+                } else {
+                    "auto Q/FPS (keep res)"
+                };
+                format!(
+                    "{} • {mb_str} ({resize_str}) • {:.0} fps",
+                    self.anim_format.short_name(),
+                    self.anim_advanced.fps
+                )
+            } else {
+                self.anim_advanced
+                    .summary(self.anim_format, &self.available_encoders)
+            };
             if is_modified {
                 text.push_str("  (custom)");
             }
@@ -12520,6 +12843,15 @@ impl ClipatronApp {
         .default_open(false)
         .show(ui, |ui| {
             theme::well_frame().show(ui, |ui| {
+                    if target_controls_quality {
+                        ui.label(
+                            RichText::new("Quality & lossless controls are automatically managed by Target filesize.")
+                                .size(11.0)
+                                .color(theme::amber()),
+                        );
+                        ui.add_space(4.0);
+                    }
+                    ui.add_enabled_ui(!target_controls_quality, |ui| {
                     match self.anim_format {
                         AnimFormat::Gif => {
                             ui.horizontal(|ui| {
@@ -12708,6 +13040,7 @@ impl ClipatronApp {
                             });
                         }
                     }
+                    });
 
                     if self.anim_format != AnimFormat::Gif {
                         ui.add_space(3.0);
@@ -26451,6 +26784,7 @@ impl ClipatronApp {
                     id: o.id,
                     name: o.name.clone(),
                     path: o.path.clone(),
+                    shape: o.shape.clone(),
                     enabled: o.enabled,
                     video_enabled: o.video_enabled,
                     pos_x: o.pos_x,
@@ -26626,11 +26960,14 @@ impl ClipatronApp {
         self.selected_audio_id = self.external_audios.first().map(|a| a.id);
 
         for ov_s in state.overlays {
-            if !ov_s.path.is_file() {
-                missing_files += 1;
-                continue;
-            }
-            if let Ok(mut ov) = ImageOverlay::load_from_path(ov_s.id, ov_s.path) {
+            let loaded_ov = if let Some(shape_cfg) = ov_s.shape {
+                Ok(ImageOverlay::from_shape(ov_s.id, shape_cfg))
+            } else if ov_s.path.is_file() {
+                ImageOverlay::load_from_path(ov_s.id, ov_s.path)
+            } else {
+                Err("missing file".to_string())
+            };
+            if let Ok(mut ov) = loaded_ov {
                 ov.name = ov_s.name;
                 ov.enabled = ov_s.enabled;
                 ov.video_enabled = ov_s.video_enabled;
@@ -27040,6 +27377,18 @@ impl ClipatronApp {
                                             ui.label("Tint");
                                             ui.add(egui::Slider::new(&mut fx.tint_strength, 0.0..=1.0).show_value(false));
                                             ui.color_edit_button_srgb(&mut fx.color);
+                                        });
+                                    } else if fx.kind == EffectKind::Shake {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label("Shake Speed");
+                                            ui.add(
+                                                egui::Slider::new(&mut fx.shake_speed, 0.05..=3.0)
+                                                    .logarithmic(true)
+                                                    .clamping(egui::SliderClamping::Never)
+                                                    .suffix("×")
+                                                    .max_decimals(2),
+                                            );
+                                            fx.shake_speed = fx.shake_speed.clamp(0.02, 20.0);
                                         });
                                     } else if fx.kind == EffectKind::LostMedia {
                                         ui.horizontal_wrapped(|ui| {
@@ -29987,6 +30336,16 @@ fn render_item_internal_timeline(
                     .text("Strength"),
             );
             fx.intensity = fx.intensity.clamp(0.01, 100.0);
+            if fx.kind == EffectKind::Shake {
+                ui.add(
+                    egui::Slider::new(&mut fx.shake_speed, 0.05..=3.0)
+                        .logarithmic(true)
+                        .clamping(egui::SliderClamping::Never)
+                        .suffix("×")
+                        .text("Shake Speed"),
+                );
+                fx.shake_speed = fx.shake_speed.clamp(0.02, 20.0);
+            }
             if fx.kind == EffectKind::LostMedia {
                 ui.checkbox(&mut fx.lost_media_scanlines, "Scanlines");
                 ui.checkbox(&mut fx.lost_media_tracking_bar, "Rolling Line");

@@ -742,7 +742,6 @@ fn export_single_batch_item(
             (info, dur)
         }
         BatchItemKind::ImageSequence {
-            dir,
             frames,
             excluded,
             width,
@@ -783,7 +782,6 @@ fn export_single_batch_item(
 
             let info = MediaInfo {
                 path: concat_path,
-                source: dir.display().to_string(),
                 title: item.display_name.clone(),
                 width: w,
                 height: h,

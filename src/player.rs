@@ -34,7 +34,7 @@ pub struct DecodedFrame {
     pub pts_secs: f64,
     pub width: usize,
     pub height: usize,
-    pub rgba: Vec<u8>,
+    pub rgba: Arc<Vec<u8>>,
 }
 
 struct PcmStreamSource {
@@ -254,7 +254,7 @@ impl PlaybackSession {
                         pts_secs: seg_global_start + local_pts,
                         width: preview_w as usize,
                         height: preview_h as usize,
-                        rgba: buf,
+                        rgba: Arc::new(buf),
                     };
                     if video_tx.send(frame).is_err() {
                         break;
@@ -1154,11 +1154,6 @@ impl VideoPlayer {
         !self.segments.is_empty()
     }
 
-    #[allow(dead_code)]
-    pub fn segments(&self) -> &[ClipSegment] {
-        &self.segments
-    }
-
     pub fn active_segment_index(&self) -> usize {
         locate_in_sequence(&self.segments, self.current_pos_secs)
             .map(|(i, _, _)| i)
@@ -1258,11 +1253,6 @@ impl VideoPlayer {
         }
         self.frame_history.push_back(frame);
         self.history_cursor = Some(self.frame_history.len() - 1);
-    }
-
-    #[allow(dead_code)]
-    pub fn load(&mut self, info: MediaInfo, ctx: &egui::Context) {
-        self.load_segments(vec![ClipSegment::from_media(1, info)], ctx);
     }
 
     pub fn load_segments(&mut self, segments: Vec<ClipSegment>, ctx: &egui::Context) {
@@ -1430,11 +1420,6 @@ impl VideoPlayer {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn set_audio_track(&mut self, track: Option<usize>, ctx: &egui::Context) {
-        self.set_segment_audio_track(0, track, ctx);
-    }
-
     pub fn set_clip_bounds(&mut self, start_secs: f64, end_secs: f64) {
         let next = Some((start_secs, end_secs));
         if self.clip_bounds != next {
@@ -1590,11 +1575,6 @@ impl VideoPlayer {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn set_subtitle_track(&mut self, track: Option<usize>, ctx: &egui::Context) {
-        self.set_segment_subtitle_track(0, track, ctx);
-    }
-
     pub fn toggle_play_pause(&mut self, ctx: &egui::Context) {
         if !self.has_media() {
             return;
@@ -1644,7 +1624,15 @@ impl VideoPlayer {
             return;
         }
         if let Some(origin) = self.clock_origin.take() {
-            self.current_pos_secs = self.clock_base_secs + origin.elapsed().as_secs_f64();
+            let elapsed = origin.elapsed().as_secs_f64();
+            let duration = self.duration_secs();
+            self.current_pos_secs = map_output_elapsed_to_src_time(
+                elapsed,
+                self.clock_base_secs,
+                duration.max(self.clock_base_secs + 0.05),
+                self.playback_base_speed,
+                &self.speed_regions,
+            );
         }
         // Align current position with the exact last displayed frame PTS if available
         if let Some(last) = self.frame_history.back() {
@@ -2115,13 +2103,14 @@ impl VideoPlayer {
 /// 2-level unquoted FFmpeg filtergraph escaping (safe for paths with ', :, [, ], ,, ;, \).
 pub fn escape_ffmpeg_filter_path(path: &Path) -> String {
     let raw = path.to_string_lossy();
-    // Level 1 (inside subtitles option value): escape \, :, '
+    // Level 1 (inside subtitles option value): escape \, :, ', =
     let mut level1 = String::with_capacity(raw.len() + 8);
     for ch in raw.chars() {
         match ch {
             '\\' => level1.push_str("\\\\"),
             ':' => level1.push_str("\\:"),
             '\'' => level1.push_str("\\'"),
+            '=' => level1.push_str("\\="),
             _ => level1.push(ch),
         }
     }
@@ -2158,7 +2147,7 @@ fn append_video_filter_args(
     match selected_sub {
         Some(track) if track.is_bitmap_subtitle() => {
             let mut chain = format!(
-                "[0:v:0][0:s:{}]overlay=eof_action=pass",
+                "[0:s:{}][0:v:0]scale2ref[sub_sc][v_ref];[v_ref][sub_sc]overlay=eof_action=pass",
                 track.track_index
             );
             if let Some(f) = fps {
@@ -2260,7 +2249,7 @@ fn decode_still_image_frame(
         pts_secs,
         width: out_w as usize,
         height: out_h as usize,
-        rgba: canvas.into_raw(),
+        rgba: Arc::new(canvas.into_raw()),
     })
 }
 
@@ -2313,7 +2302,7 @@ fn extract_fast_thumb(
             pts_secs: ts_secs,
             width: thumb_w as usize,
             height: thumb_h as usize,
-            rgba,
+            rgba: Arc::new(rgba),
         })
     } else {
         Err("Thumbnail decode returned no frame".to_string())
@@ -2386,7 +2375,7 @@ fn run_ffmpeg_single_frame_attempt(
             pts_secs: ts_secs,
             width: preview_w as usize,
             height: preview_h as usize,
-            rgba,
+            rgba: Arc::new(rgba),
         }))
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
