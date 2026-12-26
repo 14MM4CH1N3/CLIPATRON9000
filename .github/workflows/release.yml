@@ -9,7 +9,7 @@ on:
       tag:
         description: "Release tag (e.g. v2.1.0)"
         required: true
-        default: "v2.8.0"
+        default: "v2.8.1"
 
 permissions:
   contents: write
@@ -96,6 +96,7 @@ jobs:
 
   build-macos:
     name: Build macOS (Apple Silicon & Intel, zero-dependency)
+    if: false # Temporarily skipped; re-enable and restore in publish-release.needs when ready
     runs-on: macos-15
     steps:
       - name: Checkout repository (SHA-256 compatible)
@@ -310,7 +311,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [build-linux, build-macos, build-windows]
+    needs: [build-linux, build-windows]
     runs-on: ubuntu-latest
     steps:
       - name: Download all release artifacts
@@ -334,14 +335,10 @@ jobs:
             Everything is built directly into the single binary — **FFmpeg**, **FFprobe** (`H.264/x264`, `H.265/x265`, `AV1/SVT-AV1`, `VP9`, `FFV1`, `GIF/gifski`, `WebP`, `AVIF`, `APNG`, `libass` subtitles), **yt-dlp** (YouTube & social media URL downloading), and **embedded fonts**. No external installs or PATH setup needed.
 
             - **Windows (`x86_64`)**: `CLIPATRON9000-windows-x86_64.exe` — download and double-click to run
-            - **macOS (Apple Silicon — M1/M2/M3/M4)**: `CLIPATRON9000-macos-apple-silicon.dmg` — open and drag `CLIPATRON9000.app` to Applications *(right-click → Open on first launch if Gatekeeper prompts)*
-            - **macOS (Intel)**: `CLIPATRON9000-macos-intel.dmg` — open and drag `CLIPATRON9000.app` to Applications
             - **Linux (`x86_64` AppImage)**: `CLIPATRON9000-linux-x86_64.AppImage` — download, `chmod +x CLIPATRON9000-linux-x86_64.AppImage`, and run
             - **Linux (`x86_64` binary)**: `CLIPATRON9000-linux-x86_64` — download, `chmod +x CLIPATRON9000-linux-x86_64`, and run
           files: |
             release-artifacts/CLIPATRON9000-windows-x86_64.exe
-            release-artifacts/CLIPATRON9000-macos-apple-silicon.dmg
-            release-artifacts/CLIPATRON9000-macos-intel.dmg
             release-artifacts/CLIPATRON9000-linux-x86_64.AppImage
             release-artifacts/CLIPATRON9000-linux-x86_64
             release-artifacts/SHA256SUMS.txt
