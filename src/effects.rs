@@ -2574,22 +2574,31 @@ fn build_safe_rgbashift_chain(shift_h: i32, shift_v: i32) -> String {
     parts.join(",")
 }
 
-/// Chain `noise` passes safely within FFmpeg's `alls=0..=100` parameter range for extreme strengths.
+/// Chain `noise` passes safely within FFmpeg's `0..=100` per-pass parameter range while keeping
+/// the alpha channel untouched (`gbrap` with `c3s=0`) so downstream `overlay=format=auto` never
+/// leaks the un-effected background through noisy alpha pixels.
 fn build_safe_noise_chain(total_strength: u32) -> String {
     let s = total_strength.clamp(1, 300);
+    let mut parts = Vec::new();
+    parts.push("format=gbrap".to_string());
     if s <= 100 {
-        return format!("noise=alls={s}:allf=t+u");
-    }
-    let passes = ((s + 99) / 100).clamp(2, 3);
-    let mut parts = Vec::with_capacity(passes as usize);
-    let mut rem = s;
-    for _ in 0..passes {
-        let p = rem.min(100);
-        rem = rem.saturating_sub(p);
-        if p > 0 {
-            parts.push(format!("noise=alls={p}:allf=t+u"));
+        parts.push(format!(
+            "noise=c0s={s}:c0f=t+u:c1s={s}:c1f=t+u:c2s={s}:c2f=t+u:c3s=0"
+        ));
+    } else {
+        let passes = ((s + 99) / 100).clamp(2, 3);
+        let mut rem = s;
+        for _ in 0..passes {
+            let p = rem.min(100);
+            rem = rem.saturating_sub(p);
+            if p > 0 {
+                parts.push(format!(
+                    "noise=c0s={p}:c0f=t+u:c1s={p}:c1f=t+u:c2s={p}:c2f=t+u:c3s=0"
+                ));
+            }
         }
     }
+    parts.push("format=rgba".to_string());
     parts.join(",")
 }
 
@@ -2633,15 +2642,18 @@ fn compile_single_post_composite_filter(
     match fx.kind {
         EffectKind::ColorShift => {
             let mut inner_parts = Vec::new();
+            let temp = (fx.color_temp as f64 * inten).clamp(-5.0, 5.0);
+            if temp.abs() > 0.01 {
+                let dr = temp * 42.0;
+                let dg = temp * 10.0;
+                let db = -temp * 42.0;
+                inner_parts.push(format!(
+                    "format=gbrap,lutrgb=r='clip(val+({dr:.2}),0,255)':g='clip(val+({dg:.2}),0,255)':b='clip(val+({db:.2}),0,255)',format=rgba"
+                ));
+            }
             let hue = (fx.hue_deg as f64) * inten;
             if hue.abs() > 0.5 {
                 inner_parts.push(format!("hue=h={hue:.2}"));
-            }
-            let temp = (fx.color_temp as f64 * inten).clamp(-5.0, 5.0);
-            if temp.abs() > 0.01 {
-                let rs_cb = (temp * 0.35).clamp(-1.0, 1.0);
-                let bs_cb = (-temp * 0.35).clamp(-1.0, 1.0);
-                inner_parts.push(format!("colorbalance=rs={rs_cb:.3}:bs={bs_cb:.3}:rm={rs_cb:.3}:bm={bs_cb:.3}"));
             }
             let tint_a = (fx.tint_strength as f64 * inten).clamp(0.0, 1.0);
             if tint_a > 0.01 {
@@ -2669,13 +2681,18 @@ fn compile_single_post_composite_filter(
             let shift = (16.0 * ns).round().clamp(2.0, max_shift) as i32;
             let vshift = (shift / 3).max(1);
             let rgbs = build_safe_rgbashift_chain(shift, vshift);
-            let contrast = (2.1 + 0.85 * ns).clamp(1.1, 40.0);
-            let sat = (2.2 + 0.5 * ns).clamp(1.0, 3.0);
-            let noise_chain = build_safe_noise_chain((36.0 * ns).round().max(4.0) as u32);
-            let scan_alpha = (0.32 + 0.05 * (ns - 1.0).max(0.0)).clamp(0.15, 0.85);
+            let r_contrast = (2.35 + 0.85 * ns).clamp(1.1, 40.0);
+            let g_contrast = (1.85 + 0.65 * ns).clamp(1.1, 30.0);
+            let b_contrast = (1.95 + 0.65 * ns).clamp(1.1, 30.0);
+            let noise_chain = build_safe_noise_chain((30.0 * ns).round().max(4.0) as u32);
+            let scan_dark = (0.68 - 0.05 * (ns - 1.0).max(0.0)).clamp(0.20, 0.88);
+            // Preview multiplies non-scanline rows by 1.08 and y%3==0 rows by `scan_dark`.
+            // Scaling `lutrgb` by 1.08 and darkening y%3==0 by `(1 - scan_dark/1.08)` matches both!
+            let scan_alpha = (1.0 - (scan_dark / 1.08)).clamp(0.15, 0.85);
             let tag = format!("{tag_prefix}nm{fx_idx}");
+            // Exact per-channel contrast/offset in planar RGBA (`gbrap` + `lutrgb`) matching live preview's blood-red horror grade!
             let inner = format!(
-                "format=rgba,negate=negate_alpha=0,eq=contrast={contrast:.2}:brightness=-0.10:saturation={sat:.2},colorbalance=rs=0.80:gs=-0.42:bs=-0.46:rh=0.60:gh=-0.38:bh=-0.42,{rgbs},{noise_chain},drawgrid=w=0:h=3:t=1:c=black@{scan_alpha:.2}"
+                "format=gbrap,negate=negate_alpha=0,lutrgb=r='clip(((val-72)*{r_contrast:.3}+185)*1.08,0,255)':g='clip(((val-148)*{g_contrast:.3}+28)*1.08,0,255)':b='clip(((val-152)*{b_contrast:.3}+24)*1.08,0,255)',format=rgba,{rgbs},{noise_chain},drawgrid=w=0:h=3:t=1:c=black@{scan_alpha:.3}"
             );
             Some(format!(
                 "split[{tag}bg][{tag}fg];[{tag}fg]{inner}[{tag}p];[{tag}bg][{tag}p]overlay=x=0:y=0:format=auto:enable='between(t,{rs:.4},{re:.4})'"
@@ -2687,26 +2704,21 @@ fn compile_single_post_composite_filter(
             let max_safe = ((ow.min(oh) / 2).saturating_sub(1)).max(1).min(160);
             let rad = (((7.0 * hs).clamp(2.0, 160.0) * width_scale).round() as u32).clamp(1, max_safe);
             let power = if hs > 6.0 { 4 } else if hs > 2.5 { 3 } else { 2 };
-            let bright = (0.14 * hs).clamp(0.02, 1.0);
-            let gamma = (1.0 + 0.28 * hs).clamp(1.01, 10.0);
-            let op = (0.55 * hs).clamp(0.05, 1.0);
-            let cb_rs = (0.22 * hs).clamp(0.02, 1.0);
-            let cb_gs = (0.14 * hs).clamp(0.01, 0.90);
-            let cb_rh = (0.28 * hs).clamp(0.02, 1.0);
-            let cb_gh = (0.22 * hs).clamp(0.02, 0.95);
-            let wash_suffix = if hs > 1.8 {
-                let wash = ((hs - 1.8) * 0.09).clamp(0.0, 0.95);
-                format!(",drawbox=x=0:y=0:w=iw:h=ih:color=0xFFF6DC@{wash:.3}:t=fill")
-            } else {
-                String::new()
-            };
+            let blend_amt = (0.58 * hs).clamp(0.05, 1.0);
+            let glow_boost = (1.0 + 0.18 * (hs - 1.0).max(0.0)).min(4.0);
+            let bm_r = 1.18 * glow_boost;
+            let bm_g = 1.15 * glow_boost;
+            let bm_b = 1.08 * glow_boost;
+            let exposure_gain = (1.0 + 0.20 * (hs - 1.0).max(0.0)).min(8.0);
+            let lift_r = (36.0 * hs).min(255.0);
+            let lift_g = (32.0 * hs).min(252.0);
+            let lift_b = (20.0 * hs).min(242.0);
             let tag = format!("{tag_prefix}hv{fx_idx}");
-            // Force planar RGB (`format=gbrp`) into `blend=all_mode=screen`! `blend` does not
-            // support packed `rgba`, so without `format=gbrp` FFmpeg negotiates YUV (`yuv444p` /
-            // `yuv420p`) after `eq`, where screening chroma U=128,V=128 -> U=192,V=192 turns the
-            // entire frame bright purple/magenta instead of warm golden-white bloom.
+            // Exact 1:1 planar RGB+Alpha (`format=gbrap`) bloom + screen blend + exposure/golden lift
+            // matching live preview's `PixelEffectOpKind::Heaven` across all strengths (no YUV purple
+            // tint, no double-brightness blowout, and alpha preserved for transparent overlays/text!).
             Some(format!(
-                "split[{tag}bg][{tag}fg];[{tag}fg]format=gbrp,split[{tag}s1][{tag}s2];[{tag}s2]boxblur=luma_radius={rad}:luma_power={power}:chroma_radius={rad}:chroma_power={power},eq=brightness={bright:.2}:saturation=1.22,format=gbrp[{tag}bl];[{tag}s1][{tag}bl]blend=all_mode=screen:all_opacity={op:.2},colorbalance=rs={cb_rs:.2}:gs={cb_gs:.2}:bs=-0.04:rh={cb_rh:.2}:gh={cb_gh:.2}:bh=0.06,eq=brightness={bright:.2}:gamma={gamma:.2}{wash_suffix},format=rgba[{tag}p];[{tag}bg][{tag}p]overlay=x=0:y=0:format=auto:enable='between(t,{rs:.4},{re:.4})'"
+                "split[{tag}bg][{tag}fg];[{tag}fg]format=gbrap,split[{tag}s1][{tag}s2];[{tag}s2]boxblur=luma_radius={rad}:luma_power={power}:chroma_radius={rad}:chroma_power={power}:alpha_radius=0:alpha_power=0,lutrgb=r='clip(val*{bm_r:.4},0,255)':g='clip(val*{bm_g:.4},0,255)':b='clip(val*{bm_b:.4},0,255)'[{tag}bl];[{tag}s1][{tag}bl]blend=c0_mode=screen:c1_mode=screen:c2_mode=screen:c3_mode=normal:c0_opacity={blend_amt:.3}:c1_opacity={blend_amt:.3}:c2_opacity={blend_amt:.3}:c3_opacity=0,lutrgb=r='clip(val*{exposure_gain:.4}+{lift_r:.2},0,255)':g='clip(val*{exposure_gain:.4}+{lift_g:.2},0,255)':b='clip(val*{exposure_gain:.4}+{lift_b:.2},0,255)',format=rgba[{tag}p];[{tag}bg][{tag}p]overlay=x=0:y=0:format=auto:enable='between(t,{rs:.4},{re:.4})'"
             ))
         }
         EffectKind::LostMedia => {
@@ -2722,7 +2734,7 @@ fn compile_single_post_composite_filter(
             let tag = format!("{tag_prefix}lm{fx_idx}");
 
             let mut chain_parts: Vec<String> = vec![format!(
-                "format=rgba,boxblur=luma_radius={blur_l}:luma_power=1:chroma_radius={blur_c}:chroma_power=2,{rgbs},eq=saturation={sat:.2}:contrast=0.92:brightness=0.04:gamma=1.08,colorbalance=rs=0.14:gs=0.06:bs=-0.12:rm=0.08:bm=-0.08"
+                "format=rgba,boxblur=luma_radius={blur_l}:luma_power=1:chroma_radius={blur_c}:chroma_power=2,{rgbs},eq=saturation={sat:.3},format=gbrp,lutrgb=r='clip(val+14,0,255)':g='clip(val+10,0,255)':b='clip(val-4,0,255)',format=rgba"
             )];
 
             if fx.lost_media_noise {
@@ -2733,7 +2745,7 @@ fn compile_single_post_composite_filter(
                 ));
                 if ls > 4.0 {
                     let extra_n = ((ls - 4.0) * 18.0).round().clamp(8.0, 100.0) as u32;
-                    chain_parts.push(format!("noise=alls={extra_n}:allf=t+u"));
+                    chain_parts.push(build_safe_noise_chain(extra_n));
                 }
             }
 
@@ -2746,8 +2758,9 @@ fn compile_single_post_composite_filter(
                 let hs_h = (((oh as f64) * 0.045).round() as u32).clamp(4, (oh / 4).max(4));
                 let hs_scroll = (0.025 * ls.sqrt()).clamp(0.01, 0.25);
                 let hs_noise = (68.0 * ls.sqrt()).round().clamp(25.0, 100.0) as u32;
+                let hs_noise_chain = build_safe_noise_chain(hs_noise);
                 post_stages.push(format!(
-                    "{post_in}split[{tag}hb][{tag}hf];[{tag}hf]crop=w=iw:h={hs_h}:x=0:y=ih-{hs_h},noise=alls={hs_noise}:allf=t+u,scroll=horizontal={hs_scroll:.4}[{tag}hs];[{tag}hb][{tag}hs]overlay=x=0:y=H-{hs_h}:format=auto[{tag}art0]"
+                    "{post_in}split[{tag}hb][{tag}hf];[{tag}hf]crop=w=iw:h={hs_h}:x=0:y=ih-{hs_h},{hs_noise_chain},scroll=horizontal={hs_scroll:.4}[{tag}hs];[{tag}hb][{tag}hs]overlay=x=0:y=H-{hs_h}:format=auto[{tag}art0]"
                 ));
                 post_in = format!("[{tag}art0]");
             }
@@ -2757,9 +2770,10 @@ fn compile_single_post_composite_filter(
                 let tb_h = (10.0 + 4.0 * (ls - 1.0).max(0.0)).round().clamp(6.0, (oh / 3).max(6) as f64) as u32;
                 let tb_scroll = (0.035 * ls.sqrt()).clamp(0.012, 0.28);
                 let tb_noise = (60.0 * ls.sqrt()).round().clamp(22.0, 100.0) as u32;
+                let tb_noise_chain = build_safe_noise_chain(tb_noise);
                 let tb_y_crop = (oh / 2).saturating_sub(tb_h / 2);
                 post_stages.push(format!(
-                    "{post_in}split[{tag}tb][{tag}tf];[{tag}tf]crop=w=iw:h={tb_h}:x=0:y={tb_y_crop},noise=alls={tb_noise}:allf=t+u,scroll=horizontal={tb_scroll:.4},eq=brightness=0.10[{tag}ts];[{tag}tb][{tag}ts]overlay=x=0:y='mod(n*13,H)':format=auto[{tag}trk]"
+                    "{post_in}split[{tag}tb][{tag}tf];[{tag}tf]crop=w=iw:h={tb_h}:x=0:y={tb_y_crop},{tb_noise_chain},scroll=horizontal={tb_scroll:.4},eq=brightness=0.10[{tag}ts];[{tag}tb][{tag}ts]overlay=x=0:y='mod(n*13,H)':format=auto[{tag}trk]"
                 ));
                 post_in = format!("[{tag}trk]");
             }
@@ -2831,19 +2845,22 @@ fn compile_single_post_composite_filter(
             } else {
                 String::new()
             };
-            let contrast = (1.42 + 0.36 * ps).clamp(1.05, 5.0);
-            let sat = (1.28 + 0.25 * ps).clamp(1.0, 3.0);
-            let gamma = (0.86 / (1.0 + 0.08 * (ps - 1.0).max(0.0))).clamp(0.35, 0.96);
-            let tr = ((fx.color[0] as f64 / 255.0) - 0.5) * (0.72 * ps.sqrt().min(2.2));
-            let tg = ((fx.color[1] as f64 / 255.0) - 0.5) * (0.72 * ps.sqrt().min(2.2));
-            let tb = ((fx.color[2] as f64 / 255.0) - 0.5) * (0.72 * ps.sqrt().min(2.2));
-            let cb_r = tr.clamp(-0.9, 0.9);
-            let cb_g = tg.clamp(-0.9, 0.9);
-            let cb_b = tb.clamp(-0.9, 0.9);
+            let contrast = (1.42 + 0.36 * ps).clamp(1.05, 8.0);
+            let contrast_g = contrast * 0.96;
+            let tint_amt = (0.34 + 0.16 * (ps - 1.0).max(0.0)).clamp(0.10, 0.85);
+            let tr = fx.color[0] as f64 / 255.0;
+            let tg = fx.color[1] as f64 / 255.0;
+            let tb = fx.color[2] as f64 / 255.0;
+            let tr_mul = tr * 1.45;
+            let tg_mul = tg * 1.15;
+            let tb_mul = tb * 1.50;
+            let tr_off = tr * 38.0;
+            let tg_off = tg * 14.0;
+            let tb_off = tb * 44.0;
             let vig_angle = if fx.phonk_grain {
-                (0.95 + 0.12 * (ps - 1.0).max(0.0)).clamp(0.45, 1.45)
+                (0.49 + 0.055 * (ps - 1.0).max(0.0)).clamp(0.28, 0.90)
             } else {
-                0.55
+                0.33
             };
             let grain_part = if fx.phonk_grain {
                 let g = (18.0 * ps.sqrt()).round().clamp(4.0, 72.0) as u32;
@@ -2950,40 +2967,57 @@ fn compile_single_post_composite_filter(
                 String::new()
             };
             let tag = format!("{tag_prefix}ph{fx_idx}");
+            let hi_w = format!("(((val/255)*(val/255)*0.75+0.25)*{tint_amt:.4})");
+            let lut_r = format!(
+                "clip(((val-118)*{contrast:.3}+110)*(1-{hi_w})+(val*{tr_mul:.4}+{tr_off:.2})*{hi_w},0,255)"
+            );
+            let lut_g = format!(
+                "clip(((val-126)*{contrast_g:.3}+98)*(1-{hi_w})+(val*{tg_mul:.4}+{tg_off:.2})*{hi_w},0,255)"
+            );
+            let lut_b = format!(
+                "clip(((val-114)*{contrast:.3}+122)*(1-{hi_w})+(val*{tb_mul:.4}+{tb_off:.2})*{hi_w},0,255)"
+            );
             Some(format!(
-                "split[{tag}bg][{tag}fg];[{tag}fg]format=rgba{rgbs_part},eq=contrast={contrast:.2}:saturation={sat:.2}:brightness=-0.04:gamma={gamma:.2},colorbalance=rs={cb_r:.2}:gs={cb_g:.2}:bs={cb_b:.2}:rm={cb_r:.2}:gm={cb_g:.2}:bm={cb_b:.2}:rh={cb_r:.2}:gh={cb_g:.2}:bh={cb_b:.2},vignette=angle={vig_angle:.3}{grain_part}{zoom_pump_part}{pulse_flash_part}[{tag}p];[{tag}bg][{tag}p]overlay=x=0:y=0:format=auto:enable='between(t,{rs:.4},{re:.4})'"
+                "split[{tag}bg][{tag}fg];[{tag}fg]format=rgba{rgbs_part},format=gbrap,lutrgb=r='{lut_r}':g='{lut_g}':b='{lut_b}',format=rgba,vignette=angle={vig_angle:.3}{grain_part}{zoom_pump_part}{pulse_flash_part}[{tag}p];[{tag}bg][{tag}p]overlay=x=0:y=0:format=auto:enable='between(t,{rs:.4},{re:.4})'"
             ))
         }
         EffectKind::Tuff => {
-            // Ultra-hard "Tuff" edit FFmpeg video filter:
-            // Unsharp-mask local clarity pop + bleach-bypass crushed contrast + optional Color Shifter (with its own strength!) + vignette + entry impact flash
+            // Ultra-hard "Tuff" edit FFmpeg video filter calibrated to match live preview:
+            // Unsharp-mask clarity pop + bleach-bypass desaturation + exact RGB contrast/offset
+            // + optional dedicated Color Shifter + matched subtle vignette + entry impact flash.
             let ts = inten.clamp(0.01, 100.0);
             let luma_amount = (1.8 + 0.9 * (ts - 1.0).max(0.0)).clamp(0.4, 5.0);
-            let contrast = (1.58 + 0.40 * (ts - 1.0).max(0.0)).clamp(1.1, 5.0);
+            let contrast = (1.58 + 0.42 * (ts - 1.0).max(0.0)).clamp(1.08, 8.0);
             let sat = (0.34 / ts.sqrt().max(0.6)).clamp(0.04, 0.72);
-            let gamma = (0.84 / (1.0 + 0.08 * (ts - 1.0).max(0.0))).clamp(0.35, 0.95);
-            let color_shift_part = if fx.tuff_color_shift && fx.tuff_color_shift_strength > 0.005 {
+            let lut_expr = if fx.tuff_color_shift && fx.tuff_color_shift_strength > 0.005 {
                 let cs = (fx.tuff_color_shift_strength as f64).clamp(0.01, 10.0);
-                let tr = ((fx.color[0] as f64 / 255.0) - 0.5) * (0.95 * cs.sqrt().min(2.5));
-                let tg = ((fx.color[1] as f64 / 255.0) - 0.5) * (0.95 * cs.sqrt().min(2.5));
-                let tb = ((fx.color[2] as f64 / 255.0) - 0.5) * (0.95 * cs.sqrt().min(2.5));
-                let cb_r = tr.clamp(-0.95, 0.95);
-                let cb_g = tg.clamp(-0.95, 0.95);
-                let cb_b = tb.clamp(-0.95, 0.95);
-                let wash = (0.24 * cs).clamp(0.02, 0.78);
+                let mix = (cs * 0.52).clamp(0.0, 0.94);
+                let inv_mix = 1.0 - mix;
+                let gain = (1.15 + 0.35 * (cs - 1.0).max(0.0)).clamp(1.0, 2.6);
+                let tr = fx.color[0] as f64 / 255.0;
+                let tg = fx.color[1] as f64 / 255.0;
+                let tb = fx.color[2] as f64 / 255.0;
+                let off_scale = 32.0 * cs.min(2.0);
                 format!(
-                    ",colorbalance=rs={cb_r:.2}:gs={cb_g:.2}:bs={cb_b:.2}:rm={cb_r:.2}:gm={cb_g:.2}:bm={cb_b:.2}:rh={cb_r:.2}:gh={cb_g:.2}:bh={cb_b:.2},drawbox=x=0:y=0:w=iw:h=ih:color=0x{:02X}{:02X}{:02X}@{wash:.3}:t=fill",
-                    fx.color[0], fx.color[1], fx.color[2]
+                    "lutrgb=r='clip(((val-122)*{contrast:.3}+114)*{inv_mix:.4}+clip(val*{:.4}+{:.2},0,255)*{mix:.4},0,255)':g='clip(((val-122)*{contrast:.3}+116)*{inv_mix:.4}+clip(val*{:.4}+{:.2},0,255)*{mix:.4},0,255)':b='clip(((val-120)*{contrast:.3}+122)*{inv_mix:.4}+clip(val*{:.4}+{:.2},0,255)*{mix:.4},0,255)'",
+                    tr * gain,
+                    tr * off_scale,
+                    tg * gain,
+                    tg * off_scale,
+                    tb * gain,
+                    tb * off_scale,
                 )
             } else {
-                ",colorbalance=rm=-0.03:gm=0.0:bm=0.05:rh=-0.02:gh=0.0:bh=0.04".to_string()
+                format!(
+                    "lutrgb=r='clip((val-122)*{contrast:.3}+114,0,255)':g='clip((val-122)*{contrast:.3}+116,0,255)':b='clip((val-120)*{contrast:.3}+122,0,255)'"
+                )
             };
-            let vig_angle = (1.0 + 0.12 * (ts - 1.0).max(0.0)).clamp(0.5, 1.48);
+            let vig_angle = (0.49 + 0.055 * (ts - 1.0).max(0.0)).clamp(0.28, 0.90);
             let flash_end = (rs + 0.14).min(re);
-            let flash_alpha = (0.32 * ts.sqrt()).clamp(0.10, 0.72);
+            let flash_alpha = (0.27 * ts.sqrt()).clamp(0.08, 0.68);
             let tag = format!("{tag_prefix}tf{fx_idx}");
             Some(format!(
-                "split[{tag}bg][{tag}fg];[{tag}fg]format=rgba,unsharp=5:5:{luma_amount:.2}:5:5:0.0,eq=contrast={contrast:.2}:saturation={sat:.2}:brightness=-0.03:gamma={gamma:.2}{color_shift_part},vignette=angle={vig_angle:.3},drawbox=x=0:y=0:w=iw:h=ih:color=white@{flash_alpha:.3}:t=fill:enable='between(t,{rs:.4},{flash_end:.4})'[{tag}p];[{tag}bg][{tag}p]overlay=x=0:y=0:format=auto:enable='between(t,{rs:.4},{re:.4})'"
+                "split[{tag}bg][{tag}fg];[{tag}fg]format=rgba,unsharp=5:5:{luma_amount:.2}:5:5:0.0,eq=saturation={sat:.3},format=gbrp,{lut_expr},format=rgba,vignette=angle={vig_angle:.3},drawbox=x=0:y=0:w=iw:h=ih:color=white@{flash_alpha:.3}:t=fill:enable='between(t,{rs:.4},{flash_end:.4})'[{tag}p];[{tag}bg][{tag}p]overlay=x=0:y=0:format=auto:enable='between(t,{rs:.4},{re:.4})'"
             ))
         }
         _ => None,
@@ -3636,19 +3670,35 @@ mod tests {
         tf_cs.tuff_color_shift = true;
         tf_cs.color = [235, 32, 64];
         tf_cs.tuff_color_shift_strength = 1.6;
-        let out_tf_no_cs =
-            apply_pixel_effects_preview(&img, w, h, &evaluate_effects_preview(&[tf_no_cs], 1.0));
+        let out_tf_no_cs = apply_pixel_effects_preview(
+            &img,
+            w,
+            h,
+            &evaluate_effects_preview(&[tf_no_cs.clone()], 1.0),
+        );
         let out_tf_cs =
             apply_pixel_effects_preview(&img, w, h, &evaluate_effects_preview(&[tf_cs.clone()], 1.0));
         assert_ne!(
             out_tf_no_cs, out_tf_cs,
             "Enabling Tuff Color Shifter must visibly tint the frame"
         );
+        let vf_tf_no_cs = compile_post_composite_effects_ffmpeg_filters(
+            &[tf_no_cs.clone()],
+            0.0,
+            2.0,
+            1.0,
+            160,
+            120,
+        );
         let vf_tf_cs =
             compile_post_composite_effects_ffmpeg_filters(&[tf_cs], 0.0, 2.0, 1.0, 160, 120);
+        assert_ne!(
+            vf_tf_no_cs[0], vf_tf_cs[0],
+            "Tuff Color Shifter export filter must differ from neutral Tuff"
+        );
         assert!(
-            vf_tf_cs[0].contains("0xEB2040@"),
-            "Tuff Color Shifter export filter must include chosen color wash: {}",
+            vf_tf_cs[0].contains("lutrgb=") && vf_tf_cs[0].contains("*0.8320"),
+            "Tuff Color Shifter export filter must apply the calibrated color-shift mix LUT: {}",
             vf_tf_cs[0]
         );
 
@@ -3851,8 +3901,8 @@ mod tests {
         let filters = compile_post_composite_effects_ffmpeg_filters(&[fx], 0.0, 2.0, 1.0, 160, 160);
         assert_eq!(filters.len(), 1);
         assert!(
-            filters[0].contains("format=gbrp"),
-            "Heaven blend must force planar RGB (format=gbrp): {}",
+            filters[0].contains("format=gbrap") || filters[0].contains("format=gbrp"),
+            "Heaven blend must force planar RGB (format=gbrap/gbrp): {}",
             filters[0]
         );
 
@@ -3888,5 +3938,166 @@ mod tests {
             px[1],
             px[2]
         );
+    }
+
+    #[test]
+    fn preview_and_ffmpeg_export_match_brightness_and_color_across_modes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let w = 160usize;
+        let h = 160usize;
+        // Build a 4-quadrant test image covering dark, mid, warm, cool tones
+        let mut base = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let (r, g, b) = match (x < w / 2, y < h / 2) {
+                    (true, true) => (48u8, 48u8, 48u8),     // dark gray
+                    (false, true) => (128u8, 128u8, 128u8), // mid gray
+                    (true, false) => (190u8, 130u8, 95u8),  // warm skin/orange
+                    (false, false) => (70u8, 130u8, 180u8), // cool blue
+                };
+                let o = (y * w + x) * 4;
+                base[o] = r;
+                base[o + 1] = g;
+                base[o + 2] = b;
+                base[o + 3] = 255;
+            }
+        }
+        let in_png = dir.path().join("in.png");
+        image::RgbaImage::from_raw(w as u32, h as u32, base.clone())
+            .unwrap()
+            .save(&in_png)
+            .unwrap();
+
+        let make_fx = |kind: EffectKind, inten: f32, extra: &str| {
+            let mut fx = VideoEffect::new(1, kind, 0.0, 2.0);
+            fx.intensity = inten;
+            if kind == EffectKind::LostMedia {
+                fx.lost_media_tracking_bar = false;
+                fx.lost_media_bottom_bar = false;
+                fx.lost_media_glitch_lines = false;
+                fx.lost_media_scanlines = false;
+                fx.lost_media_noise = false;
+            }
+            if kind == EffectKind::Phonk {
+                fx.phonk_pulse = false;
+                fx.phonk_pulse_mode = PhonkPulseMode::Off;
+                fx.phonk_grain = extra == "grain";
+                fx.phonk_rgb_split = false;
+            }
+            if kind == EffectKind::Tuff && extra == "cshift" {
+                fx.tuff_color_shift = true;
+                fx.tuff_color_shift_strength = 1.0;
+                fx.color = [220, 60, 180];
+            }
+            if kind == EffectKind::ColorShift {
+                fx.color_temp = if extra == "warm" { 0.8 } else { 0.0 };
+                fx.hue_deg = if extra == "hue" { 90.0 } else { 0.0 };
+                fx.tint_strength = if extra == "tint" { 0.4 } else { 0.0 };
+                fx.color = [220, 80, 160];
+            }
+            fx
+        };
+
+        // (label, kind, intensity, extra, max_abs_dL, max_patch_mae)
+        let cases: &[(&str, EffectKind, f32, &str, f64, f64)] = &[
+            ("Heaven 0.5", EffectKind::Heaven, 0.5, "", 3.5, 4.0),
+            ("Heaven 1.0", EffectKind::Heaven, 1.0, "", 3.5, 4.0),
+            ("Heaven 2.0", EffectKind::Heaven, 2.0, "", 3.5, 4.0),
+            ("Nightmare 0.5", EffectKind::Nightmare, 0.5, "", 10.0, 14.0),
+            ("Nightmare 1.0", EffectKind::Nightmare, 1.0, "", 10.0, 15.0),
+            ("Nightmare 2.0", EffectKind::Nightmare, 2.0, "", 12.0, 20.0),
+            ("LostMedia 0.5", EffectKind::LostMedia, 0.5, "", 3.0, 4.0),
+            ("LostMedia 1.0", EffectKind::LostMedia, 1.0, "", 3.0, 4.0),
+            ("LostMedia 2.0", EffectKind::LostMedia, 2.0, "", 3.0, 4.0),
+            ("Tuff 1.0", EffectKind::Tuff, 1.0, "", 4.0, 5.0),
+            ("Tuff 2.0", EffectKind::Tuff, 2.0, "", 4.0, 5.0),
+            ("Tuff+CShift", EffectKind::Tuff, 1.0, "cshift", 4.0, 6.0),
+            ("Phonk 1.0", EffectKind::Phonk, 1.0, "", 4.0, 8.0),
+            ("Phonk 2.0", EffectKind::Phonk, 2.0, "", 4.0, 8.0),
+            ("Phonk+Grain", EffectKind::Phonk, 1.0, "grain", 4.0, 8.0),
+            ("ColorShift warm", EffectKind::ColorShift, 1.0, "warm", 2.0, 2.5),
+            ("ColorShift tint", EffectKind::ColorShift, 1.0, "tint", 2.0, 2.5),
+            ("ColorShift hue", EffectKind::ColorShift, 1.0, "hue", 3.0, 9.0),
+            ("Grayscale 1.0", EffectKind::Grayscale, 1.0, "", 2.0, 3.0),
+            ("Invert 1.0", EffectKind::Invert, 1.0, "", 1.0, 1.0),
+            ("Blur 1.0", EffectKind::Blur, 1.0, "", 1.0, 1.0),
+            ("FilmGrain 1.0", EffectKind::FilmGrain, 1.0, "", 3.0, 4.0),
+        ];
+
+        for &(label, kind, inten, extra, max_dl, max_mae) in cases {
+            let fx = make_fx(kind, inten, extra);
+            let ev = evaluate_effects_preview(&[fx.clone()], 0.5);
+            let prev = apply_pixel_effects_preview(&base, w, h, &ev);
+
+            let filters = compile_post_composite_effects_ffmpeg_filters(
+                &[fx],
+                0.0,
+                2.0,
+                1.0,
+                w as u32,
+                h as u32,
+            );
+            let out_png = dir.path().join(format!("{}.png", label.replace([' ', '+'], "_")));
+            let st = crate::platform::tool_command("ffmpeg")
+                .args(["-y", "-v", "error", "-loop", "1", "-t", "1.0", "-r", "10", "-i"])
+                .arg(&in_png)
+                .args([
+                    "-filter_complex",
+                    &format!("[0:v]{}[v]", filters.join(",")),
+                    "-map",
+                    "[v]",
+                    "-ss",
+                    "0.5",
+                    "-frames:v",
+                    "1",
+                ])
+                .arg(&out_png)
+                .status()
+                .expect("ffmpeg");
+            assert!(st.success(), "ffmpeg failed for {label}");
+            let exp_img = image::open(&out_png).unwrap().to_rgba8();
+            let exp = exp_img.as_raw();
+
+            let mut p_rgb = [0.0f64; 3];
+            let mut e_rgb = [0.0f64; 3];
+            let mut q_mae = 0.0f64;
+            let mut cnt = 0.0f64;
+            for &(cx, cy) in &[(40usize, 40usize), (120, 40), (40, 120), (120, 120)] {
+                let mut qp = [0.0f64; 3];
+                let mut qe = [0.0f64; 3];
+                let mut qn = 0.0f64;
+                for y in (cy - 10)..=(cy + 10) {
+                    for x in (cx - 10)..=(cx + 10) {
+                        let o = (y * w + x) * 4;
+                        for c in 0..3 {
+                            qp[c] += prev[o + c] as f64;
+                            qe[c] += exp[o + c] as f64;
+                            p_rgb[c] += prev[o + c] as f64;
+                            e_rgb[c] += exp[o + c] as f64;
+                        }
+                        qn += 1.0;
+                        cnt += 1.0;
+                    }
+                }
+                for c in 0..3 {
+                    q_mae += ((qp[c] - qe[c]) / qn).abs();
+                }
+            }
+            for c in 0..3 {
+                p_rgb[c] /= cnt;
+                e_rgb[c] /= cnt;
+            }
+            let patch_mae = q_mae / 12.0;
+            let p_luma = 0.299 * p_rgb[0] + 0.587 * p_rgb[1] + 0.114 * p_rgb[2];
+            let e_luma = 0.299 * e_rgb[0] + 0.587 * e_rgb[1] + 0.114 * e_rgb[2];
+            let dl = (e_luma - p_luma).abs();
+            assert!(
+                dl <= max_dl && patch_mae <= max_mae,
+                "{label} preview/export mismatch: Prev RGB=({:.1},{:.1},{:.1}) L={:.1} vs Exp RGB=({:.1},{:.1},{:.1}) L={:.1} (|dL|={:.1} > {max_dl} or PatchMAE={:.1} > {max_mae})",
+                p_rgb[0], p_rgb[1], p_rgb[2], p_luma,
+                e_rgb[0], e_rgb[1], e_rgb[2], e_luma,
+                dl, patch_mae
+            );
+        }
     }
 }
