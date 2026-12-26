@@ -121,6 +121,8 @@ pub struct ProjectState {
     pub trim_end_secs: f64,
     pub source_audio: SourceAudioSettings,
     #[serde(default)]
+    pub mute_video_audio: bool,
+    #[serde(default)]
     pub speed_regions: Vec<SpeedRegion>,
     #[serde(default)]
     pub audio_effect_regions: Vec<crate::export::AudioEffectRegion>,
@@ -156,6 +158,8 @@ pub struct ProjectState {
     pub export_quality: QualityPreset,
     pub export_advanced: AdvancedExportSettings,
     pub export_anim_format: AnimFormat,
+    #[serde(default = "default_quality_high")]
+    pub export_anim_quality: QualityPreset,
     pub export_anim_advanced: AnimAdvancedSettings,
     pub export_resolution: ResolutionPreset,
     pub export_aspect_ratio: AspectRatioMode,
@@ -243,6 +247,7 @@ mod tests {
             trim_start_secs: 0.5,
             trim_end_secs: 4.5,
             source_audio: SourceAudioSettings::default(),
+            mute_video_audio: false,
             speed_regions: vec![SpeedRegion {
                 id: 1,
                 start_secs: 1.0,
@@ -304,6 +309,7 @@ mod tests {
                 &avail,
             ),
             export_anim_format: AnimFormat::Gif,
+            export_anim_quality: QualityPreset::High,
             export_anim_advanced: AnimAdvancedSettings::from_preset(
                 AnimFormat::Gif,
                 QualityPreset::High,

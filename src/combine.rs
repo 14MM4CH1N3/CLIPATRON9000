@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Write};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,24 +7,21 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 
 use eframe::egui;
-use gifski::progress::ProgressReporter;
 use image::imageops::FilterType;
 use image::{AnimationDecoder, DynamicImage, Rgba, RgbaImage};
-use imgref::ImgVec;
-use rgb::RGBA8;
 use serde::{Deserialize, Serialize};
 
 use crate::anim_export::{
-    finalize_alpha_crop_box, update_alpha_bounds, AnimAdvancedSettings, AnimFormat, LoopMode,
+    finalize_alpha_crop_box, update_alpha_bounds, AnimAdvancedSettings, AnimFormat,
 };
 use crate::export::{
-    extract_meaningful_ffmpeg_error, format_file_size, split_extra_args, AvailableEncoders,
-    ExportError, ExportEvent, ExportHandle, ResolutionPreset,
+    compute_target_video_size, format_file_size, AspectRatioMode, AvailableEncoders, ExportError,
+    ExportEvent, ExportHandle, ResolutionPreset,
 };
 use crate::media::probe_media;
 use crate::overlay::{blend_rgba_over, blend_rgba_over_rotated};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CombineLayout {
     SideBySide,
     StackedVertical,
@@ -54,7 +51,7 @@ impl CombineLayout {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CombineLayoutOptions {
     /// Columns for `CombineLayout::Grid` (`0` = Auto `ceil(sqrt(N))`).
     pub grid_columns: u32,
@@ -74,7 +71,7 @@ impl Default for CombineLayoutOptions {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MirrorMode {
     Off,
     LeftToRight,
@@ -103,7 +100,7 @@ impl MirrorMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LoopSyncMode {
     MatchLongest,
     MatchShortest,
@@ -160,6 +157,23 @@ pub struct CombineItem {
 }
 
 impl CombineItem {
+    /// Deterministic hash covering all editable fields of a Combine layer (used by Autosave).
+    pub fn hash_into<H: std::hash::Hasher>(&self, h: &mut H) {
+        use std::hash::Hash;
+        self.id.hash(h);
+        self.path.hash(h);
+        self.enabled.hash(h);
+        self.flip_h.hash(h);
+        self.flip_v.hash(h);
+        self.mirror.hash(h);
+        self.manual_speed.to_bits().hash(h);
+        self.pos_x.to_bits().hash(h);
+        self.pos_y.to_bits().hash(h);
+        self.scale.to_bits().hash(h);
+        self.rotation_deg.to_bits().hash(h);
+        self.opacity.to_bits().hash(h);
+    }
+
     /// Load metadata + capped preview frames for any static image, animated GIF/WebP, APNG, AVIF, or video.
     pub fn load_from_path(id: u64, path: PathBuf) -> Result<Self, String> {
         if !path.is_file() {
@@ -392,8 +406,8 @@ pub fn apply_item_transforms(
             for y in 0..half {
                 let src_off = y * row_bytes;
                 let dst_off = (hu - 1 - y) * row_bytes;
-                let row_copy = out_raw[src_off..src_off + row_bytes].to_vec();
-                out_raw[dst_off..dst_off + row_bytes].copy_from_slice(&row_copy);
+                let (top_part, bot_part) = out_raw.split_at_mut(dst_off);
+                bot_part[..row_bytes].copy_from_slice(&top_part[src_off..src_off + row_bytes]);
             }
         }
         MirrorMode::BottomToTop => {
@@ -402,8 +416,8 @@ pub fn apply_item_transforms(
             for y in 0..half {
                 let src_off = (hu - 1 - y) * row_bytes;
                 let dst_off = y * row_bytes;
-                let row_copy = out_raw[src_off..src_off + row_bytes].to_vec();
-                out_raw[dst_off..dst_off + row_bytes].copy_from_slice(&row_copy);
+                let (top_part, bot_part) = out_raw.split_at_mut(src_off);
+                top_part[dst_off..dst_off + row_bytes].copy_from_slice(&bot_part[..row_bytes]);
             }
         }
     }
@@ -684,8 +698,19 @@ pub fn run_combine_export_sync(
             return Err(ExportError::Cancelled);
         }
         let item = &req.items[orig_idx];
-        let (_w, _h, dur, frames) =
+        let (_w, _h, dur, mut frames) =
             decode_media_frames(&item.path, None, None).map_err(ExportError::Message)?;
+        // Pre-apply static flip/mirror transforms once per source frame instead of per output frame
+        if item.flip_h || item.flip_v || item.mirror != MirrorMode::Off {
+            for df in &mut frames {
+                df.image = Arc::new(apply_item_transforms(
+                    &df.image,
+                    item.flip_h,
+                    item.flip_v,
+                    item.mirror,
+                ));
+            }
+        }
         let mut cloned = item.clone();
         if frames.len() > 1 && dur > 0.05 {
             cloned.duration_secs = dur;
@@ -717,7 +742,7 @@ pub fn run_combine_export_sync(
     let render_frames = |target_fps: f64,
                          scale_mult: f64,
                          stage_label: &str|
-     -> Result<(Vec<RgbaImage>, u32, u32), ExportError> {
+     -> Result<(Vec<RgbaImage>, Vec<usize>, u32, u32), ExportError> {
         let num_frames = (sync_plan.output_duration_secs * target_fps)
             .round()
             .max(1.0) as usize;
@@ -730,7 +755,7 @@ pub fn run_combine_export_sync(
             }
             let t = (f_idx as f64) / target_fps;
             let mut per_item_imgs: Vec<RgbaImage> = Vec::with_capacity(full_items.len());
-            for (k, item) in full_items.iter().enumerate() {
+            for k in 0..full_items.len() {
                 let item_t = if sync_plan.per_item[k].is_animated {
                     t * sync_plan.per_item[k].effective_speed
                 } else {
@@ -738,9 +763,7 @@ pub fn run_combine_export_sync(
                 };
                 let raw = sample_frame_at(&full_frames[k], full_durs[k], item_t)
                     .ok_or_else(|| ExportError::Message("Failed sampling source frame.".to_string()))?;
-                let transformed =
-                    apply_item_transforms(raw, item.flip_h, item.flip_v, item.mirror);
-                per_item_imgs.push(transformed);
+                per_item_imgs.push(raw.clone());
             }
             let comp = composite_combine_frame(
                 &item_refs,
@@ -798,10 +821,12 @@ pub fn run_combine_export_sync(
 
         // Apply Resolution preset + optional target-size scale multiplier
         let (base_w, base_h) = out_frames[0].dimensions();
-        let (mut target_w, mut target_h) = resolve_combine_target_size(
+        let (mut target_w, mut target_h) = compute_target_video_size(
             base_w,
             base_h,
             req.resolution,
+            AspectRatioMode::Original,
+            None,
             req.custom_width,
             req.custom_height,
         );
@@ -816,23 +841,19 @@ pub fn run_combine_export_sync(
             }
         }
 
-        // Optional Ping-Pong bounce
+        // Build lazy frame-index schedule (ping-pong reuses existing frames without cloning RAM!)
+        let mut indices: Vec<usize> = (0..out_frames.len()).collect();
         if req.advanced.ping_pong && out_frames.len() >= 3 {
-            let rev: Vec<RgbaImage> = out_frames[1..out_frames.len() - 1]
-                .iter()
-                .rev()
-                .cloned()
-                .collect();
-            out_frames.extend(rev);
+            indices.extend((1..out_frames.len() - 1).rev());
         }
 
-        Ok((out_frames, target_w, target_h))
+        Ok((out_frames, indices, target_w, target_h))
     };
 
     let target_bytes_opt = req
         .target_size_mb
         .filter(|&mb| mb.is_finite() && mb > 0.0)
-        .map(|mb| (mb * 1_000_000.0).max(5_000.0) as u64);
+        .map(crate::export_common::mb_to_bytes);
 
     let mut base_adv = req.advanced.clone();
     if target_bytes_opt.is_some() {
@@ -860,19 +881,24 @@ pub fn run_combine_export_sync(
         }
     }
 
-    let (frames0, w0, h0) = render_frames(fps, 1.0, "Combine")?;
-    let mut size_bytes = encode_rgba_frames_to_anim(
-        &frames0,
-        w0,
-        h0,
-        fps,
-        req.format,
-        &base_adv,
-        &req.output_path,
-        avail,
-        cancel_flag,
-        send,
-    )?;
+    let (w0, h0, mut size_bytes) = {
+        let (frames0, indices0, w0, h0) = render_frames(fps, 1.0, "Combine")?;
+        let sz = crate::export_common::encode_indexed_rgba_frames_to_anim(
+            &frames0,
+            &indices0,
+            w0,
+            h0,
+            fps,
+            req.format,
+            &base_adv,
+            &req.output_path,
+            avail,
+            cancel_flag,
+            send,
+        )?;
+        // Explicitly drop `frames0` before optional target-size retry passes to avoid doubling RAM.
+        (w0, h0, sz)
+    };
 
     if let Some(target_bytes) = target_bytes_opt {
         let target_mb = (target_bytes as f64) / 1_000_000.0;
@@ -946,9 +972,10 @@ pub fn run_combine_export_sync(
                     format_file_size(size_bytes),
                     attempt
                 );
-                let (opt_frames, ow, oh) = render_frames(cur_fps, cur_scale, &lbl)?;
-                size_bytes = encode_rgba_frames_to_anim(
+                let (opt_frames, opt_indices, ow, oh) = render_frames(cur_fps, cur_scale, &lbl)?;
+                size_bytes = crate::export_common::encode_indexed_rgba_frames_to_anim(
                     &opt_frames,
+                    &opt_indices,
                     ow,
                     oh,
                     cur_fps,
@@ -968,338 +995,6 @@ pub fn run_combine_export_sync(
 
     send(ExportEvent::Progress(1.0));
     Ok((req.output_path.clone(), size_bytes))
-}
-
-fn resolve_combine_target_size(
-    src_w: u32,
-    src_h: u32,
-    preset: ResolutionPreset,
-    custom_w: Option<u32>,
-    custom_h: Option<u32>,
-) -> (u32, u32) {
-    let sw = src_w.max(2) as f64;
-    let sh = src_h.max(2) as f64;
-    let ar = sw / sh;
-    let even = |v: f64| -> u32 { ((v.round() as u32).max(2)) & !1 };
-
-    if let Some(h) = preset.preset_height() {
-        return (even(h as f64 * ar), h);
-    }
-    match preset {
-        ResolutionPreset::Original => (even(sw), even(sh)),
-        ResolutionPreset::Custom => match (
-            custom_w.filter(|&w| w >= 2),
-            custom_h.filter(|&h| h >= 2),
-        ) {
-            (Some(w), Some(h)) => (w & !1, h & !1),
-            (Some(w), None) => (w & !1, even((w & !1) as f64 / ar)),
-            (None, Some(h)) => (even((h & !1) as f64 * ar), h & !1),
-            (None, None) => (even(sw), even(sh)),
-        },
-        _ => (even(sw), even(sh)),
-    }
-}
-
-struct CombineGifskiProgress<'a, F: Fn(ExportEvent) + Sync> {
-    written: usize,
-    total: usize,
-    cancel_flag: &'a AtomicBool,
-    send: &'a F,
-}
-
-impl<F: Fn(ExportEvent) + Sync> ProgressReporter for CombineGifskiProgress<'_, F> {
-    fn increase(&mut self) -> bool {
-        if self.cancel_flag.load(Ordering::Relaxed) {
-            return false;
-        }
-        self.written += 1;
-        let ratio = (self.written as f32 / self.total.max(1) as f32).clamp(0.0, 0.99);
-        (self.send)(ExportEvent::Progress(0.45 + 0.54 * ratio));
-        (self.send)(ExportEvent::Status(format!(
-            "Encoding combined GIF (gifski)... {:.0}%",
-            ratio * 100.0
-        )));
-        true
-    }
-
-    fn written_bytes(&mut self, _bytes: u64) {}
-}
-
-#[allow(clippy::too_many_arguments)]
-fn encode_rgba_frames_to_anim(
-    frames: &[RgbaImage],
-    width: u32,
-    height: u32,
-    fps: f64,
-    format: AnimFormat,
-    adv: &AnimAdvancedSettings,
-    output_path: &Path,
-    avail: &AvailableEncoders,
-    cancel_flag: &Arc<AtomicBool>,
-    send: &(impl Fn(ExportEvent) + Sync),
-) -> Result<u64, ExportError> {
-    if frames.is_empty() {
-        return Err(ExportError::Message(
-            "No frames to encode for combine export.".to_string(),
-        ));
-    }
-
-    match format {
-        AnimFormat::Gif => {
-            let repeat = match adv.loop_mode {
-                LoopMode::Infinite => gifski::Repeat::Infinite,
-                LoopMode::Once => gifski::Repeat::Finite(0),
-                LoopMode::Count(n) => gifski::Repeat::Finite(n.saturating_sub(1)),
-            };
-            let settings = gifski::Settings {
-                width: Some(width),
-                height: Some(height),
-                quality: adv.gif_quality.clamp(1, 100),
-                fast: adv.gif_fast,
-                repeat,
-            };
-            let (collector, mut writer) = gifski::new(settings)
-                .map_err(|e| ExportError::Message(format!("Failed initializing gifski: {e}")))?;
-            #[allow(deprecated)]
-            {
-                writer.set_extra_effort(adv.gif_extra_effort);
-                writer.set_motion_quality(adv.gif_motion_quality.clamp(1, 100));
-                writer.set_lossy_quality(adv.gif_lossy_quality.clamp(1, 100));
-            }
-
-            let out_file = File::create(output_path)
-                .map_err(|e| ExportError::Message(format!("Could not create output GIF: {e}")))?;
-            let buf_writer = BufWriter::new(out_file);
-            let fw = width as usize;
-            let fh = height as usize;
-
-            let mut feed_err: Option<ExportError> = None;
-            let mut write_err: Option<ExportError> = None;
-
-            thread::scope(|scope| {
-                let feeder = scope.spawn(move || -> Result<(), ExportError> {
-                    for (idx, frame) in frames.iter().enumerate() {
-                        if cancel_flag.load(Ordering::Relaxed) {
-                            drop(collector);
-                            return Err(ExportError::Cancelled);
-                        }
-                        let pixels: Vec<RGBA8> = frame
-                            .as_raw()
-                            .chunks_exact(4)
-                            .map(|c| RGBA8::new(c[0], c[1], c[2], c[3]))
-                            .collect();
-                        let img = ImgVec::new(pixels, fw, fh);
-                        let pts = (idx as f64) / fps;
-                        collector
-                            .add_frame_rgba(idx, img, pts)
-                            .map_err(|e| ExportError::Message(format!("gifski frame error: {e}")))?;
-                    }
-                    drop(collector);
-                    Ok(())
-                });
-
-                let mut reporter = CombineGifskiProgress {
-                    written: 0,
-                    total: frames.len(),
-                    cancel_flag,
-                    send,
-                };
-                if let Err(err) = writer.write(buf_writer, &mut reporter) {
-                    if cancel_flag.load(Ordering::Relaxed) {
-                        write_err = Some(ExportError::Cancelled);
-                    } else {
-                        write_err = Some(ExportError::Message(format!("gifski write error: {err}")));
-                    }
-                }
-                match feeder.join() {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => feed_err = Some(e),
-                    Err(_) => {
-                        feed_err = Some(ExportError::Message("GIF feeder panicked.".to_string()))
-                    }
-                }
-            });
-
-            if cancel_flag.load(Ordering::Relaxed) {
-                return Err(ExportError::Cancelled);
-            }
-            if let Some(e) = feed_err.or(write_err) {
-                return Err(e);
-            }
-        }
-        AnimFormat::WebP | AnimFormat::Avif | AnimFormat::Apng => {
-            send(ExportEvent::Status(format!(
-                "Encoding combined {}...",
-                format.short_name()
-            )));
-            let mut cmd = crate::platform::tool_command("ffmpeg");
-            cmd.args([
-                "-y",
-                "-v",
-                "error",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgba",
-                "-s",
-                &format!("{width}x{height}"),
-                "-r",
-                &format!("{fps:.4}"),
-                "-i",
-                "pipe:0",
-                "-an",
-            ]);
-
-            match format {
-                AnimFormat::WebP => {
-                    if adv.webp_lossless {
-                        cmd.args(["-pix_fmt", "bgra"]);
-                    }
-                    let q_str = if adv.webp_lossless {
-                        "100".to_string()
-                    } else {
-                        adv.webp_quality.min(100).to_string()
-                    };
-                    cmd.args([
-                        "-c:v",
-                        "libwebp_anim",
-                        "-lossless",
-                        if adv.webp_lossless { "1" } else { "0" },
-                        "-quality",
-                        &q_str,
-                        "-compression_level",
-                        &adv.webp_compression_level.min(6).to_string(),
-                    ]);
-                    let loop_val: u16 = match adv.loop_mode {
-                        LoopMode::Infinite => 0,
-                        LoopMode::Once => 1,
-                        LoopMode::Count(n) => n.max(1),
-                    };
-                    cmd.args(["-loop", &loop_val.to_string()]);
-                    for tok in split_extra_args(&adv.extra_args) {
-                        cmd.arg(tok);
-                    }
-                    cmd.args(["-f", "webp"]).arg(output_path);
-                }
-                AnimFormat::Avif => {
-                    let enc = if avail.has("libsvtav1") {
-                        "libsvtav1"
-                    } else if avail.has("libaom-av1") {
-                        "libaom-av1"
-                    } else {
-                        return Err(ExportError::Message(
-                            "No AV1 encoder available for AVIF.".to_string(),
-                        ));
-                    };
-                    cmd.args(["-c:v", enc]);
-                    if enc == "libsvtav1" {
-                        if adv.avif_lossless {
-                            cmd.args(["-svtav1-params", "lossless=1"]);
-                        } else {
-                            cmd.args(["-crf", &adv.avif_crf.min(63).to_string()]);
-                        }
-                        let preset = if adv.avif_preset.trim().is_empty() {
-                            "6"
-                        } else {
-                            adv.avif_preset.trim()
-                        };
-                        cmd.args(["-preset", preset]);
-                    } else {
-                        let crf = if adv.avif_lossless {
-                            0
-                        } else {
-                            adv.avif_crf.min(63)
-                        };
-                        cmd.args(["-crf", &crf.to_string(), "-b:v", "0", "-cpu-used", "6"]);
-                    }
-                    let pix_fmt = if adv.avif_pix_fmt.trim().is_empty() {
-                        "yuv420p"
-                    } else {
-                        adv.avif_pix_fmt.trim()
-                    };
-                    cmd.args(["-pix_fmt", pix_fmt]);
-                    let loop_val: u16 = match adv.loop_mode {
-                        LoopMode::Infinite => 0,
-                        LoopMode::Once => 1,
-                        LoopMode::Count(n) => n.max(1),
-                    };
-                    cmd.args(["-loop", &loop_val.to_string()]);
-                    for tok in split_extra_args(&adv.extra_args) {
-                        cmd.arg(tok);
-                    }
-                    cmd.args(["-f", "avif"]).arg(output_path);
-                }
-                AnimFormat::Apng => {
-                    if adv.apng_lossless_rgb24 {
-                        cmd.args(["-pix_fmt", "rgba"]);
-                    } else {
-                        let colors = adv.apng_palette_colors.clamp(16, 256);
-                        let dither = if adv.apng_dither.trim().is_empty() {
-                            "sierra2_4a"
-                        } else {
-                            adv.apng_dither.trim()
-                        };
-                        cmd.args([
-                            "-filter_complex",
-                            &format!(
-                                "[0:v]split[p0][p1];[p0]palettegen=max_colors={colors}:stats_mode=diff[pal];[p1][pal]paletteuse=dither={dither}:diff_mode=rectangle[vout]"
-                            ),
-                            "-map",
-                            "[vout]",
-                        ]);
-                    }
-                    let plays: u16 = match adv.loop_mode {
-                        LoopMode::Infinite => 0,
-                        LoopMode::Once => 1,
-                        LoopMode::Count(n) => n.max(1),
-                    };
-                    cmd.args([
-                        "-c:v",
-                        "apng",
-                        "-compression_level",
-                        &adv.apng_compression_level.min(9).to_string(),
-                        "-plays",
-                        &plays.to_string(),
-                    ]);
-                    for tok in split_extra_args(&adv.extra_args) {
-                        cmd.arg(tok);
-                    }
-                    cmd.args(["-f", "apng"]).arg(output_path);
-                }
-                AnimFormat::Gif => unreachable!(),
-            }
-
-            cmd.stdin(Stdio::piped()).stderr(Stdio::piped());
-            let mut child = cmd
-                .spawn()
-                .map_err(|e| ExportError::Message(format!("Failed spawning ffmpeg: {e}")))?;
-            if let Some(mut stdin) = child.stdin.take() {
-                for (i, frame) in frames.iter().enumerate() {
-                    if cancel_flag.load(Ordering::Relaxed) {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(ExportError::Cancelled);
-                    }
-                    if stdin.write_all(frame.as_raw()).is_err() {
-                        break;
-                    }
-                    let ratio = (i + 1) as f32 / frames.len() as f32;
-                    send(ExportEvent::Progress(0.45 + 0.50 * ratio));
-                }
-            }
-            let out = child
-                .wait_with_output()
-                .map_err(|e| ExportError::Message(format!("ffmpeg wait error: {e}")))?;
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                return Err(ExportError::Message(extract_meaningful_ffmpeg_error(&stderr)));
-            }
-        }
-    }
-
-    fs::metadata(output_path)
-        .map(|m| m.len())
-        .map_err(|e| ExportError::Message(format!("Output missing after combine export: {e}")))
 }
 
 fn sample_frame_at(

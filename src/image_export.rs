@@ -242,6 +242,7 @@ pub fn start_still_image_export(
     let cancel_clone = Arc::clone(&cancel_flag);
 
     thread::spawn(move || {
+        let _cleanup = crate::export_common::ScopedWorkDir::new(req.work_dir.clone());
         let send = |ev: ExportEvent| {
             let _ = tx.send(ev);
             ctx.request_repaint();
@@ -253,8 +254,14 @@ pub fn start_still_image_export(
                 path: req.output_path.clone(),
                 size_bytes,
             }),
-            Err(_) if cancel_clone.load(Ordering::Relaxed) => send(ExportEvent::Cancelled),
-            Err(msg) => send(ExportEvent::Failed(msg)),
+            Err(_) if cancel_clone.load(Ordering::Relaxed) => {
+                let _ = fs::remove_file(&req.output_path);
+                send(ExportEvent::Cancelled);
+            }
+            Err(msg) => {
+                let _ = fs::remove_file(&req.output_path);
+                send(ExportEvent::Failed(msg));
+            }
         }
     });
 
@@ -289,7 +296,7 @@ where
     )));
     send(ExportEvent::Progress(0.15));
 
-    let base_rgba = render_composited_still_frame(req, None)?;
+    let base_rgba = render_composited_still_frame(req)?;
     if cancel_flag.load(Ordering::Relaxed) {
         return Err("Export cancelled.".to_string());
     }
@@ -301,7 +308,7 @@ where
     send(ExportEvent::Progress(0.60));
 
     let target_bytes = if req.web_optimize && req.target_size_mb > 0.01 {
-        Some((req.target_size_mb * 1024.0 * 1024.0).round() as u64)
+        Some(crate::export_common::mb_to_bytes(req.target_size_mb))
     } else {
         None
     };
@@ -311,7 +318,27 @@ where
         req.format.extension()
     ));
     let mut adv = req.advanced.clone();
-    encode_rgba_to_format(&base_rgba, req.format, &adv, avail, &tmp_out, &req.work_dir)?;
+    // Write lossless intermediate PNG once for FFmpeg-based formats so quality binary search
+    // never redundantly re-encodes the exact same `base_rgba` to disk 6+ times.
+    let cached_src_png = if req.format != StillImageFormat::Jpg || !adv.extra_args.trim().is_empty()
+    {
+        let p = req.work_dir.join("still_encode_src.png");
+        base_rgba
+            .save(&p)
+            .map_err(|e| format!("Failed writing intermediate PNG: {e}"))?;
+        Some(p)
+    } else {
+        None
+    };
+    encode_rgba_to_format_with_cached_png(
+        &base_rgba,
+        cached_src_png.as_deref(),
+        req.format,
+        &adv,
+        avail,
+        &tmp_out,
+        &req.work_dir,
+    )?;
     let mut best_bytes = fs::metadata(&tmp_out).map(|m| m.len()).unwrap_or(0);
 
     if let Some(budget) = target_bytes {
@@ -357,8 +384,9 @@ where
                     let try_path = req
                         .work_dir
                         .join(format!("still_try_q{iter}.{}", req.format.extension()));
-                    encode_rgba_to_format(
+                    encode_rgba_to_format_with_cached_png(
                         &base_rgba,
+                        cached_src_png.as_deref(),
                         req.format,
                         &try_adv,
                         avail,
@@ -388,8 +416,9 @@ where
                         StillImageFormat::Avif => adv.avif_crf = 52,
                         StillImageFormat::Png => {}
                     }
-                    encode_rgba_to_format(
+                    encode_rgba_to_format_with_cached_png(
                         &base_rgba,
+                        cached_src_png.as_deref(),
                         req.format,
                         &adv,
                         avail,
@@ -415,8 +444,9 @@ where
                         nh,
                         image::imageops::FilterType::Lanczos3,
                     );
-                    encode_rgba_to_format(
+                    encode_rgba_to_format_with_cached_png(
                         &scaled,
+                        None,
                         req.format,
                         &adv,
                         avail,
@@ -452,10 +482,7 @@ where
 /// multi-clip segment selection, resolution/aspect ratio, subtitles, pre-composite FX, image/GIF/video
 /// overlays (at their exact animated frame + pose + per-item FX), all 4 text modes (Above, Top/Bottom,
 /// Free Floating, Demotivational poster frame), and post-composite FX.
-pub fn render_composited_still_frame(
-    req: &StillImageExportRequest,
-    scale_override: Option<(u32, u32)>,
-) -> Result<RgbaImage, String> {
+pub fn render_composited_still_frame(req: &StillImageExportRequest) -> Result<RgbaImage, String> {
     let _ = fs::create_dir_all(&req.work_dir);
     let ts = req.timestamp_secs.max(0.0);
     let clip_end = if req.trim_end_secs > req.trim_start_secs {
@@ -506,19 +533,15 @@ pub fn render_composited_still_frame(
     };
 
     // 2) Compute exact output dimensions respecting ResolutionPreset + AspectRatioMode + Custom W/H/Aspect
-    let (out_w, out_h) = if let Some((sw, sh)) = scale_override {
-        ((sw.max(2) + 1) & !1, (sh.max(2) + 1) & !1)
-    } else {
-        compute_target_video_size(
-            req.media.width.max(2),
-            req.media.height.max(2),
-            req.resolution,
-            req.aspect_ratio,
-            req.custom_aspect,
-            req.custom_width,
-            req.custom_height,
-        )
-    };
+    let (out_w, out_h) = compute_target_video_size(
+        req.media.width.max(2),
+        req.media.height.max(2),
+        req.resolution,
+        req.aspect_ratio,
+        req.custom_aspect,
+        req.custom_width,
+        req.custom_height,
+    );
 
     // 3) Extract exact frame from FFmpeg with resolution/aspect-ratio scaling & optional subtitles
     let base_png = req.work_dir.join("still_base.png");
@@ -667,7 +690,14 @@ pub fn render_composited_still_frame(
         } else {
             let cx = lx + dw * 0.5;
             let cy = ty + dh * 0.5;
-            blend_rgba_over_rotated(&mut frame, &resized, cx, cy, pose.rotation_deg, pose.opacity);
+            blend_rgba_over_rotated(
+                &mut frame,
+                &resized,
+                cx,
+                cy,
+                pose.rotation_deg.to_radians(),
+                pose.opacity,
+            );
         }
     }
 
@@ -815,7 +845,11 @@ fn extract_video_overlay_frame(
         .unwrap_or(ov.anim_duration_secs.max(src_s + 0.05))
         .max(src_s + 0.05);
     let span = (src_e - src_s).max(0.05);
-    let mapped = src_s + ((elapsed * spd) % span);
+    let mapped = if ov.loop_playback {
+        src_s + ((elapsed * spd) % span)
+    } else {
+        src_s + (elapsed * spd).min((span - 0.01).max(0.0))
+    };
     let tmp = work_dir.join(format!("still_ov_{}.png", ov.id));
     let output = crate::platform::tool_command("ffmpeg")
         .args([
@@ -936,8 +970,9 @@ fn apply_vignette_rgba(img: &mut RgbaImage, strength: f32) {
     }
 }
 
-pub fn encode_rgba_to_format(
+fn encode_rgba_to_format_with_cached_png(
     img: &RgbaImage,
+    cached_src_png: Option<&Path>,
     format: StillImageFormat,
     adv: &StillImageAdvancedSettings,
     avail: &AvailableEncoders,
@@ -970,13 +1005,19 @@ pub fn encode_rgba_to_format(
         return Ok(());
     }
 
-    // Write lossless intermediate PNG and encode via FFmpeg for PNG / WebP / AVIF / custom-args JPEG
-    let src_png = work_dir.join("still_encode_src.png");
-    img.save(&src_png)
-        .map_err(|e| format!("Failed writing intermediate PNG: {e}"))?;
+    // Reuse pre-written lossless intermediate PNG when available, otherwise write once.
+    let owned_png;
+    let src_png: &Path = if let Some(cached) = cached_src_png {
+        cached
+    } else {
+        owned_png = work_dir.join("still_encode_src.png");
+        img.save(&owned_png)
+            .map_err(|e| format!("Failed writing intermediate PNG: {e}"))?;
+        &owned_png
+    };
 
     let mut cmd = crate::platform::tool_command("ffmpeg");
-    cmd.args(["-y", "-v", "error", "-nostdin", "-i"]).arg(&src_png);
+    cmd.args(["-y", "-v", "error", "-nostdin", "-i"]).arg(src_png);
 
     match format {
         StillImageFormat::Png => {
@@ -1026,6 +1067,8 @@ pub fn encode_rgba_to_format(
                 cmd.args([
                     "-still-picture",
                     "1",
+                    "-row-mt",
+                    "1",
                     "-cpu-used",
                     &adv.avif_speed.clamp(0, 8).to_string(),
                 ]);
@@ -1042,14 +1085,17 @@ pub fn encode_rgba_to_format(
                     ]);
                 }
             } else {
-                cmd.args([
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-crf",
-                    &adv.avif_crf.clamp(0, 63).to_string(),
-                    "-preset",
-                    &adv.avif_speed.clamp(0, 12).to_string(),
-                ]);
+                if adv.avif_lossless {
+                    cmd.args(["-pix_fmt", "yuv444p", "-svtav1-params", "lossless=1"]);
+                } else {
+                    cmd.args([
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-crf",
+                        &adv.avif_crf.clamp(0, 63).to_string(),
+                    ]);
+                }
+                cmd.args(["-preset", &adv.avif_speed.clamp(0, 12).to_string()]);
             }
             cmd.args(["-frames:v", "1", "-f", "avif"]);
         }
@@ -1166,5 +1212,81 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn still_image_export_rotates_overlay_by_degrees_not_radians() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_mp4 = dir.path().join("black.mp4");
+        let status = crate::platform::tool_command("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=200x200:r=10:d=1",
+                "-c:v",
+                "mpeg4",
+                "-q:v",
+                "2",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&src_mp4)
+            .status()
+            .expect("ffmpeg black clip");
+        assert!(status.success());
+
+        let media = crate::media::probe_media(&src_mp4, None, None, false).expect("probe");
+        // Wide horizontal bright-red bar (120x16), rotated 90 degrees -> should become a vertical bar!
+        let bar = RgbaImage::from_pixel(120, 16, Rgba([255, 0, 0, 255]));
+        let mut ov = ImageOverlay::from_rgba_image(1, "bar.png".to_string(), dir.path().join("bar.png"), bar);
+        ov.pos_x = 0.5;
+        ov.pos_y = 0.5;
+        ov.scale = 0.6;
+        ov.rotation_deg = 90.0;
+
+        let req = StillImageExportRequest {
+            media: media.clone(),
+            segments: vec![ClipSegment::from_media(1, media)],
+            timestamp_secs: 0.2,
+            trim_start_secs: 0.0,
+            trim_end_secs: 1.0,
+            output_path: dir.path().join("rot.png"),
+            format: StillImageFormat::Png,
+            resolution: ResolutionPreset::Original,
+            aspect_ratio: AspectRatioMode::Original,
+            custom_aspect: None,
+            aspect_fit: AspectFitMode::Pad,
+            custom_width: None,
+            custom_height: None,
+            advanced: StillImageAdvancedSettings::from_preset(StillImageFormat::Png, QualityPreset::High),
+            web_optimize: false,
+            target_size_mb: 1.0,
+            target_size_allow_resize: true,
+            subtitle_track_index: None,
+            caption: CaptionConfig::default(),
+            overlays: vec![ov],
+            effects: Vec::new(),
+            work_dir: dir.path().join("work_rot"),
+        };
+
+        std::fs::create_dir_all(&req.work_dir).unwrap();
+        let frame = render_composited_still_frame(&req).expect("composite rotated overlay");
+        // At 90 degrees, (100, 65) is on the vertical bar -> bright red; (135, 100) is off the bar -> black!
+        let on_vertical = frame.get_pixel(100, 65);
+        let off_horizontal = frame.get_pixel(135, 100);
+        assert!(
+            on_vertical[0] > 200 && on_vertical[1] < 40,
+            "Expected red pixel on 90-degree rotated vertical bar at (100,65), got {:?}",
+            on_vertical
+        );
+        assert!(
+            off_horizontal[0] < 40 && off_horizontal[1] < 40 && off_horizontal[2] < 40,
+            "Expected black background at (135,100) off rotated bar, got {:?}",
+            off_horizontal
+        );
     }
 }

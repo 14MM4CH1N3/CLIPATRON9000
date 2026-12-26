@@ -573,6 +573,20 @@ pub struct OverlayShapeConfig {
     pub star_points: u8,
 }
 
+impl OverlayShapeConfig {
+    pub fn hash_into<H: std::hash::Hasher>(&self, h: &mut H) {
+        use std::hash::Hash;
+        self.kind.hash(h);
+        self.fill_color.hash(h);
+        self.fill_alpha.to_bits().hash(h);
+        self.border_color.hash(h);
+        self.border_width.to_bits().hash(h);
+        self.length_ratio.to_bits().hash(h);
+        self.corner_radius.to_bits().hash(h);
+        self.star_points.hash(h);
+    }
+}
+
 #[inline]
 fn sd_box_2d(px: f32, py: f32, bx: f32, by: f32) -> f32 {
     let qx = px.abs() - bx;
@@ -832,7 +846,7 @@ pub struct ImageOverlay {
     pub fade_in_secs: f64,
     pub fade_out_secs: f64,
     pub image: Arc<RgbaImage>,
-    pub anim_frames: Vec<AnimatedOverlayFrame>,
+    pub anim_frames: Arc<Vec<AnimatedOverlayFrame>>,
     pub anim_duration_secs: f64,
     pub is_video: bool,
     /// When `false` on a video overlay, its visual frames are hidden while its audio track can still play/export.
@@ -881,7 +895,7 @@ impl ImageOverlay {
             fade_in_secs: 0.0,
             fade_out_secs: 0.0,
             image: Arc::new(rgba),
-            anim_frames: Vec::new(),
+            anim_frames: Arc::new(Vec::new()),
             anim_duration_secs: 0.0,
             is_video: false,
             video_enabled: true,
@@ -939,7 +953,7 @@ impl ImageOverlay {
             fade_in_secs: 0.0,
             fade_out_secs: 0.0,
             image: Arc::new(rgba),
-            anim_frames: Vec::new(),
+            anim_frames: Arc::new(Vec::new()),
             anim_duration_secs: 0.0,
             is_video: false,
             video_enabled: true,
@@ -1003,7 +1017,7 @@ impl ImageOverlay {
                     fade_in_secs: 0.0,
                     fade_out_secs: 0.0,
                     image: first,
-                    anim_frames: frames,
+                    anim_frames: Arc::new(frames),
                     anim_duration_secs: total_dur,
                     is_video: false,
                     video_enabled: true,
@@ -1053,7 +1067,7 @@ impl ImageOverlay {
             fade_in_secs: 0.0,
             fade_out_secs: 0.0,
             image: Arc::new(rgba),
-            anim_frames: Vec::new(),
+            anim_frames: Arc::new(Vec::new()),
             anim_duration_secs: 0.0,
             is_video: false,
             video_enabled: true,
@@ -1188,8 +1202,131 @@ impl ImageOverlay {
         true
     }
 
+    /// Deterministic hash of all editable overlay fields (used by Undo/Redo & Autosave).
+    pub fn hash_into<H: std::hash::Hasher>(&self, h: &mut H) {
+        use std::hash::Hash;
+        self.id.hash(h);
+        self.name.hash(h);
+        self.path.hash(h);
+        if let Some(sh) = &self.shape {
+            1u8.hash(h);
+            sh.hash_into(h);
+        } else {
+            0u8.hash(h);
+        }
+        self.enabled.hash(h);
+        self.video_enabled.hash(h);
+        self.pos_x.to_bits().hash(h);
+        self.pos_y.to_bits().hash(h);
+        self.scale.to_bits().hash(h);
+        self.rotation_deg.to_bits().hash(h);
+        self.opacity.to_bits().hash(h);
+        self.start_secs.map(|v| v.to_bits()).hash(h);
+        self.end_secs.map(|v| v.to_bits()).hash(h);
+        self.source_start_secs.to_bits().hash(h);
+        self.source_end_secs.map(|v| v.to_bits()).hash(h);
+        self.fade_in_secs.to_bits().hash(h);
+        self.fade_out_secs.to_bits().hash(h);
+        self.keyframes.len().hash(h);
+        for k in &self.keyframes {
+            k.time_secs.to_bits().hash(h);
+            k.pos_x.to_bits().hash(h);
+            k.pos_y.to_bits().hash(h);
+            k.scale.to_bits().hash(h);
+            k.rotation_deg.to_bits().hash(h);
+            k.opacity.to_bits().hash(h);
+        }
+        self.applied_transforms.len().hash(h);
+        for tr in &self.applied_transforms {
+            tr.id.hash(h);
+            tr.kind.hash(h);
+            tr.enabled.hash(h);
+            tr.from_secs.to_bits().hash(h);
+            tr.to_secs.to_bits().hash(h);
+            tr.start_a.to_bits().hash(h);
+            tr.start_b.to_bits().hash(h);
+            tr.end_a.to_bits().hash(h);
+            tr.end_b.to_bits().hash(h);
+        }
+        self.item_effects.len().hash(h);
+        for fx in &self.item_effects {
+            fx.hash_into(h);
+        }
+        self.audio_enabled.hash(h);
+        self.audio_volume.to_bits().hash(h);
+        self.audio_pitch_semitones.to_bits().hash(h);
+        self.audio_fx.hash_into(h);
+        self.playback_speed.to_bits().hash(h);
+        self.loop_playback.hash(h);
+        self.entrance_anim.hash(h);
+        self.entrance_anim_duration_secs.to_bits().hash(h);
+    }
+
+    /// Snapshot serializable fields into `SavedOverlay` (single source of truth for Project Save/Load).
+    pub fn to_saved(&self) -> crate::project::SavedOverlay {
+        crate::project::SavedOverlay {
+            id: self.id,
+            name: self.name.clone(),
+            path: self.path.clone(),
+            shape: self.shape.clone(),
+            enabled: self.enabled,
+            video_enabled: self.video_enabled,
+            pos_x: self.pos_x,
+            pos_y: self.pos_y,
+            scale: self.scale,
+            rotation_deg: self.rotation_deg,
+            opacity: self.opacity,
+            start_secs: self.start_secs,
+            end_secs: self.end_secs,
+            keyframes: self.keyframes.clone(),
+            applied_transforms: self.applied_transforms.clone(),
+            fade_in_secs: self.fade_in_secs,
+            fade_out_secs: self.fade_out_secs,
+            audio_enabled: self.audio_enabled,
+            audio_volume: self.audio_volume,
+            audio_pitch_semitones: self.audio_pitch_semitones,
+            playback_speed: self.playback_speed,
+            loop_playback: self.loop_playback,
+            source_start_secs: self.source_start_secs,
+            source_end_secs: self.source_end_secs,
+            audio_fx: self.audio_fx.clone(),
+            item_effects: self.item_effects.clone(),
+            entrance_anim: self.entrance_anim,
+            entrance_anim_duration_secs: self.entrance_anim_duration_secs,
+        }
+    }
+
+    /// Apply persisted `SavedOverlay` properties onto a freshly loaded or constructed `ImageOverlay`.
+    pub fn apply_saved(&mut self, saved: crate::project::SavedOverlay) {
+        self.name = saved.name;
+        self.enabled = saved.enabled;
+        self.video_enabled = saved.video_enabled;
+        self.pos_x = saved.pos_x;
+        self.pos_y = saved.pos_y;
+        self.scale = saved.scale;
+        self.rotation_deg = saved.rotation_deg;
+        self.opacity = saved.opacity;
+        self.start_secs = saved.start_secs;
+        self.end_secs = saved.end_secs;
+        self.keyframes = saved.keyframes;
+        self.applied_transforms = saved.applied_transforms;
+        self.fade_in_secs = saved.fade_in_secs;
+        self.fade_out_secs = saved.fade_out_secs;
+        self.audio_enabled = saved.audio_enabled;
+        self.audio_volume = saved.audio_volume;
+        self.audio_pitch_semitones = saved.audio_pitch_semitones;
+        self.playback_speed = saved.playback_speed;
+        self.loop_playback = saved.loop_playback;
+        self.source_start_secs = saved.source_start_secs;
+        self.source_end_secs = saved.source_end_secs;
+        self.audio_fx = saved.audio_fx;
+        self.item_effects = saved.item_effects;
+        self.entrance_anim = saved.entrance_anim;
+        self.entrance_anim_duration_secs = saved.entrance_anim_duration_secs;
+    }
+
     /// Whether this image overlay should be shown at video timestamp `t_secs`.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn is_visible_at(&self, t_secs: f64) -> bool {
         self.is_visible_at_in_clip(t_secs, 0.0)
     }
@@ -1363,7 +1500,8 @@ impl ImageOverlay {
 
 /// Render a keyframed / fading overlay (static image or animated GIF/WebP/APNG) into a lossless
 /// tight-bounded APNG aligned with the active clip segment `[ov_start, ov_end]` at `speed`.
-/// Returns `(box_x, box_y, fps)` for direct placement in FFmpeg's `overlay=x=box_x:y=box_y`.
+/// Returns `(box_x, box_y, box_w, box_h, fps)` for direct placement in FFmpeg's `overlay=x=box_x:y=box_y`
+/// and exact union bounding-box dimensions for per-item FFmpeg effects.
 #[allow(clippy::too_many_arguments)]
 pub fn render_keyframed_overlay_apng(
     overlay: &ImageOverlay,
@@ -1373,7 +1511,7 @@ pub fn render_keyframed_overlay_apng(
     clip_end: f64,
     speed: f64,
     out_path: &Path,
-) -> Result<(i32, i32, f64), String> {
+) -> Result<(i32, i32, u32, u32, f64), String> {
     let spd = speed.clamp(0.0625, 32.0);
     let ov_s = overlay.start_secs.unwrap_or(clip_start).max(clip_start);
     let ov_e = overlay.end_secs.unwrap_or(clip_end).min(clip_end);
@@ -1448,22 +1586,25 @@ pub fn render_keyframed_overlay_apng(
                 overlay.rect_in_canvas_for_pose(canvas_w as f32, canvas_h as f32, pose);
             let target_w = dw.round().max(1.0) as u32;
             let target_h = dh.round().max(1.0) as u32;
-            let resized = if src_img.width() == target_w && src_img.height() == target_h {
-                src_img.clone()
+            let owned_resized;
+            let resized: &RgbaImage = if src_img.width() == target_w && src_img.height() == target_h {
+                src_img
             } else {
-                image::imageops::resize(src_img, target_w, target_h, FilterType::Triangle)
+                owned_resized =
+                    image::imageops::resize(src_img, target_w, target_h, FilterType::Triangle);
+                &owned_resized
             };
             let norm_rot = pose.rotation_deg.rem_euclid(360.0);
             if norm_rot.abs() < 0.05 || (360.0 - norm_rot).abs() < 0.05 {
                 let dst_x = left.round() as i32 - box_x;
                 let dst_y = top.round() as i32 - box_y;
-                blend_rgba_over(&mut frame_canvas, &resized, dst_x, dst_y, pose.opacity);
+                blend_rgba_over(&mut frame_canvas, resized, dst_x, dst_y, pose.opacity);
             } else {
                 let cx = left + dw * 0.5 - box_x as f32;
                 let cy = top + dh * 0.5 - box_y as f32;
                 blend_rgba_over_rotated(
                     &mut frame_canvas,
-                    &resized,
+                    resized,
                     cx,
                     cy,
                     pose.rotation_deg.to_radians(),
@@ -1476,12 +1617,13 @@ pub fn render_keyframed_overlay_apng(
     }
 
     write_apng_from_chunks(box_w, box_h, &encoded_frames, 1, out_path)?;
-    Ok((box_x, box_y, fps))
+    Ok((box_x, box_y, box_w, box_h, fps))
 }
 
 /// Render a keyframed / fading **video** overlay (`overlay.is_video == true`) into a lossless
 /// tight-bounded APNG by streaming decoded RGBA frames from FFmpeg at the overlay's effective
 /// playback speed and applying `evaluate_pose_at` (Move / Rotate / Scale / Fade) per frame.
+/// Returns `(box_x, box_y, box_w, box_h, fps)`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_keyframed_video_overlay_apng(
     overlay: &ImageOverlay,
@@ -1492,7 +1634,7 @@ pub fn render_keyframed_video_overlay_apng(
     speed: f64,
     phase_secs: f64,
     out_path: &Path,
-) -> Result<(i32, i32, f64), String> {
+) -> Result<(i32, i32, u32, u32, f64), String> {
     let spd = speed.clamp(0.0625, 32.0);
     let ov_s = overlay.start_secs.unwrap_or(clip_start).max(clip_start);
     let ov_e = overlay.end_secs.unwrap_or(clip_end).min(clip_end);
@@ -1555,18 +1697,42 @@ pub fn render_keyframed_video_overlay_apng(
     let dec_w = ((max_dw.min(canvas_w.max(64)) + 1) & !1).max(2);
     let dec_h = ((max_dh.min(canvas_h.max(64)) + 1) & !1).max(2);
 
-    // 2) Stream RGBA frames from FFmpeg at the overlay's effective speed & phase
-    let effective_speed = (spd * overlay.playback_speed.clamp(0.25, 8.0)).clamp(0.0625, 32.0);
+    // 2) Stream RGBA frames from FFmpeg at the overlay's effective speed & trimmed source window
+    let ov_spd = overlay.playback_speed.clamp(0.25, 8.0);
+    let effective_speed = (spd * ov_spd).clamp(0.0625, 32.0);
+    let src_start = overlay.source_start_secs.max(0.0);
+    let src_end = overlay.source_end_secs.filter(|&e| e > src_start + 0.05);
+    let start_seek = if let Some(se) = src_end {
+        let span = (se - src_start).max(0.05);
+        let mapped = if overlay.loop_playback {
+            (phase_secs * ov_spd).rem_euclid(span)
+        } else {
+            (phase_secs * ov_spd).min(span)
+        };
+        src_start + mapped
+    } else {
+        src_start + phase_secs * ov_spd
+    };
     let mut cmd = crate::platform::tool_command("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
-    if overlay.loop_playback {
+    if overlay.loop_playback && src_end.is_none() {
         cmd.args(["-stream_loop", "-1"]);
     }
-    if phase_secs > 0.005 {
-        cmd.args(["-ss", &format!("{phase_secs:.4}")]);
+    if start_seek > 0.005 {
+        cmd.args(["-ss", &format!("{start_seek:.4}")]);
     }
+    let trim_part = if let Some(se) = src_end {
+        let dur = (se - src_start).max(0.05);
+        if overlay.loop_playback {
+            format!("trim=duration={dur:.4},setpts=PTS-STARTPTS,loop=-1:size=32767:start=0,")
+        } else {
+            format!("trim=duration={dur:.4},setpts=PTS-STARTPTS,")
+        }
+    } else {
+        String::new()
+    };
     let vf = format!(
-        "setpts=(PTS-STARTPTS)/{effective_speed:.6},fps={fps:.4},scale={dec_w}:{dec_h}:flags=bilinear,format=rgba"
+        "{trim_part}setpts=(PTS-STARTPTS)/{effective_speed:.6},fps={fps:.4},scale={dec_w}:{dec_h}:flags=bilinear,format=rgba"
     );
     cmd.arg("-i")
         .arg(&overlay.path)
@@ -1602,22 +1768,25 @@ pub fn render_keyframed_video_overlay_apng(
                 overlay.rect_in_canvas_for_pose(canvas_w as f32, canvas_h as f32, pose);
             let target_w = dw.round().max(1.0) as u32;
             let target_h = dh.round().max(1.0) as u32;
-            let resized = if src_img.width() == target_w && src_img.height() == target_h {
-                src_img.clone()
+            let owned_resized;
+            let resized: &RgbaImage = if src_img.width() == target_w && src_img.height() == target_h {
+                src_img
             } else {
-                image::imageops::resize(src_img, target_w, target_h, FilterType::Triangle)
+                owned_resized =
+                    image::imageops::resize(src_img, target_w, target_h, FilterType::Triangle);
+                &owned_resized
             };
             let norm_rot = pose.rotation_deg.rem_euclid(360.0);
             if norm_rot.abs() < 0.05 || (360.0 - norm_rot).abs() < 0.05 {
                 let dst_x = left.round() as i32 - box_x;
                 let dst_y = top.round() as i32 - box_y;
-                blend_rgba_over(&mut frame_canvas, &resized, dst_x, dst_y, pose.opacity);
+                blend_rgba_over(&mut frame_canvas, resized, dst_x, dst_y, pose.opacity);
             } else {
                 let cx = left + dw * 0.5 - box_x as f32;
                 let cy = top + dh * 0.5 - box_y as f32;
                 blend_rgba_over_rotated(
                     &mut frame_canvas,
-                    &resized,
+                    resized,
                     cx,
                     cy,
                     pose.rotation_deg.to_radians(),
@@ -1633,7 +1802,7 @@ pub fn render_keyframed_video_overlay_apng(
     let _ = child.wait();
 
     write_apng_from_chunks(box_w, box_h, &encoded_frames, 1, out_path)?;
-    Ok((box_x, box_y, fps))
+    Ok((box_x, box_y, box_w, box_h, fps))
 }
 
 /// Composite all enabled image overlays (and optional on-video text image on top)
@@ -2063,24 +2232,27 @@ pub fn render_animated_overlay_apng(
 
     for (frame_idx, dur_secs) in seq {
         if rendered_cache[frame_idx].is_none() {
-            let src = &ov.anim_frames[frame_idx].image;
-            let resized = if src.width() == target_w && src.height() == target_h {
-                (**src).clone()
+            let src: &RgbaImage = &ov.anim_frames[frame_idx].image;
+            let owned_resized;
+            let resized: &RgbaImage = if src.width() == target_w && src.height() == target_h {
+                src
             } else {
-                image::imageops::resize(&**src, target_w, target_h, FilterType::Lanczos3)
+                owned_resized =
+                    image::imageops::resize(src, target_w, target_h, FilterType::Lanczos3);
+                &owned_resized
             };
             let mut box_img = RgbaImage::from_pixel(box_w, box_h, Rgba([0, 0, 0, 0]));
             if is_rotated {
                 blend_rgba_over_rotated(
                     &mut box_img,
-                    &resized,
+                    resized,
                     local_cx,
                     local_cy,
                     rot_rad,
                     opacity,
                 );
             } else {
-                blend_rgba_over(&mut box_img, &resized, local_left, local_top, opacity);
+                blend_rgba_over(&mut box_img, resized, local_left, local_top, opacity);
             }
             let encoded = encode_rgba_png_chunks(&box_img)?;
             rendered_cache[frame_idx] = Some(encoded);
@@ -2247,7 +2419,7 @@ fn load_video_overlay(id: u64, name: String, path: PathBuf) -> Result<ImageOverl
         fade_in_secs: 0.0,
         fade_out_secs: 0.0,
         image: first,
-        anim_frames: frames,
+        anim_frames: Arc::new(frames),
         anim_duration_secs: duration_secs,
         is_video: true,
         video_enabled: true,
@@ -2351,17 +2523,30 @@ fn decode_video_preview_frames(
     Ok(frames)
 }
 
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0u32;
+    while i < 256 {
+        let mut c = i;
+        let mut bit = 0;
+        while bit < 8 {
+            if (c & 1) != 0 {
+                c = (c >> 1) ^ 0xEDB8_8320;
+            } else {
+                c >>= 1;
+            }
+            bit += 1;
+        }
+        table[i as usize] = c;
+        i += 1;
+    }
+    table
+};
+
 fn crc32_ieee_two(a: &[u8], b: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in a.iter().chain(b.iter()) {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
+        crc = CRC32_TABLE[((crc ^ byte as u32) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
 }
@@ -2468,7 +2653,7 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let apng = dir.path().join("motion.apng");
-        let (_, _, fps) =
+        let (_, _, _, _, fps) =
             render_keyframed_overlay_apng(&ov, 200, 120, 0.0, 1.0, 1.0, &apng).expect("apng");
         assert!(fps >= 10.0);
         assert!(std::fs::metadata(&apng).expect("meta").len() > 200);

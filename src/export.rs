@@ -499,6 +499,20 @@ impl AudioFxSettings {
             || self.tremolo_hz > 0.05
             || self.reverse
     }
+
+    pub fn hash_into<H: std::hash::Hasher>(&self, h: &mut H) {
+        use std::hash::Hash;
+        self.bass_db.to_bits().hash(h);
+        self.treble_db.to_bits().hash(h);
+        self.echo_mix.to_bits().hash(h);
+        self.echo_delay_ms.hash(h);
+        self.distortion.to_bits().hash(h);
+        self.bitcrush.to_bits().hash(h);
+        self.radio_filter.hash(h);
+        self.flanger.hash(h);
+        self.tremolo_hz.to_bits().hash(h);
+        self.reverse.hash(h);
+    }
 }
 
 pub fn build_audio_fx_filters(fx: &AudioFxSettings) -> Vec<String> {
@@ -1490,29 +1504,6 @@ pub(crate) struct PreparedVisualLayers {
     pub overlay_layers: Vec<TimedOverlayLayer>,
 }
 
-pub(crate) fn prepare_visual_layers(
-    caption: &CaptionConfig,
-    overlays: &[ImageOverlay],
-    out_w: u32,
-    out_h: u32,
-    clip_start_secs: f64,
-    clip_end_secs: f64,
-    speed: f64,
-    work_dir: &Path,
-) -> Result<PreparedVisualLayers, ExportError> {
-    prepare_visual_layers_with_fps(
-        caption,
-        overlays,
-        out_w,
-        out_h,
-        clip_start_secs,
-        clip_end_secs,
-        speed,
-        60.0,
-        work_dir,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_visual_layers_with_fps(
     caption: &CaptionConfig,
@@ -1631,20 +1622,32 @@ pub(crate) fn prepare_visual_layers_with_fps(
 
         if ov.is_video {
             let ov_origin = ov.start_secs.unwrap_or(clip_start_secs);
-            let phase_secs = if ov_origin < clip_start_secs {
-                let raw = (clip_start_secs - ov_origin).max(0.0) * ov.playback_speed.clamp(0.25, 8.0);
-                if ov.loop_playback && ov.anim_duration_secs > 0.05 {
-                    raw.rem_euclid(ov.anim_duration_secs)
-                } else {
-                    raw
-                }
+            let ov_spd = ov.playback_speed.clamp(0.25, 8.0);
+            let src_start = ov.source_start_secs.max(0.0);
+            let src_end = ov
+                .source_end_secs
+                .filter(|&e| e > src_start + 0.05)
+                .unwrap_or(ov.anim_duration_secs.max(src_start));
+            let span = (src_end - src_start).max(0.0);
+            let elapsed_media = if ov_origin < clip_start_secs {
+                (clip_start_secs - ov_origin).max(0.0) * ov_spd
             } else {
                 0.0
+            };
+            let phase_secs = if span > 0.05 {
+                let offset = if ov.loop_playback {
+                    elapsed_media.rem_euclid(span)
+                } else {
+                    elapsed_media.min(span)
+                };
+                src_start + offset
+            } else {
+                src_start + elapsed_media
             };
             if ov.has_motion_animation() {
                 specs.push(LayerSpec::KeyframedVideo {
                     window,
-                    phase_secs,
+                    phase_secs: elapsed_media / ov_spd,
                     overlay: ov.clone(),
                 });
             } else {
@@ -1775,17 +1778,17 @@ pub(crate) fn prepare_visual_layers_with_fps(
             LayerSpec::KeyframedImage { window, overlay } => {
                 let _ = fs::create_dir_all(work_dir);
                 let path = work_dir.join(format!("overlay_kf_{idx}.apng"));
-                let (box_x, box_y, kf_fps) = crate::overlay::render_keyframed_overlay_apng(
-                    &overlay,
-                    out_w,
-                    out_h,
-                    clip_start_secs,
-                    clip_end_secs,
-                    speed,
-                    &path,
-                )
-                .map_err(ExportError::Message)?;
-                let (_, _, box_w, box_h) = overlay.tight_rotated_box(out_w, out_h);
+                let (box_x, box_y, box_w, box_h, kf_fps) =
+                    crate::overlay::render_keyframed_overlay_apng(
+                        &overlay,
+                        out_w,
+                        out_h,
+                        clip_start_secs,
+                        clip_end_secs,
+                        speed,
+                        &path,
+                    )
+                    .map_err(ExportError::Message)?;
                 let item_fx_filters = crate::effects::compile_item_effects_ffmpeg_filters(
                     &overlay.item_effects,
                     clip_start_secs,
@@ -1814,18 +1817,18 @@ pub(crate) fn prepare_visual_layers_with_fps(
             } => {
                 let _ = fs::create_dir_all(work_dir);
                 let path = work_dir.join(format!("overlay_kf_vid_{idx}.apng"));
-                let (box_x, box_y, kf_fps) = crate::overlay::render_keyframed_video_overlay_apng(
-                    &overlay,
-                    out_w,
-                    out_h,
-                    clip_start_secs,
-                    clip_end_secs,
-                    speed,
-                    phase_secs,
-                    &path,
-                )
-                .map_err(ExportError::Message)?;
-                let (_, _, box_w, box_h) = overlay.tight_rotated_box(out_w, out_h);
+                let (box_x, box_y, box_w, box_h, kf_fps) =
+                    crate::overlay::render_keyframed_video_overlay_apng(
+                        &overlay,
+                        out_w,
+                        out_h,
+                        clip_start_secs,
+                        clip_end_secs,
+                        speed,
+                        phase_secs,
+                        &path,
+                    )
+                    .map_err(ExportError::Message)?;
                 let item_fx_filters = crate::effects::compile_item_effects_ffmpeg_filters(
                     &overlay.item_effects,
                     clip_start_secs,
@@ -2327,6 +2330,7 @@ pub fn start_export(
     let worker_cancel = Arc::clone(&cancel_flag);
 
     thread::spawn(move || {
+        let _cleanup = crate::export_common::ScopedWorkDir::new(pass_log_dir.clone());
         let send = |event: ExportEvent| {
             let _ = tx.send(event);
             ctx.request_repaint();
@@ -2779,8 +2783,13 @@ fn build_ffmpeg_command(
                 .round()
                 .max(0.0) as u64;
 
-            cmd.args(["-ss", &format!("{ext_seek:.6}")])
-                .args(["-t", &format!("{ext_read_dur:.6}")])
+            if ext.loop_audio {
+                cmd.args(["-stream_loop", "-1"]);
+            }
+            if ext_seek > 0.005 {
+                cmd.args(["-ss", &format!("{ext_seek:.6}")]);
+            }
+            cmd.args(["-t", &format!("{ext_read_dur:.6}")])
                 .arg("-i")
                 .arg(&ext.path);
             let idx = next_input;
@@ -3305,7 +3314,8 @@ fn build_ffmpeg_command(
                                     String::new()
                                 };
                                 fc_parts.push(format!(
-                                    "[{si}:a:{v_track}]aformat=sample_rates=48000:channel_layouts=stereo{spd_f},atrim=duration={:.6},asetpts=PTS-STARTPTS{lbl}",
+                                    "[{si}:a:{v_track}]aformat=sample_rates=48000:channel_layouts=stereo{spd_f},apad=whole_dur={:.6},atrim=duration={:.6},asetpts=PTS-STARTPTS{lbl}",
+                                    sl.local_dur,
                                     sl.local_dur
                                 ));
                             } else {
@@ -3884,6 +3894,8 @@ fn append_video_encoder_args(
                     &format!("{}k", (v as f64 * 1.25).round() as u32),
                     "-bufsize",
                     &format!("{}k", v * 2),
+                    "-row-mt",
+                    "1",
                     "-cpu-used",
                     if preset.is_empty() { "2" } else { preset },
                 ]);
@@ -3893,6 +3905,16 @@ fn append_video_encoder_args(
                     "-b:v",
                     &format!("{v}k"),
                     "-preset",
+                    if preset.is_empty() { "6" } else { preset },
+                ]);
+            }
+            "libaom-av1" => {
+                cmd.args([
+                    "-b:v",
+                    &format!("{v}k"),
+                    "-row-mt",
+                    "1",
+                    "-cpu-used",
                     if preset.is_empty() { "6" } else { preset },
                 ]);
             }
@@ -3955,6 +3977,8 @@ fn append_video_encoder_args(
                 cmd.args(["-crf", &crf.to_string(), "-b:v", "0"]);
             }
             cmd.args([
+                "-row-mt",
+                "1",
                 "-cpu-used",
                 if preset.is_empty() { "2" } else { preset },
             ]);
@@ -3982,6 +4006,8 @@ fn append_video_encoder_args(
                     "0",
                     "-pix_fmt",
                     "gbrp",
+                    "-row-mt",
+                    "1",
                     "-cpu-used",
                     if preset.is_empty() { "6" } else { preset },
                 ]);
@@ -3992,6 +4018,8 @@ fn append_video_encoder_args(
                     &crf.to_string(),
                     "-b:v",
                     "0",
+                    "-row-mt",
+                    "1",
                     "-cpu-used",
                     if preset.is_empty() { "6" } else { preset },
                 ]);
@@ -4004,6 +4032,8 @@ fn append_video_encoder_args(
                     "lossless=1",
                     "-pix_fmt",
                     "yuv444p",
+                    "-preset",
+                    if preset.is_empty() { "medium" } else { preset },
                     "-tag:v",
                     "hvc1",
                 ]);
@@ -4020,7 +4050,18 @@ fn append_video_encoder_args(
             }
         }
         "ffv1" => {
-            cmd.args(["-level", "3", "-g", "1", "-pix_fmt", "bgra"]);
+            cmd.args([
+                "-level",
+                "3",
+                "-g",
+                "1",
+                "-slices",
+                "24",
+                "-slicecrc",
+                "1",
+                "-pix_fmt",
+                "bgra",
+            ]);
         }
         _ => {}
     }

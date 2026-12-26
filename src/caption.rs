@@ -372,11 +372,17 @@ fn ascii_to_egyptian_hieroglyph(ch: char) -> Option<char> {
     }
 }
 
+static BUILTIN_EGYPTIAN_FONT: OnceLock<Arc<FontVec>> = OnceLock::new();
+
 fn resolve_glyph_for_char<'a>(primary: &'a FontVec, ch: char) -> (&'a FontVec, GlyphId) {
-    // When the user explicitly selects Egyptian Hieroglyphs, automatically transliterate
-    // ASCII letters & digits into authentic Egyptian hieroglyphs while preserving real
-    // Unicode hieroglyphs (U+13000..U+1342F) verbatim.
-    if ch.is_ascii() && primary.glyph_id('\u{13080}') != GlyphId(0) {
+    // When the user explicitly selects the built-in Egyptian Hieroglyphs font, transliterate
+    // ASCII letters & digits into authentic Egyptian hieroglyphs while leaving Pan-Unicode
+    // system fonts (which may also contain U+13080) untouched.
+    if ch.is_ascii()
+        && BUILTIN_EGYPTIAN_FONT
+            .get()
+            .is_some_and(|eg| std::ptr::eq(primary, eg.as_ref()))
+    {
         if let Some(hch) = ascii_to_egyptian_hieroglyph(ch) {
             let hgid = primary.glyph_id(hch);
             if hgid != GlyphId(0) {
@@ -1243,7 +1249,7 @@ impl CaptionConfig {
     }
 
     /// Toggle between Top/Bottom placement and Free Position anywhere on screen, carrying text over.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn set_free_position(&mut self, enabled: bool) {
         if self.free_position == enabled {
             return;
@@ -1740,21 +1746,13 @@ impl CaptionConfig {
         self.free_primary_bg.color.hash(&mut h);
         self.free_primary_bg.opacity.to_bits().hash(&mut h);
         self.free_primary_bg.padding_px.to_bits().hash(&mut h);
+        self.free_primary_bg.corner_radius_px.to_bits().hash(&mut h);
         self.free_primary_anim.hash(&mut h);
         self.free_primary_anim_duration.to_bits().hash(&mut h);
         let hash_item_fx = |fxs: &[crate::effects::VideoEffect], h: &mut std::collections::hash_map::DefaultHasher| {
             fxs.len().hash(h);
             for fx in fxs {
-                fx.id.hash(h);
-                fx.kind.hash(h);
-                fx.enabled.hash(h);
-                fx.start_secs.to_bits().hash(h);
-                fx.end_secs.to_bits().hash(h);
-                fx.intensity.to_bits().hash(h);
-                fx.color.hash(h);
-                fx.color_temp.to_bits().hash(h);
-                fx.hue_deg.to_bits().hash(h);
-                fx.tint_strength.to_bits().hash(h);
+                fx.hash_into(h);
             }
         };
         hash_item_fx(&self.top_bottom_item_effects, &mut h);
@@ -1809,6 +1807,7 @@ impl CaptionConfig {
             it.background.color.hash(&mut h);
             it.background.opacity.to_bits().hash(&mut h);
             it.background.padding_px.to_bits().hash(&mut h);
+            it.background.corner_radius_px.to_bits().hash(&mut h);
             it.animation.hash(&mut h);
             it.anim_duration_secs.to_bits().hash(&mut h);
             hash_item_fx(&it.item_effects, &mut h);
@@ -1925,13 +1924,36 @@ impl FontCatalog {
 }
 
 pub fn load_font_choice(choice: &FontChoice) -> Option<Arc<FontVec>> {
-    match choice {
-        FontChoice::Builtin(b) => FontVec::try_from_vec(b.bytes().to_vec()).ok().map(Arc::new),
-        FontChoice::System { path, .. } => {
-            let bytes = fs::read(path).ok()?;
-            FontVec::try_from_vec(bytes).ok().map(Arc::new)
+    if matches!(choice, FontChoice::Builtin(BuiltinFont::EgyptianHieroglyphs)) {
+        let font = BUILTIN_EGYPTIAN_FONT.get_or_init(|| {
+            Arc::new(
+                FontVec::try_from_vec(BuiltinFont::EgyptianHieroglyphs.bytes().to_vec())
+                    .expect("built-in Egyptian Hieroglyphs font must be valid"),
+            )
+        });
+        return Some(Arc::clone(font));
+    }
+    static FONT_CACHE: OnceLock<Mutex<HashMap<FontChoice, Arc<FontVec>>>> = OnceLock::new();
+    let cache = FONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(choice) {
+            return Some(Arc::clone(hit));
         }
     }
+    let loaded = match choice {
+        FontChoice::Builtin(b) => FontVec::try_from_vec(b.bytes().to_vec()).ok().map(Arc::new)?,
+        FontChoice::System { path, .. } => {
+            let bytes = fs::read(path).ok()?;
+            FontVec::try_from_vec(bytes).ok().map(Arc::new)?
+        }
+    };
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 128 {
+            guard.clear();
+        }
+        guard.insert(choice.clone(), Arc::clone(&loaded));
+    }
+    Some(loaded)
 }
 
 fn scan_system_fonts() -> Vec<FontChoice> {
@@ -2044,9 +2066,9 @@ fn collect_fonts_recursive(
 pub struct RenderedCaption {
     pub mode: CaptionMode,
     pub image: RgbaImage,
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub font_px: f32,
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub floating_boxes: Vec<FloatingTextBox>,
 }
 
@@ -2095,14 +2117,13 @@ pub struct RenderedCaptionLayers {
     pub poster: Option<DemotivationalFrame>,
     pub on_video_layers: Vec<TimedCaptionLayer>,
     pub animated_text_layers: Vec<AnimatedCaptionLayer>,
-    #[allow(dead_code)]
-    pub font_px: f32,
 }
 
 pub struct RenderedCaptionPreview {
     pub banner: Option<RgbaImage>,
     pub poster: Option<DemotivationalFrame>,
     pub on_video: Option<RgbaImage>,
+    #[cfg(test)]
     pub font_px: f32,
     pub floating_boxes: Vec<FloatingTextBox>,
 }
@@ -2641,6 +2662,7 @@ fn rasterize_floating_text_with_bg(
     emoji_style: EmojiStyle,
     visual_fx: TextVisualFx,
     wrap: bool,
+    align: TextAlign,
     bg: TextBackgroundSettings,
 ) -> Option<(RgbaImage, f32)> {
     let (mut block_img, font_px) = rasterize_floating_text_image(
@@ -2655,6 +2677,7 @@ fn rasterize_floating_text_with_bg(
         emoji_style,
         visual_fx,
         wrap,
+        align,
     )?;
     if bg.enabled {
         let extra = bg.padding_px.clamp(0.0, 64.0).round() as u32;
@@ -2681,6 +2704,7 @@ fn build_typewriter_stages(
     emoji_style: EmojiStyle,
     visual_fx: TextVisualFx,
     wrap: bool,
+    align: TextAlign,
     bg: TextBackgroundSettings,
 ) -> Vec<RgbaImage> {
     let chars: Vec<char> = full_text.chars().collect();
@@ -2699,6 +2723,7 @@ fn build_typewriter_stages(
         emoji_style,
         visual_fx,
         wrap,
+        align,
         bg,
     ) else {
         return Vec::new();
@@ -2724,6 +2749,7 @@ fn build_typewriter_stages(
             emoji_style,
             visual_fx,
             wrap,
+            align,
             bg,
         ) {
             let mut padded = RgbaImage::from_pixel(fw.max(sub.width()), fh.max(sub.height()), Rgba([0, 0, 0, 0]));
@@ -2749,18 +2775,13 @@ pub fn render_caption_layers(
     if !config.is_active() || video_w < 16 || video_h < 16 {
         return None;
     }
-    let mut font_px = compute_dynamic_font_px(video_w, video_h, config.size_scale);
-    let banner = render_above_banner_only(config, font, video_w, video_h).map(|(img, px)| {
-        font_px = px;
-        img
-    });
+    let banner = render_above_banner_only(config, font, video_w, video_h).map(|(img, _)| img);
 
     let mut untimed_canvas: Option<RgbaImage> = None;
     let mut timed_layers: Vec<TimedCaptionLayer> = Vec::new();
     let mut animated_text_layers: Vec<AnimatedCaptionLayer> = Vec::new();
 
-    if let Some((tb_img, px)) = render_top_bottom_only(config, font, video_w, video_h) {
-        font_px = px;
+    if let Some((tb_img, _)) = render_top_bottom_only(config, font, video_w, video_h) {
         if config.has_top_bottom_motion() {
             animated_text_layers.push(AnimatedCaptionLayer {
                 base_image: tb_img,
@@ -2825,7 +2846,7 @@ pub fn render_caption_layers(
                     }
                 }
                 ref_scale = ref_scale.clamp(0.1, 8.0);
-                if let Some((block_img, px)) = rasterize_floating_text_with_bg(
+                if let Some((block_img, _)) = rasterize_floating_text_with_bg(
                     video_w,
                     video_h,
                     eff_f,
@@ -2837,9 +2858,9 @@ pub fn render_caption_layers(
                     eff_emoji,
                     config.free_primary_fx,
                     config.free_wrap,
+                    bs.text_align,
                     config.free_primary_bg,
                 ) {
-                    font_px = px;
                     let tw_stages = if config.free_primary_anim == TextAnimationKind::Typewriter {
                         build_typewriter_stages(
                             video_w,
@@ -2853,6 +2874,7 @@ pub fn render_caption_layers(
                             eff_emoji,
                             config.free_primary_fx,
                             config.free_wrap,
+                            bs.text_align,
                             config.free_primary_bg,
                         )
                     } else {
@@ -2892,7 +2914,7 @@ pub fn render_caption_layers(
                 }
             } else if config.free_primary_timed {
                 let mut layer = RgbaImage::from_pixel(video_w, video_h, Rgba([0, 0, 0, 0]));
-                if let Some((_, px)) = render_floating_text_block_v2(
+                if render_floating_text_block_v2(
                     &mut layer,
                     eff_f,
                     0,
@@ -2912,8 +2934,9 @@ pub fn render_caption_layers(
                     config.free_primary_bg,
                     &[],
                     0.0,
-                ) {
-                    font_px = px;
+                )
+                .is_some()
+                {
                     timed_layers.push(TimedCaptionLayer {
                         image: layer,
                         start_secs: config.free_primary_start_secs,
@@ -2924,7 +2947,7 @@ pub fn render_caption_layers(
                 let dst = untimed_canvas.get_or_insert_with(|| {
                     RgbaImage::from_pixel(video_w, video_h, Rgba([0, 0, 0, 0]))
                 });
-                if let Some((_, px)) = render_floating_text_block_v2(
+                let _ = render_floating_text_block_v2(
                     dst,
                     eff_f,
                     0,
@@ -2944,9 +2967,7 @@ pub fn render_caption_layers(
                     config.free_primary_bg,
                     &[],
                     0.0,
-                ) {
-                    font_px = px;
-                }
+                );
             }
         }
 
@@ -2991,6 +3012,7 @@ pub fn render_caption_layers(
                     eff_emoji,
                     item.visual_fx,
                     item.wrap,
+                    bs.text_align,
                     item.background,
                 ) {
                     let tw_stages = if item.animation == TextAnimationKind::Typewriter {
@@ -3006,6 +3028,7 @@ pub fn render_caption_layers(
                             eff_emoji,
                             item.visual_fx,
                             item.wrap,
+                            bs.text_align,
                             item.background,
                         )
                     } else {
@@ -3122,7 +3145,6 @@ pub fn render_caption_layers(
         poster,
         on_video_layers,
         animated_text_layers,
-        font_px,
     })
 }
 
@@ -3153,7 +3175,7 @@ fn eval_animated_caption_pose(
         layer.max_scale.max(4.0),
     );
     if layer.shake > 0.01 {
-        let amp = 0.018 * layer.shake.clamp(0.0, 2.5);
+        let amp = (0.018 * layer.shake.clamp(0.0, 50.0)).min(0.45);
         pose.pos_x += (t_src as f32 * 53.0).sin() * amp;
         pose.pos_y += (t_src as f32 * 67.0).cos() * amp;
     }
@@ -3572,29 +3594,51 @@ fn paint_text_bg_box(img: &mut RgbaImage, bg: TextBackgroundSettings) {
     if !bg.enabled || bg.opacity <= 0.005 {
         return;
     }
-    let w = img.width() as i32;
-    let h = img.height() as i32;
+    let w = img.width() as usize;
+    let h = img.height() as usize;
+    if w == 0 || h == 0 {
+        return;
+    }
     let a = (bg.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let r = bg.corner_radius_px.clamp(0.0, 48.0);
-    let fill = Rgba([bg.color[0], bg.color[1], bg.color[2], a]);
+    let r = bg.corner_radius_px.clamp(0.0, 48.0).min((w.min(h) as f32) * 0.5);
+    let fill_px = [bg.color[0], bg.color[1], bg.color[2], a];
+    let r_int = r.ceil() as usize;
+    let r2 = r * r + 0.5;
+    let raw = img.as_mut();
     for y in 0..h {
-        for x in 0..w {
-            let dx = if (x as f32) < r {
-                r - x as f32
-            } else if (x as f32) > w as f32 - 1.0 - r {
-                x as f32 - (w as f32 - 1.0 - r)
-            } else {
-                0.0
-            };
+        let row = y * w * 4;
+        let in_corner_y = y < r_int || y + r_int >= h;
+        if !in_corner_y || r <= 0.5 {
+            for x in 0..w {
+                let o = row + x * 4;
+                raw[o..o + 4].copy_from_slice(&fill_px);
+            }
+        } else {
             let dy = if (y as f32) < r {
                 r - y as f32
-            } else if (y as f32) > h as f32 - 1.0 - r {
-                y as f32 - (h as f32 - 1.0 - r)
             } else {
-                0.0
+                y as f32 - (h as f32 - 1.0 - r)
             };
-            if dx * dx + dy * dy <= r * r + 0.5 {
-                img.put_pixel(x as u32, y as u32, fill);
+            let dy2 = dy * dy;
+            let mid_start = r_int.min(w);
+            let mid_end = w.saturating_sub(r_int).max(mid_start);
+            for x in 0..mid_start {
+                let dx = r - x as f32;
+                if dx * dx + dy2 <= r2 {
+                    let o = row + x * 4;
+                    raw[o..o + 4].copy_from_slice(&fill_px);
+                }
+            }
+            for x in mid_start..mid_end {
+                let o = row + x * 4;
+                raw[o..o + 4].copy_from_slice(&fill_px);
+            }
+            for x in mid_end..w {
+                let dx = x as f32 - (w as f32 - 1.0 - r);
+                if dx * dx + dy2 <= r2 {
+                    let o = row + x * 4;
+                    raw[o..o + 4].copy_from_slice(&fill_px);
+                }
             }
         }
     }
@@ -3659,9 +3703,13 @@ pub fn render_caption_preview_at(
     if !config.is_active() || video_w < 16 || video_h < 16 {
         return None;
     }
+    #[cfg(test)]
     let mut font_px = compute_dynamic_font_px(video_w, video_h, config.size_scale);
-    let banner = render_above_banner_only(config, font, video_w, video_h).map(|(img, px)| {
-        font_px = px;
+    let banner = render_above_banner_only(config, font, video_w, video_h).map(|(img, _px)| {
+        #[cfg(test)]
+        {
+            font_px = _px;
+        }
         img
     });
 
@@ -3676,8 +3724,11 @@ pub fn render_caption_preview_at(
         time_secs,
         clip_end_secs,
     ) {
-        if let Some((tb_img, px)) = render_top_bottom_only(config, font, video_w, video_h) {
-            font_px = px;
+        if let Some((tb_img, _px)) = render_top_bottom_only(config, font, video_w, video_h) {
+            #[cfg(test)]
+            {
+                font_px = _px;
+            }
             if config.has_top_bottom_motion() && time_secs.is_some() {
                 let pose = config.evaluate_top_bottom_pose_at(eval_t, 0.0, clip_end_secs);
                 if pose.opacity > 0.005 {
@@ -3775,7 +3826,7 @@ pub fn render_caption_preview_at(
                 } else {
                     (pose, raw_txt)
                 };
-                if let Some((fbox, px)) = render_floating_text_block_v2(
+                if let Some((fbox, _px)) = render_floating_text_block_v2(
                     dst,
                     eff_f,
                     0,
@@ -3796,7 +3847,10 @@ pub fn render_caption_preview_at(
                     &config.free_primary_item_effects,
                     eval_t,
                 ) {
-                    font_px = px;
+                    #[cfg(test)]
+                    {
+                        font_px = _px;
+                    }
                     floating_boxes.push(fbox);
                 }
             }
@@ -3892,6 +3946,7 @@ pub fn render_caption_preview_at(
         banner,
         poster,
         on_video: canvas,
+        #[cfg(test)]
         font_px,
         floating_boxes,
     })
@@ -3910,7 +3965,9 @@ pub fn render_caption_image(
             return Some(RenderedCaption {
                 mode: CaptionMode::AboveContent,
                 image: banner,
+                #[cfg(test)]
                 font_px: preview.font_px,
+                #[cfg(test)]
                 floating_boxes: Vec::new(),
             });
         }
@@ -3919,7 +3976,9 @@ pub fn render_caption_image(
         return Some(RenderedCaption {
             mode: CaptionMode::OnContent,
             image: on_vid,
+            #[cfg(test)]
             font_px: preview.font_px,
+            #[cfg(test)]
             floating_boxes: preview.floating_boxes,
         });
     }
@@ -3939,6 +3998,7 @@ fn rasterize_floating_text_image(
     emoji_style: EmojiStyle,
     visual_fx: TextVisualFx,
     wrap: bool,
+    align: TextAlign,
 ) -> Option<(RgbaImage, f32)> {
     if text.trim().is_empty() {
         return None;
@@ -4007,7 +4067,11 @@ fn rasterize_floating_text_image(
     let mut color_layer: Option<Vec<u8>> = None;
     for (idx, line) in lines.iter().enumerate() {
         let line_w = measure_line_width(font, font_px, line, emoji_style);
-        let x = ((box_w as f32 - line_w) * 0.5).max(0.0);
+        let x = match align {
+            TextAlign::Left => pad,
+            TextAlign::Center => ((box_w as f32 - line_w) * 0.5).max(0.0),
+            TextAlign::Right => (box_w as f32 - pad - line_w).max(0.0),
+        };
         let baseline_y = pad + idx as f32 * line_h + ascent;
         rasterize_line_into_layers(
             font,
@@ -4161,31 +4225,35 @@ fn apply_text_visual_fx_to_image(img: &mut RgbaImage, fx: TextVisualFx) {
                     acc[3] += premul[ao + 3] - premul[ro + 3];
                 }
             }
-            // Vertical pass
-            for x in 0..w {
-                let mut acc = [0.0_f32; 4];
-                for dy in -r..=r {
-                    let sy = dy.clamp(0, h as isize - 1) as usize;
-                    let o = (sy * w + x) * 4;
-                    acc[0] += tmp[o];
-                    acc[1] += tmp[o + 1];
-                    acc[2] += tmp[o + 2];
-                    acc[3] += tmp[o + 3];
+            // Cache-friendly row-major vertical pass
+            let mut col = vec![[0.0_f32; 4]; w];
+            for dy in -r..=r {
+                let sy = dy.clamp(0, h as isize - 1) as usize;
+                let row = sy * w;
+                for x in 0..w {
+                    let o = (row + x) * 4;
+                    col[x][0] += tmp[o];
+                    col[x][1] += tmp[o + 1];
+                    col[x][2] += tmp[o + 2];
+                    col[x][3] += tmp[o + 3];
                 }
-                for y in 0..h {
-                    let dst_o = (y * w + x) * 4;
-                    premul[dst_o] = acc[0] / win;
-                    premul[dst_o + 1] = acc[1] / win;
-                    premul[dst_o + 2] = acc[2] / win;
-                    premul[dst_o + 3] = acc[3] / win;
-                    let rem_y = (y as isize - r).clamp(0, h as isize - 1) as usize;
-                    let add_y = (y as isize + r + 1).clamp(0, h as isize - 1) as usize;
-                    let ro = (rem_y * w + x) * 4;
-                    let ao = (add_y * w + x) * 4;
-                    acc[0] += tmp[ao] - tmp[ro];
-                    acc[1] += tmp[ao + 1] - tmp[ro + 1];
-                    acc[2] += tmp[ao + 2] - tmp[ro + 2];
-                    acc[3] += tmp[ao + 3] - tmp[ro + 3];
+            }
+            for y in 0..h {
+                let row = y * w;
+                let rem_row = (y as isize - r).clamp(0, h as isize - 1) as usize * w;
+                let add_row = (y as isize + r + 1).clamp(0, h as isize - 1) as usize * w;
+                for x in 0..w {
+                    let dst_o = (row + x) * 4;
+                    premul[dst_o] = col[x][0] / win;
+                    premul[dst_o + 1] = col[x][1] / win;
+                    premul[dst_o + 2] = col[x][2] / win;
+                    premul[dst_o + 3] = col[x][3] / win;
+                    let ro = (rem_row + x) * 4;
+                    let ao = (add_row + x) * 4;
+                    col[x][0] += tmp[ao] - tmp[ro];
+                    col[x][1] += tmp[ao + 1] - tmp[ro + 1];
+                    col[x][2] += tmp[ao + 2] - tmp[ro + 2];
+                    col[x][3] += tmp[ao + 3] - tmp[ro + 3];
                 }
             }
         }
@@ -4245,21 +4313,16 @@ fn render_floating_text_block_v2(
         emoji_style,
         visual_fx,
         wrap,
+        align,
     )?;
-    if bg.enabled || align != TextAlign::Center {
-        let extra = if bg.enabled {
-            bg.padding_px.clamp(0.0, 64.0).round() as u32
-        } else {
-            0
-        };
-        if bg.enabled {
-            let nw = block_img.width() + extra * 2;
-            let nh = block_img.height() + extra * 2;
-            let mut framed = RgbaImage::from_pixel(nw, nh, Rgba([0, 0, 0, 0]));
-            paint_text_bg_box(&mut framed, bg);
-            crate::overlay::blend_rgba_over(&mut framed, &block_img, extra as i32, extra as i32, 1.0);
-            block_img = framed;
-        }
+    if bg.enabled {
+        let extra = bg.padding_px.clamp(0.0, 64.0).round() as u32;
+        let nw = block_img.width() + extra * 2;
+        let nh = block_img.height() + extra * 2;
+        let mut framed = RgbaImage::from_pixel(nw, nh, Rgba([0, 0, 0, 0]));
+        paint_text_bg_box(&mut framed, bg);
+        crate::overlay::blend_rgba_over(&mut framed, &block_img, extra as i32, extra as i32, 1.0);
+        block_img = framed;
     }
     apply_item_effects_to_rgba(&mut block_img, item_effects, eval_t);
 
@@ -5882,5 +5945,56 @@ mod tests {
                 "Fallback hieroglyph {ch:?} must have an outline"
             );
         }
+    }
+
+    #[test]
+    fn free_floating_text_respects_left_and_right_alignment() {
+        let font = load_font_choice(&FontChoice::Builtin(BuiltinFont::ImpactBlack))
+            .expect("ImpactBlack font must load");
+
+        let avg_bottom_line_x = |align: TextAlign| -> f32 {
+            let mut cfg = CaptionConfig::default();
+            cfg.mode = CaptionMode::OnContent;
+            cfg.free_position = true;
+            cfg.free_enabled = true;
+            cfg.free_text = "WWWWWWWW\nI".to_string();
+            cfg.free_wrap = false;
+            cfg.free_primary_block_style.text_align = align;
+            let rendered = render_caption_image(&cfg, &font, 640, 360)
+                .expect("free floating text must render");
+            let img = &rendered.image;
+            // Find bounding Y of all visible pixels, then average X in the bottom 35% (second line "I")
+            let mut min_y = u32::MAX;
+            let mut max_y = 0u32;
+            for y in 0..img.height() {
+                for x in 0..img.width() {
+                    if img.get_pixel(x, y)[3] > 80 {
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            assert!(max_y > min_y + 10);
+            let split_y = min_y + ((max_y - min_y) as f32 * 0.65) as u32;
+            let mut sum_x = 0.0f64;
+            let mut count = 0u64;
+            for y in split_y..=max_y {
+                for x in 0..img.width() {
+                    if img.get_pixel(x, y)[3] > 80 {
+                        sum_x += x as f64;
+                        count += 1;
+                    }
+                }
+            }
+            assert!(count > 0, "second line must have visible pixels");
+            (sum_x / count as f64) as f32
+        };
+
+        let left_x = avg_bottom_line_x(TextAlign::Left);
+        let right_x = avg_bottom_line_x(TextAlign::Right);
+        assert!(
+            right_x - left_x > 80.0,
+            "Right-aligned second line ({right_x:.1}) must sit significantly right of left-aligned ({left_x:.1})"
+        );
     }
 }

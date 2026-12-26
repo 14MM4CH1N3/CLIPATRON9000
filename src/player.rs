@@ -1575,17 +1575,6 @@ impl VideoPlayer {
         }
     }
 
-    pub fn toggle_play_pause(&mut self, ctx: &egui::Context) {
-        if !self.has_media() {
-            return;
-        }
-        if self.playing {
-            self.pause();
-        } else {
-            self.play(ctx);
-        }
-    }
-
     pub fn play(&mut self, ctx: &egui::Context) {
         if !self.has_media() || self.playing {
             return;

@@ -55,7 +55,7 @@ impl BatchFilter {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BatchOutputMode {
     NextToSource,
     SingleFolder,
@@ -243,6 +243,17 @@ fn is_animated_webp(path: &Path) -> bool {
     decoder.has_animation()
 }
 
+/// Fast pure-Rust header check to distinguish animated PNG (APNG `acTL` chunk) from static PNGs.
+fn is_animated_png(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let Ok(decoder) = image::codecs::png::PngDecoder::new(BufReader::new(file)) else {
+        return false;
+    };
+    decoder.is_apng().unwrap_or(false)
+}
+
 /// Natural numeric string comparison (`"2.png" < "10.png"`, `"frame_1.png" < "frame_50.png"`).
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     let mut ai = a.bytes().peekable();
@@ -365,6 +376,8 @@ fn crawl_dir(
                 anim_images.push((path, meta.len(), ext.to_ascii_uppercase()));
             } else if ext == "webp" && is_animated_webp(&path) {
                 anim_images.push((path, meta.len(), "WEBP".to_string()));
+            } else if ext == "png" && is_animated_png(&path) {
+                anim_images.push((path, meta.len(), "APNG".to_string()));
             } else if BATCH_SEQ_IMAGE_EXTS.contains(&ext.as_str()) {
                 images.push(path);
             }
@@ -614,6 +627,7 @@ fn run_batch_sync(
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     let mut cancelled = false;
+    let mut claimed_outputs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
 
     for (idx, item) in items.iter().enumerate() {
         if cancel_flag.load(AtomicOrdering::Relaxed) {
@@ -638,17 +652,18 @@ fn run_batch_sync(
             continue;
         }
 
-        let output_path = match resolve_output_path(item, settings, Some(idx)) {
-            Ok(p) => p,
-            Err(err) => {
-                failed += 1;
-                send(BatchEvent::ItemFailed {
-                    id: item.id,
-                    error: err,
-                });
-                continue;
-            }
-        };
+        let output_path =
+            match resolve_output_path_unique(item, settings, Some(idx), &mut claimed_outputs) {
+                Ok(p) => p,
+                Err(err) => {
+                    failed += 1;
+                    send(BatchEvent::ItemFailed {
+                        id: item.id,
+                        error: err,
+                    });
+                    continue;
+                }
+            };
 
         let item_id = item.id;
         let sub_send = |ev: ExportEvent| match ev {
@@ -872,28 +887,40 @@ fn escape_concat_path(path: &Path) -> String {
     normalized.replace('\'', "'\\''")
 }
 
-pub fn resolve_output_path(
+/// Lightweight borrowed view of output-path resolution settings so the UI can preview
+/// output filenames every frame with ZERO `CaptionConfig`/`RgbaImage` clones and ZERO disk `stat()` syscalls.
+pub struct BatchOutputPathConfig<'a> {
+    pub root_dir: &'a Path,
+    pub output_mode: BatchOutputMode,
+    pub output_dir: Option<&'a Path>,
+    pub mirror_subdirs: bool,
+    pub overwrite_existing: bool,
+    pub name_template: &'a str,
+    pub format: AnimFormat,
+}
+
+fn resolve_base_output_path(
     item: &BatchItem,
-    settings: &BatchExportSettings,
+    cfg: &BatchOutputPathConfig<'_>,
     batch_index: Option<usize>,
-) -> Result<PathBuf, String> {
-    let ext = settings.format.extension();
+) -> Result<(PathBuf, &'static str), String> {
+    let ext = cfg.format.extension();
 
     // 1) Resolve target directory
-    let target_dir: PathBuf = match (&settings.output_mode, &settings.output_dir) {
+    let target_dir: PathBuf = match (cfg.output_mode, cfg.output_dir) {
         (BatchOutputMode::SingleFolder, Some(out_dir)) => {
-            if settings.mirror_subdirs {
+            if cfg.mirror_subdirs {
                 match &item.kind {
                     BatchItemKind::Video { path, .. }
                     | BatchItemKind::AnimatedImage { path, .. } => {
-                        let rel = path.strip_prefix(&settings.root_dir).unwrap_or(path);
+                        let rel = path.strip_prefix(cfg.root_dir).unwrap_or(path);
                         let parent = rel.parent().unwrap_or_else(|| Path::new(""));
                         out_dir.join(parent)
                     }
                     BatchItemKind::ImageSequence { dir, .. } => {
-                        let rel = dir.strip_prefix(&settings.root_dir).unwrap_or(dir);
+                        let rel = dir.strip_prefix(cfg.root_dir).unwrap_or(dir);
                         if rel.as_os_str().is_empty() {
-                            out_dir.clone()
+                            out_dir.to_path_buf()
                         } else {
                             let parent = rel.parent().unwrap_or_else(|| Path::new(""));
                             out_dir.join(parent)
@@ -901,7 +928,7 @@ pub fn resolve_output_path(
                     }
                 }
             } else {
-                out_dir.clone()
+                out_dir.to_path_buf()
             }
         }
         (BatchOutputMode::SingleFolder, None) => {
@@ -912,7 +939,7 @@ pub fn resolve_output_path(
                 path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf()
             }
             BatchItemKind::ImageSequence { dir, .. } => {
-                if dir == &settings.root_dir {
+                if dir == cfg.root_dir {
                     dir.clone()
                 } else {
                     dir.parent().unwrap_or(dir).to_path_buf()
@@ -923,14 +950,14 @@ pub fn resolve_output_path(
 
     // 2) Resolve filename stem (per-item custom name > batch name template > default)
     let custom_trim = item.custom_output_name.trim();
-    let tmpl_trim = settings.name_template.trim();
+    let tmpl_trim = cfg.name_template.trim();
 
     let stem = if !custom_trim.is_empty() {
         let stripped = strip_matching_ext(custom_trim, ext);
         sanitize_user_filename(stripped)
     } else if !tmpl_trim.is_empty() && tmpl_trim != "{name}" {
         let name_val = item.default_stem();
-        let parent_val = item.parent_folder_name(&settings.root_dir);
+        let parent_val = item.parent_folder_name(cfg.root_dir);
         let idx_num = batch_index
             .unwrap_or_else(|| item.id.saturating_sub(1) as usize)
             + 1;
@@ -947,18 +974,18 @@ pub fn resolve_output_path(
         let stripped = strip_matching_ext(&expanded, ext);
         sanitize_user_filename(stripped)
     } else {
-        let is_flat_single = matches!(settings.output_mode, BatchOutputMode::SingleFolder)
-            && !settings.mirror_subdirs;
+        let is_flat_single =
+            matches!(cfg.output_mode, BatchOutputMode::SingleFolder) && !cfg.mirror_subdirs;
         if is_flat_single {
             match &item.kind {
                 BatchItemKind::Video { path, .. } | BatchItemKind::AnimatedImage { path, .. } => {
-                    let rel = path.strip_prefix(&settings.root_dir).unwrap_or(path);
+                    let rel = path.strip_prefix(cfg.root_dir).unwrap_or(path);
                     let mut p = rel.to_path_buf();
                     p.set_extension("");
                     sanitize_rel_stem(&p)
                 }
                 BatchItemKind::ImageSequence { dir, .. } => {
-                    let rel = dir.strip_prefix(&settings.root_dir).unwrap_or(dir);
+                    let rel = dir.strip_prefix(cfg.root_dir).unwrap_or(dir);
                     if rel.as_os_str().is_empty() {
                         sanitize_stem(&item.display_name)
                     } else {
@@ -989,8 +1016,39 @@ pub fn resolve_output_path(
     if source_path.is_some_and(|sp| base_path == *sp) {
         base_path = target_dir.join(format!("{stem}_out.{ext}"));
     }
+    Ok((base_path, ext))
+}
 
-    if settings.overwrite_existing || !base_path.exists() {
+/// Pure, non-blocking UI preview of an item's target output path (performs ZERO filesystem `stat()` calls).
+pub fn preview_output_path(
+    item: &BatchItem,
+    cfg: &BatchOutputPathConfig<'_>,
+    batch_index: Option<usize>,
+) -> Result<PathBuf, String> {
+    resolve_base_output_path(item, cfg, batch_index).map(|(p, _)| p)
+}
+
+fn resolve_output_path_unique(
+    item: &BatchItem,
+    settings: &BatchExportSettings,
+    batch_index: Option<usize>,
+    claimed: &mut std::collections::HashSet<PathBuf>,
+) -> Result<PathBuf, String> {
+    let cfg = BatchOutputPathConfig {
+        root_dir: &settings.root_dir,
+        output_mode: settings.output_mode,
+        output_dir: settings.output_dir.as_deref(),
+        mirror_subdirs: settings.mirror_subdirs,
+        overwrite_existing: settings.overwrite_existing,
+        name_template: &settings.name_template,
+        format: settings.format,
+    };
+    let (base_path, ext) = resolve_base_output_path(item, &cfg, batch_index)?;
+    let is_taken = |p: &Path| {
+        claimed.contains(p) || (!cfg.overwrite_existing && p.exists())
+    };
+    if !is_taken(&base_path) {
+        claimed.insert(base_path.clone());
         return Ok(base_path);
     }
 
@@ -1001,10 +1059,12 @@ pub fn resolve_output_path(
     let parent = base_path.parent().unwrap_or_else(|| Path::new("."));
     for n in 1..=9999 {
         let candidate = parent.join(format!("{final_stem}_{n}.{ext}"));
-        if !candidate.exists() {
+        if !is_taken(&candidate) {
+            claimed.insert(candidate.clone());
             return Ok(candidate);
         }
     }
+    claimed.insert(base_path.clone());
     Ok(base_path)
 }
 
@@ -1229,7 +1289,7 @@ fn decode_gif_or_webp_preview(
         // Keep sampled downscaled thumbnails so memory stays small even for huge GIFs.
         let mut stride: usize = 1;
         let mut sampled: Vec<(usize, DynamicImage)> = Vec::new();
-        let mut last_frame: Option<(usize, DynamicImage)> = None;
+        let mut last_raw: Option<(usize, image::RgbaImage)> = None;
 
         for frame_res in frames {
             let frame = frame_res.ok()?;
@@ -1260,7 +1320,7 @@ fn decode_gif_or_webp_preview(
             let keep_sample = idx == 0 || (idx % stride == 0);
             if keep_sample {
                 let thumb = DynamicImage::ImageRgba8(rgba).thumbnail(max_dim, max_dim);
-                last_frame = Some((idx, thumb.clone()));
+                last_raw = None;
                 sampled.push((idx, thumb));
                 if sampled.len() > 64 {
                     stride *= 2;
@@ -1273,11 +1333,14 @@ fn decode_gif_or_webp_preview(
                     sampled = thinned;
                 }
             } else {
-                // Only update last_frame when we finish? Keep cheap last copy only for small images or overwrite.
-                let thumb = DynamicImage::ImageRgba8(rgba).thumbnail(max_dim, max_dim);
-                last_frame = Some((idx, thumb));
+                // Keep only the raw last frame and thumbnail it once after the loop.
+                last_raw = Some((idx, rgba));
             }
         }
+
+        let last_frame: Option<(usize, DynamicImage)> = last_raw
+            .map(|(idx, rgba)| (idx, DynamicImage::ImageRgba8(rgba).thumbnail(max_dim, max_dim)))
+            .or_else(|| sampled.last().cloned());
 
         if total_frames == 0 {
             return None;
@@ -2047,5 +2110,75 @@ mod tests {
             "beta center pixel should be green from per-item image overlay, got {:?}",
             center_px
         );
+    }
+
+    #[test]
+    fn preview_output_path_and_unique_collision_avoidance() {
+        let root = PathBuf::from("/tmp/batch_root");
+        let out_dir = PathBuf::from("/tmp/batch_out");
+
+        let mk_video = |id: u64, fname: &str| BatchItem {
+            id,
+            kind: BatchItemKind::Video {
+                path: root.join("sub").join(fname),
+                file_size_bytes: 100,
+            },
+            rel_path: format!("sub/{fname}"),
+            display_name: fname.to_string(),
+            selected: true,
+            status: BatchItemStatus::Idle,
+            custom_output_name: String::new(),
+            custom_caption: None,
+            custom_overlays: None,
+        };
+
+        let mut item_mp4 = mk_video(1, "clip.mp4");
+        let item_webm = mk_video(2, "clip.webm");
+
+        let cfg = BatchOutputPathConfig {
+            root_dir: &root,
+            output_mode: BatchOutputMode::SingleFolder,
+            output_dir: Some(&out_dir),
+            mirror_subdirs: true,
+            overwrite_existing: true,
+            name_template: "",
+            format: AnimFormat::Gif,
+        };
+
+        let p1 = preview_output_path(&item_mp4, &cfg, Some(0)).expect("preview path");
+        assert_eq!(p1, out_dir.join("sub").join("clip.gif"));
+
+        item_mp4.custom_output_name = "custom_hero.gif".to_string();
+        let p_custom = preview_output_path(&item_mp4, &cfg, Some(0)).expect("custom preview");
+        assert_eq!(p_custom, out_dir.join("sub").join("custom_hero.gif"));
+
+        // Two distinct inputs with identical stems in the same run must not clobber each other
+        item_mp4.custom_output_name.clear();
+        let settings = BatchExportSettings {
+            root_dir: root.clone(),
+            output_mode: BatchOutputMode::SingleFolder,
+            output_dir: Some(out_dir.clone()),
+            mirror_subdirs: true,
+            overwrite_existing: true,
+            name_template: String::new(),
+            speed: 1.0,
+            format: AnimFormat::Gif,
+            advanced: AnimAdvancedSettings::from_preset(AnimFormat::Gif, QualityPreset::Medium, 15.0),
+            resolution: ResolutionPreset::Original,
+            aspect_ratio: AspectRatioMode::Original,
+            custom_aspect: None,
+            aspect_fit: AspectFitMode::Crop,
+            custom_width: None,
+            custom_height: None,
+            caption: CaptionConfig::default(),
+            overlays: Vec::new(),
+            target_size_mb: None,
+            allow_resolution_resize: true,
+        };
+        let mut claimed = std::collections::HashSet::new();
+        let u1 = resolve_output_path_unique(&item_mp4, &settings, Some(0), &mut claimed).unwrap();
+        let u2 = resolve_output_path_unique(&item_webm, &settings, Some(1), &mut claimed).unwrap();
+        assert_eq!(u1, out_dir.join("sub").join("clip.gif"));
+        assert_eq!(u2, out_dir.join("sub").join("clip_1.gif"));
     }
 }

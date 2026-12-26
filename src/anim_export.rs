@@ -7,7 +7,6 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
 use eframe::egui;
-use gifski::progress::ProgressReporter;
 use image::AnimationDecoder;
 use imgref::ImgVec;
 use rgb::RGBA8;
@@ -17,9 +16,10 @@ use crate::caption::CaptionConfig;
 use crate::export::{
     append_overlay_layer_filter, attach_overlay_layer_input, build_resize_filter,
     compute_target_video_size, extract_meaningful_ffmpeg_error, format_file_size,
-    prepare_visual_layers, resolve_active_clip_slices, run_ffmpeg_with_progress, split_extra_args,
-    ActiveClipSlice, AspectFitMode, AspectRatioMode, AvailableEncoders, ExportError, ExportEvent,
-    ExportHandle, PreparedVisualLayers, QualityPreset, ResolutionPreset, TimedOverlayLayer,
+    prepare_visual_layers_with_fps, resolve_active_clip_slices, run_ffmpeg_with_progress,
+    split_extra_args, ActiveClipSlice, AspectFitMode, AspectRatioMode, AvailableEncoders,
+    ExportError, ExportEvent, ExportHandle, PreparedVisualLayers, QualityPreset, ResolutionPreset,
+    TimedOverlayLayer,
 };
 use crate::media::{ClipSegment, MediaInfo};
 use crate::overlay::ImageOverlay;
@@ -309,6 +309,7 @@ pub fn start_anim_export(
     let worker_cancel = Arc::clone(&cancel_flag);
 
     thread::spawn(move || {
+        let _cleanup = crate::export_common::ScopedWorkDir::new(work_dir.clone());
         let send = |event: ExportEvent| {
             let _ = tx.send(event);
             ctx.request_repaint();
@@ -420,7 +421,7 @@ pub(crate) fn run_anim_export_sync(
                        pass_dir: &Path,
                        gif_palette_colors: Option<u32>|
      -> Result<u64, ExportError> {
-        let layers = prepare_visual_layers(
+        let layers = prepare_visual_layers_with_fps(
             &pass_req.caption,
             &pass_req.overlays,
             pass_w,
@@ -428,6 +429,7 @@ pub(crate) fn run_anim_export_sync(
             pass_req.start_secs,
             pass_req.end_secs,
             comp_speed,
+            pass_fps.clamp(1.0, 60.0),
             pass_dir,
         )?;
 
@@ -1080,43 +1082,6 @@ fn attach_visual_layer_inputs<'a>(
     (banner_idx, poster_idx, overlay_inputs)
 }
 
-struct GifskiProgress<'a, F: Fn(ExportEvent) + Sync> {
-    written_frames: usize,
-    estimated_total_frames: usize,
-    written_bytes: u64,
-    cancel_flag: &'a AtomicBool,
-    send: &'a F,
-}
-
-impl<F: Fn(ExportEvent) + Sync> ProgressReporter for GifskiProgress<'_, F> {
-    fn increase(&mut self) -> bool {
-        if self.cancel_flag.load(Ordering::Relaxed) {
-            return false;
-        }
-        self.written_frames += 1;
-        let ratio = if self.estimated_total_frames > 0 {
-            (self.written_frames as f32 / self.estimated_total_frames as f32).clamp(0.0, 0.99)
-        } else {
-            0.0
-        };
-        (self.send)(ExportEvent::Progress(ratio));
-        let size_note = if self.written_bytes > 0 {
-            format!("  •  {}", format_file_size(self.written_bytes))
-        } else {
-            String::new()
-        };
-        (self.send)(ExportEvent::Status(format!(
-            "Encoding GIF (gifski)... {:.0}%{size_note}",
-            ratio * 100.0
-        )));
-        true
-    }
-
-    fn written_bytes(&mut self, current_file_size_in_bytes: u64) {
-        self.written_bytes = current_file_size_in_bytes;
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run_gifski_export(
     req: &AnimExportRequest,
@@ -1131,28 +1096,11 @@ fn run_gifski_export(
 ) -> Result<(), ExportError> {
     send(ExportEvent::Status("Encoding GIF (gifski)...".to_string()));
 
-    let repeat = match req.advanced.loop_mode {
-        LoopMode::Infinite => gifski::Repeat::Infinite,
-        LoopMode::Once => gifski::Repeat::Finite(0),
-        LoopMode::Count(n) => gifski::Repeat::Finite(n.saturating_sub(1)),
-    };
-
-    let settings = gifski::Settings {
-        width: Some(layers.final_w),
-        height: Some(layers.final_h),
-        quality: req.advanced.gif_quality.clamp(1, 100),
-        fast: req.advanced.gif_fast,
-        repeat,
-    };
-
-    let (collector, mut writer) = gifski::new(settings)
-        .map_err(|err| ExportError::Message(format!("Failed to initialize gifski: {err}")))?;
-    #[allow(deprecated)]
-    {
-        writer.set_extra_effort(req.advanced.gif_extra_effort);
-        writer.set_motion_quality(req.advanced.gif_motion_quality.clamp(1, 100));
-        writer.set_lossy_quality(req.advanced.gif_lossy_quality.clamp(1, 100));
-    }
+    let (collector, writer) = crate::export_common::create_gifski_encoder(
+        layers.final_w,
+        layers.final_h,
+        &req.advanced,
+    )?;
 
     // Spawn FFmpeg frame decoder piping raw RGBA directly into memory (zero temp PNGs!)
     let mut cmd = crate::platform::tool_command("ffmpeg");
@@ -1224,6 +1172,7 @@ fn run_gifski_export(
         let cancel_ref = Arc::clone(cancel_flag);
         let feeder = scope.spawn(move || -> Result<usize, ExportError> {
             let mut frame_idx: usize = 0;
+            let mut raw = vec![0u8; frame_bytes];
             loop {
                 if cancel_ref.load(Ordering::Relaxed) {
                     let _ = child.kill();
@@ -1232,7 +1181,6 @@ fn run_gifski_export(
                     return Err(ExportError::Cancelled);
                 }
 
-                let mut raw = vec![0u8; frame_bytes];
                 if !read_full_frame(&mut stdout, &mut raw) {
                     break;
                 }
@@ -1274,10 +1222,13 @@ fn run_gifski_export(
             Ok(frame_idx)
         });
 
-        let mut reporter = GifskiProgress {
-            written_frames: 0,
-            estimated_total_frames: est_frames,
-            written_bytes: 0,
+        let mut reporter = crate::export_common::SharedGifskiProgress {
+            written: 0,
+            total: est_frames,
+            bytes: 0,
+            base_progress: 0.0,
+            progress_span: 1.0,
+            label: "Encoding GIF (gifski)",
             cancel_flag,
             send,
         };
@@ -1474,31 +1425,42 @@ fn build_ffmpeg_anim_command(
                 ));
             };
             cmd.args(["-c:v", encoder]);
+            let preset = if adv.avif_preset.trim().is_empty() {
+                "6"
+            } else {
+                adv.avif_preset.trim()
+            };
             if encoder == "libsvtav1" {
                 if adv.avif_lossless {
                     cmd.args(["-svtav1-params", "lossless=1"]);
                 } else {
                     cmd.args(["-crf", &adv.avif_crf.min(63).to_string()]);
                 }
-                let preset = if adv.avif_preset.trim().is_empty() {
-                    "6"
-                } else {
-                    adv.avif_preset.trim()
-                };
                 cmd.args(["-preset", preset]);
+            } else if adv.avif_lossless {
+                cmd.args([
+                    "-lossless",
+                    "1",
+                    "-crf",
+                    "0",
+                    "-b:v",
+                    "0",
+                    "-row-mt",
+                    "1",
+                    "-cpu-used",
+                    preset,
+                ]);
             } else {
-                if adv.avif_lossless {
-                    cmd.args(["-lossless", "1", "-crf", "0", "-b:v", "0", "-cpu-used", "6"]);
-                } else {
-                    cmd.args([
-                        "-crf",
-                        &adv.avif_crf.min(63).to_string(),
-                        "-b:v",
-                        "0",
-                        "-cpu-used",
-                        "6",
-                    ]);
-                }
+                cmd.args([
+                    "-crf",
+                    &adv.avif_crf.min(63).to_string(),
+                    "-b:v",
+                    "0",
+                    "-row-mt",
+                    "1",
+                    "-cpu-used",
+                    preset,
+                ]);
             }
             let pix_fmt = if adv.avif_lossless && encoder == "libaom-av1" {
                 "gbrp"
